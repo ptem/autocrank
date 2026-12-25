@@ -8,7 +8,6 @@ use std::{fmt, fs};
 /// Parsed `proof_file` reference, separating physical thread-relative path from an optional `#label` fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofFileRef {
-    pub raw: String,
     pub path_str: String,
     pub fragment: Option<String>,
 }
@@ -69,7 +68,6 @@ impl std::error::Error for ProofFileError {}
 /// Resolved external proof file content (either full file or a `#label`-scoped fragment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProofFile {
-    pub file_path: PathBuf,
     pub path_str: String,
     pub fragment: Option<String>,
     /// Transitively referenced macro / import definitions preceding the scoped fragment (empty for whole-file).
@@ -249,7 +247,6 @@ pub fn split_proof_file_ref_checked(
         && safe_join(td, trimmed).is_ok_and(|p| p.is_file())
     {
         return Ok(ProofFileRef {
-            raw: trimmed.to_string(),
             path_str: trimmed.to_string(),
             fragment: None,
         });
@@ -263,13 +260,11 @@ pub fn split_proof_file_ref_checked(
             )));
         }
         return Ok(ProofFileRef {
-            raw: trimmed.to_string(),
             path_str: p.to_string(),
             fragment: Some(f.to_string()),
         });
     }
     Ok(ProofFileRef {
-        raw: trimmed.to_string(),
         path_str: trimmed.to_string(),
         fragment: None,
     })
@@ -307,25 +302,13 @@ pub fn resolve_proof_file(
     }
     let content = fs::read_to_string(&file_path)
         .map_err(|e| ProofFileError::InvalidPath(format!("cannot read proof_file `{raw}`: {e}")))?;
-    resolve_proof_file_from_text(
+    resolve_proof_file_from_text_with_includes(
         &parsed.path_str,
         file_path,
         &content,
         parsed.fragment.as_deref(),
         Some(thread_dir),
-    )
-}
-
-/// Resolve a `proof_file` from in-memory text (used both by `resolve_proof_file` and git-blob drift checks).
-pub fn resolve_proof_file_from_text(
-    path_str: &str,
-    file_path: PathBuf,
-    content: &str,
-    fragment: Option<&str>,
-    thread_dir: Option<&Path>,
-) -> Result<ResolvedProofFile, ProofFileError> {
-    resolve_proof_file_from_text_with_includes(
-        path_str, file_path, content, fragment, thread_dir, None,
+        None,
     )
 }
 
@@ -347,7 +330,6 @@ pub fn resolve_proof_file_from_text_with_includes(
 ) -> Result<ResolvedProofFile, ProofFileError> {
     let Some(frag) = fragment else {
         return Ok(ResolvedProofFile {
-            file_path,
             path_str: path_str.to_string(),
             fragment: None,
             preamble_macros: String::new(),
@@ -438,10 +420,6 @@ fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
     }
     s.to_string()
 }
-
-// ============================================================================
-// TeX masking, label extraction, proof pairing, and transitive macro closure
-// ============================================================================
 
 use crate::tex_scan::{
     is_escaped_by_backslashes, mask_tex_comments, mask_typst_comments, mask_typst_math_and_escapes,
@@ -913,12 +891,6 @@ fn scan_tex_control_sequences(masked: &str) -> Vec<String> {
     }
     out
 }
-
-// ============================================================================
-// Typst masking, label extraction, proof pairing, and transitive `#let`/`#import`
-// ============================================================================
-
-// Typst helpers live in `crate::tex_scan` (imported above).
 
 fn is_typst_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
@@ -1582,7 +1554,6 @@ fn extract_typst_fragment(
     let included_paths: Vec<PathBuf> = visited.into_iter().filter(|p| p != &file_path).collect();
 
     Ok(ResolvedProofFile {
-        file_path,
         path_str: path_str.to_string(),
         fragment: Some(target_label.to_string()),
         preamble_macros,
@@ -1792,10 +1763,11 @@ Standalone trailing note\label{note:after}
         let disk_path = dir.path().join("notes/whole.tex");
         fs::write(&disk_path, "LIVE DISK CONTENT").unwrap();
 
-        let res = resolve_proof_file_from_text(
+        let res = resolve_proof_file_from_text_with_includes(
             "notes/whole.tex",
             disk_path.clone(),
             "HISTORICAL GIT BLOB CONTENT",
+            None,
             None,
             None,
         )

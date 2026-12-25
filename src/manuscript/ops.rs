@@ -4,7 +4,8 @@ use super::model::{
     CardEnvKind, CardRenderMode, PaperItem, PaperManifest, PaperSection, ProseStashFile,
     StashedProseEntry, load_paper_manifest, manuscript_dir, read_optional_file,
 };
-use super::slots::{SlotEditRequest, update_slot_block_in_file};
+use super::slots::SlotEditRequest;
+use super::sync::CardSyncAction;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, Lifecycle};
 use crate::workspace::Workspace;
@@ -614,15 +615,7 @@ pub fn apply_section_block_edits(
         }
     }
 
-    let dir = manuscript_dir(&ws.root, slug)?;
-    let src_path = dir.join(manifest.engine.source_filename());
-    let mut cur_sha = crate::merkle::sha256_bytes(read_optional_file(&src_path)?.as_bytes());
-    if let Some(exp) = expected_source_sha256.filter(|s| !s.trim().is_empty())
-        && cur_sha != exp.trim()
-    {
-        bail!("CONFLICT: manuscript changed on disk since you opened it; reload before saving");
-    }
-
+    // Pre-validate every block before mutating the in-memory manuscript buffer.
     for blk in blocks {
         match blk.kind.as_str() {
             "prose" => {
@@ -632,16 +625,6 @@ pub fn apply_section_block_edits(
                         blk.id
                     );
                 }
-                if let Some(ref txt) = blk.text {
-                    cur_sha = super::slots::update_prose_block_in_file(
-                        ws,
-                        ws_eval,
-                        slug,
-                        &blk.id,
-                        txt,
-                        Some(&cur_sha),
-                    )?;
-                }
             }
             "card" => {
                 if !allowed_slots.contains(&blk.id) {
@@ -650,25 +633,68 @@ pub fn apply_section_block_edits(
                         blk.id
                     );
                 }
-                let out = update_slot_block_in_file(
+            }
+            other => bail!("unknown section block kind `{other}`"),
+        }
+    }
+
+    let dir = manuscript_dir(&ws.root, slug)?;
+    let src_path = dir.join(manifest.engine.source_filename());
+    let initial_raw = read_optional_file(&src_path)?;
+    let initial_sha = crate::merkle::sha256_bytes(initial_raw.as_bytes());
+    if let Some(exp) = expected_source_sha256.filter(|s| !s.trim().is_empty())
+        && initial_sha != exp.trim()
+    {
+        bail!("CONFLICT: manuscript changed on disk since you opened it; reload before saving");
+    }
+
+    let mut cur_text = initial_raw;
+    let mut mutated = false;
+    for blk in blocks {
+        match blk.kind.as_str() {
+            "prose" => {
+                if let Some(ref txt) = blk.text {
+                    cur_text = super::slots::apply_prose_edit_in_memory(
+                        ws, ws_eval, &manifest, &cur_text, &blk.id, txt,
+                    )?;
+                    mutated = true;
+                }
+            }
+            "card" => {
+                if cur_text.is_empty() && !src_path.is_file() {
+                    cur_text = super::sync::render_manuscript_source(
+                        ws,
+                        ws_eval,
+                        &manifest,
+                        "",
+                        &BTreeMap::new(),
+                        &CardSyncAction::PreserveExisting,
+                    )?;
+                }
+                cur_text = super::slots::apply_slot_edit_in_memory(
                     ws,
                     ws_eval,
+                    &manifest,
                     slug,
+                    &cur_text,
                     SlotEditRequest {
                         slot_id: &blk.id,
                         statement: blk.statement.as_deref(),
                         proof: blk.proof.as_deref(),
                         raw_body: blk.raw_body.as_deref(),
-                        expected_source_sha256: Some(&cur_sha),
+                        expected_source_sha256: None,
                         advance_local_baseline: false,
                     },
                 )?;
-                cur_sha = out.source_sha256;
+                mutated = true;
             }
-            other => bail!("unknown section block kind `{other}`"),
+            _ => unreachable!("pre-validated above"),
         }
     }
-    Ok(cur_sha)
+    if mutated {
+        crate::workspace::atomic_write_bytes(&src_path, cur_text.as_bytes())?;
+    }
+    Ok(crate::merkle::sha256_bytes(cur_text.as_bytes()))
 }
 
 #[derive(Debug, Clone)]

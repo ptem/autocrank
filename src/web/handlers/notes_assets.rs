@@ -320,7 +320,7 @@ pub async fn lab_ac_index_handler(
     // Merge workspace-root and thread-local conventions + KaTeX macros.
     let mut macros = Vec::new();
     let mut seen_macros = BTreeSet::new();
-    let katex_map = crate::manuscript::workspace_katex_macros_map(ws, None);
+    let katex_map = crate::manuscript::workspace_katex_macros_map(ws);
     for (cmd, expansion) in &katex_map {
         if seen_macros.insert(cmd.clone()) {
             macros.push(serde_json::json!({

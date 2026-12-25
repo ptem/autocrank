@@ -1361,6 +1361,65 @@ fn build_cli_effective_prompt(
     })
 }
 
+const MAX_CLI_STREAM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PENDING_LINE_BYTES: usize = 256 * 1024;
+
+pub(super) async fn read_bounded_stream<R, F>(mut reader: R, mut on_line: F) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&str),
+{
+    use tokio::io::AsyncReadExt;
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if !truncated {
+                    let rem = MAX_CLI_STREAM_BYTES.saturating_sub(raw_buf.len());
+                    if n <= rem {
+                        raw_buf.extend_from_slice(slice);
+                    } else {
+                        if rem > 0 {
+                            raw_buf.extend_from_slice(&slice[..rem]);
+                        }
+                        truncated = true;
+                    }
+                }
+                let mut start = 0usize;
+                for (idx, &b) in slice.iter().enumerate() {
+                    if b == b'\n' {
+                        let seg = &slice[start..=idx];
+                        if pending.len() < MAX_PENDING_LINE_BYTES {
+                            let take = (MAX_PENDING_LINE_BYTES - pending.len()).min(seg.len());
+                            pending.extend_from_slice(&seg[..take]);
+                        }
+                        let line = String::from_utf8_lossy(&pending);
+                        on_line(&line);
+                        pending.clear();
+                        start = idx + 1;
+                    }
+                }
+                if start < n && pending.len() < MAX_PENDING_LINE_BYTES {
+                    let rem = MAX_PENDING_LINE_BYTES - pending.len();
+                    let take = rem.min(n - start);
+                    pending.extend_from_slice(&slice[start..start + take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        let line = String::from_utf8_lossy(&pending);
+        on_line(&line);
+    }
+    String::from_utf8_lossy(&raw_buf).into_owned()
+}
+
 pub(super) async fn invoke_cli_driver_streaming(
     params: CliCallParams<'_>,
     log_tx: Option<&broadcast::Sender<String>>,
@@ -1472,68 +1531,6 @@ pub(super) async fn invoke_cli_driver_streaming(
         .stderr
         .take()
         .ok_or_else(|| anyhow!("missing piped stderr for CLI driver `{}`", prep.bin))?;
-
-    const MAX_CLI_STREAM_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_PENDING_LINE_BYTES: usize = 256 * 1024;
-
-    async fn read_bounded_stream<R, F>(mut reader: R, mut on_line: F) -> String
-    where
-        R: tokio::io::AsyncRead + Unpin,
-        F: FnMut(&str),
-    {
-        use tokio::io::AsyncReadExt;
-        let mut raw = String::new();
-        let mut raw_bytes = 0usize;
-        let mut truncated = false;
-        let mut pending: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let slice = &chunk[..n];
-                    if !truncated {
-                        let rem = MAX_CLI_STREAM_BYTES.saturating_sub(raw_bytes);
-                        if n <= rem {
-                            raw.push_str(&String::from_utf8_lossy(slice));
-                            raw_bytes += n;
-                        } else {
-                            if rem > 0 {
-                                raw.push_str(&String::from_utf8_lossy(&slice[..rem]));
-                                raw_bytes += rem;
-                            }
-                            truncated = true;
-                        }
-                    }
-                    let mut start = 0usize;
-                    for (idx, &b) in slice.iter().enumerate() {
-                        if b == b'\n' {
-                            let seg = &slice[start..=idx];
-                            if pending.len() < MAX_PENDING_LINE_BYTES {
-                                let take = (MAX_PENDING_LINE_BYTES - pending.len()).min(seg.len());
-                                pending.extend_from_slice(&seg[..take]);
-                            }
-                            let line = String::from_utf8_lossy(&pending);
-                            on_line(&line);
-                            pending.clear();
-                            start = idx + 1;
-                        }
-                    }
-                    if start < n && pending.len() < MAX_PENDING_LINE_BYTES {
-                        let rem = MAX_PENDING_LINE_BYTES - pending.len();
-                        let take = rem.min(n - start);
-                        pending.extend_from_slice(&slice[start..start + take]);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if !pending.is_empty() {
-            let line = String::from_utf8_lossy(&pending);
-            on_line(&line);
-        }
-        raw
-    }
 
     let out_tx = log_tx.cloned();
     let family_str = family.as_str().to_string();

@@ -417,8 +417,6 @@ const KATEX_SCRIPT_FORBIDDEN_ATOMS: &[&str] = &[
     "\\enskip",
     "\\quad",
     "\\qquad",
-    "\\hspace",
-    "\\hspace*",
     "\\relax",
 ];
 
@@ -1020,28 +1018,10 @@ impl<'a> MathLintState<'a> {
             return after_cs;
         }
 
-        // Text-mode commands (`\text{...}`, `\tag{...}`, `\href{url}{text}`, `\url{...}`):
-        // check brace balance, skip math-mode prime/script checks on text, but still lint nested `$...$`!
-        if cs == "\\href" {
-            let mut cur = after_cs;
-            let u = skip_ascii_ws(self.bytes, cur);
-            if u < n
-                && self.bytes[u] == b'{'
-                && let Some(ue) = find_balanced_braces_in_math(self.expr, u)
-            {
-                cur = ue;
-                let t = skip_ascii_ws(self.bytes, cur);
-                if t < n
-                    && self.bytes[t] == b'{'
-                    && let Some(te) = find_balanced_braces_in_math(self.expr, t)
-                {
-                    let sub_line = self.line_at(t);
-                    lint_nested_math_in_text(&self.expr[t + 1..te - 1], sub_line, self.warnings);
-                    cur = te;
-                }
-            }
-            self.reset_top_frame();
-            return cur;
+        // Two-argument meta commands (`\href{url}{text}`, `\textcolor{color}{math}`, `\colorbox{color}{text}`):
+        // skip arg 1 (URL/color name) and lint arg 2 as math (`\textcolor`) or nested-math-in-text (`\href`, `\colorbox`).
+        if matches!(cs, "\\href" | "\\textcolor" | "\\colorbox") {
+            return self.handle_two_arg_meta_cmd(cs, after_cs);
         }
         if is_text_mode_command(cs) {
             let mut cur = after_cs;
@@ -1065,6 +1045,38 @@ impl<'a> MathLintState<'a> {
         // Ordinary math control sequence starts a fresh base atom
         self.reset_top_frame();
         after_cs
+    }
+
+    fn handle_two_arg_meta_cmd(&mut self, cs: &str, after_cs: usize) -> usize {
+        let n = self.bytes.len();
+        let mut cur = after_cs;
+        let u = skip_ascii_ws(self.bytes, cur);
+        if u < n
+            && self.bytes[u] == b'{'
+            && let Some(ue) = find_balanced_braces_in_math(self.expr, u)
+        {
+            cur = ue;
+            let t = skip_ascii_ws(self.bytes, cur);
+            if t < n
+                && self.bytes[t] == b'{'
+                && let Some(te) = find_balanced_braces_in_math(self.expr, t)
+            {
+                let sub_line = self.line_at(t);
+                if cs == "\\textcolor" {
+                    lint_math_slice(
+                        &self.expr[t + 1..te - 1],
+                        self.display_mode,
+                        sub_line,
+                        self.warnings,
+                    );
+                } else {
+                    lint_nested_math_in_text(&self.expr[t + 1..te - 1], sub_line, self.warnings);
+                }
+                cur = te;
+            }
+        }
+        self.reset_top_frame();
+        cur
     }
 
     fn finish(self) {
@@ -1500,6 +1512,20 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
                 .iter()
                 .any(|w| w.code == "double_subscript"),
             "math arg of \\textcolor in script must still be linted"
+        );
+        assert!(
+            lint_katex_math_expr(r"\textcolor{dark_red_1}{a_1}", false, 1).is_empty(),
+            "top-level \\textcolor color arg must not trigger double_subscript"
+        );
+        assert!(
+            lint_katex_math_expr(r"\colorbox{light_yellow_1}{a_b_c}", false, 1).is_empty(),
+            "top-level \\colorbox args must not trigger math warnings"
+        );
+        assert!(
+            lint_katex_math_expr(r"\textcolor{red}{y_1_2}", false, 1)
+                .iter()
+                .any(|w| w.code == "double_subscript"),
+            "top-level \\textcolor math arg must still be linted"
         );
         for unclosed in ["\\[x + 1", "\\(x + 1", "foo $\\alpha + x^2"] {
             let ws = lint_katex_markdown(unclosed);

@@ -235,8 +235,16 @@ pub(crate) async fn run_doctor_command(cli_root: Option<PathBuf>, probe: bool) -
     let mut has_nix_flake = false;
     let resolved_root = resolve_root(cli_root).ok();
     if let Some(ref root) = resolved_root {
-        if let Ok(ws) = Workspace::load(root) {
-            has_nix_flake = print_workspace_driver_checks(root, &ws, &rec_ref);
+        match Workspace::load(root) {
+            Ok(ws) => {
+                has_nix_flake = print_workspace_driver_checks(root, &ws, &rec_ref);
+            }
+            Err(e) => {
+                println!(
+                    "  [error]   failed to load workspace at {}: {e:#}",
+                    root.display()
+                );
+            }
         }
         for w in crate::drivers::tracked_local_config_warnings(root) {
             println!("  [warn]    {w}");

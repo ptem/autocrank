@@ -764,16 +764,12 @@ fn build_excerpt_baseline(
     let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) else {
         bail!("dangling `audited_excerpt` `{sid}#{ex_slug}`: excerpt file not found");
     };
-    let verbatim = ex_doc.verbatim_body.trim();
-    if verbatim.is_empty()
-        || verbatim
-            .to_ascii_lowercase()
-            .contains("transcribe the exact theorem statement")
-    {
+    if crate::library::is_stub_excerpt(ex_doc) {
         bail!(
             "audited excerpt `{sid}#{ex_slug}` is empty or still contains the untranscribed starter stub"
         );
     }
+    let verbatim = ex_doc.verbatim_body.trim();
 
     // Normalize verbatim excerpt through the same `demote_h2_outside_fences` transform used by
     // `create_card_from_excerpt` so freshly seeded cards match with zero spurious `## -> ###` diff.
@@ -1186,12 +1182,7 @@ pub fn resolve_fidelity_auto_label(
         .contains_key(sid)
         .then(|| ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)))
         .flatten()?;
-    let v = ex_doc.verbatim_body.trim();
-    (!v.is_empty()
-        && !v
-            .to_ascii_lowercase()
-            .contains("transcribe the exact theorem statement"))
-    .then(|| format!("excerpt:{sid}#{ex_slug}"))
+    (!crate::library::is_stub_excerpt(ex_doc)).then(|| format!("excerpt:{sid}#{ex_slug}"))
 }
 
 pub fn resolve_fidelity_baseline(

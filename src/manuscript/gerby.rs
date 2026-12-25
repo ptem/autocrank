@@ -562,31 +562,59 @@ fn append_gerby_prose_block(cur_body: &mut String, raw_text: &str, is_typst: boo
 
 fn collect_prose_cited_sources(
     ws: &Workspace,
+    engine: ManuscriptEngine,
+    raw_prose_blocks: &BTreeMap<String, super::fences::ParsedProseBlock>,
     chapters: &[(String, String)],
     source_ids: &mut BTreeSet<String>,
     spool_mounts: &mut BTreeSet<String>,
 ) {
-    // Also include any library source or spool cited directly inside prose blocks via \cite{...}.
-    let all_tex: String = chapters.iter().map(|(_, b)| b.as_str()).collect();
-    let all_low = all_tex.to_ascii_lowercase();
+    // Parse real citation keys from rendered TeX chapter bodies (and raw Typst prose blocks
+    // when exporting a Typst manuscript) instead of matching raw substrings in prose.
+    let mut cited_low: BTreeSet<String> = BTreeSet::new();
+    for (_, body) in chapters {
+        for (_, k) in super::citations::extract_body_cite_keys(body, false) {
+            cited_low.insert(k.to_ascii_lowercase());
+        }
+    }
+    if engine == ManuscriptEngine::Typst {
+        for pb in raw_prose_blocks.values() {
+            for (_, k) in super::citations::extract_body_cite_keys(&pb.text, true) {
+                cited_low.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+    if cited_low.is_empty() {
+        return;
+    }
+
     for (sid, src) in &ws.library.index.sources {
-        if all_low.contains(&sid.to_ascii_lowercase()) {
+        if cited_low.contains(&sid.to_ascii_lowercase()) {
             source_ids.insert(sid.clone());
         } else if let Some(ref bib) = src.bibtex
             && crate::bibtex::extract_bibtex_cite_keys(bib)
                 .iter()
-                .any(|k| all_low.contains(&k.to_ascii_lowercase()))
+                .any(|k| cited_low.contains(&k.to_ascii_lowercase()))
         {
             source_ids.insert(sid.clone());
         }
     }
     for (mount, m) in &ws.spools.config.spools {
-        let key = crate::spool::open_mounted_spool(&ws.spools, mount)
-            .ok()
-            .flatten()
-            .map(|r| r.manifest().effective_cite_key())
-            .unwrap_or_else(|| format!("spool-{}", m.pack_name));
-        if all_low.contains(&key.to_ascii_lowercase()) {
+        let mut candidates = vec![
+            mount.clone(),
+            format!("spool-{}", m.pack_name),
+            format!("spool-{mount}"),
+        ];
+        if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+            let mf = reader.manifest();
+            candidates.push(mf.effective_cite_key());
+            if let Some(ref bib) = mf.bibtex {
+                candidates.extend(crate::bibtex::extract_bibtex_cite_keys(bib));
+            }
+        }
+        if candidates
+            .iter()
+            .any(|k| cited_low.contains(&k.to_ascii_lowercase()))
+        {
             spool_mounts.insert(mount.clone());
         }
     }
@@ -702,7 +730,14 @@ pub fn export_manuscript_to_gerby_with_backing(
         chapters.push((fname, std::mem::take(&mut cur_body)));
     }
     rewrite_gerby_refs(&mut chapters, &exp.legacy_to_gerby);
-    collect_prose_cited_sources(ws, &chapters, &mut exp.source_ids, &mut exp.spool_mounts);
+    collect_prose_cited_sources(
+        ws,
+        insp.manifest.engine,
+        &insp.parsed.prose_blocks,
+        &chapters,
+        &mut exp.source_ids,
+        &mut exp.spool_mounts,
+    );
 
     let macros =
         super::format::collect_manuscript_macros_with_backing(ws, &insp.manifest, include_backing)
@@ -722,10 +757,6 @@ pub fn export_manuscript_to_gerby_with_backing(
             cards_skipped_unverified: exp.cards_skipped_unverified,
         },
     )
-}
-
-fn topo_sort_keys(keys: &[String], deps: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
-    crate::dag::kahn_topo_sort_by_key(keys, deps, |_| ())
 }
 
 /// Export the entire workspace (all threads in topological cross-thread order, active cards in
@@ -800,7 +831,7 @@ pub fn export_workspace_to_gerby(
                 }
             }
         }
-        let ordered_cards = topo_sort_keys(&active_ids, &card_deps);
+        let ordered_cards = crate::dag::kahn_topo_sort_by_key(&active_ids, &card_deps, |_| ());
 
         let ch_lbl = unique_label("chapter", th, &mut used_in_run);
         ledger.mint_or_get(&ch_lbl)?;
@@ -861,7 +892,7 @@ pub fn export_workspace_to_gerby(
     }
     rewrite_gerby_refs(&mut chapters, &legacy_to_gerby);
 
-    let macros = workspace_katex_macros_map(ws, None);
+    let macros = workspace_katex_macros_map(ws);
     let title = if ws.config.name.trim().is_empty() {
         "Autocrank Project"
     } else {

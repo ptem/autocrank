@@ -4,7 +4,7 @@ use super::eval::{
 };
 use super::{
     AuditCorpus, ContextBudgetReport, MAX_QUOTE_RETRY_CORPUS_BYTES, QUOTE_RETRY_MAX_SECS,
-    QUOTE_RETRY_MIN_REMAINING_SECS, compose_referee_packet_with_budget,
+    QUOTE_RETRY_MIN_REMAINING_SECS, TruncatedPacketItem, compose_referee_packet_with_budget,
     parse_referee_output_detailed, verify_anchored_quotes,
 };
 use crate::drivers::{
@@ -1061,7 +1061,7 @@ pub async fn execute_prepared_referee_pass(
             .budget
             .truncated_items
             .iter()
-            .map(|it| format!("{} ({}/{}B)", it.label, it.included_bytes, it.total_bytes))
+            .map(TruncatedPacketItem::format_log_summary)
             .collect();
         let _ = tx.send(format!(
             "[referee] packet truncated {} item(s): {}",

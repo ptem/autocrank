@@ -648,7 +648,7 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
         let norm = format!("@{mount}/{item_id}");
         update_claim_link(&root, &thread, &claim, field, &norm, add)?;
         if !add {
-            let _ = update_claim_link(&root, &thread, &claim, CardLinkField::Sources, &norm, false);
+            update_claim_link(&root, &thread, &claim, CardLinkField::Sources, &norm, false)?;
         }
         ops += 1;
     }
@@ -851,7 +851,7 @@ fn run_convention_list(
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    if shared || thread.is_none() {
+    let Some(t) = thread.filter(|_| !shared) else {
         if !ws.conventions.has_ambient_scope() && ws.conventions.symbols.is_empty() {
             println!("No workspace-shared conventions in `conventions.toml`.");
             return Ok(());
@@ -877,9 +877,6 @@ fn run_convention_list(
                 .iter()
                 .map(|(k, cv)| (k.as_str(), cv, "")),
         );
-        return Ok(());
-    }
-    let Some(t) = thread else {
         return Ok(());
     };
     let Some(td) = ws.threads.get(&t) else {

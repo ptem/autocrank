@@ -329,22 +329,7 @@ pub fn collect_manuscript_macros_with_backing(
 
 /// Merge KaTeX macros across all threads in the workspace (used by `/manuscript` SSR shell so
 /// cross-thread cards render cleanly on `DOMContentLoaded` before `manuscript.js` loads).
-pub fn workspace_katex_macros_map(
-    ws: &Workspace,
-    manifest: Option<&PaperManifest>,
-) -> BTreeMap<String, String> {
-    if let Some(m) = manifest {
-        let mut map = collect_manuscript_macros(ws, m).macros;
-        // Also fold remaining workspace macros so unplaced card previews render cleanly.
-        for td in ws.threads.values() {
-            for (key, cv) in &td.conventions.symbols {
-                if let Some((k, v)) = cv.effective_tex_macro(key) {
-                    map.entry(k).or_insert(v);
-                }
-            }
-        }
-        return map;
-    }
+pub fn workspace_katex_macros_map(ws: &Workspace) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (key, cv) in &ws.conventions.symbols {
         if let Some((k, v)) = cv.effective_tex_macro(key) {

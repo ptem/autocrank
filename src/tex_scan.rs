@@ -489,23 +489,8 @@ fn mask_typst_raw_span(
 
 fn scan_typst_string(bytes: &[u8], out: &mut [u8], start: usize, mask_interior: bool) -> usize {
     let len = bytes.len();
-    if !mask_interior {
-        let mut i = start + 1;
-        while i < len {
-            if bytes[i] == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            let end = bytes[i] == b'"';
-            i += 1;
-            if end {
-                break;
-            }
-        }
-        return i;
-    }
-    // Only mask when closed before a blank line (`\n\n`) or EOF so an unmatched prose quote
-    // never swallows subsequent labels or definitions.
+    // Only treat as a string literal when closed before a blank line (`\n\n`) or EOF so an
+    // unmatched prose quote (e.g. an inch mark) never swallows subsequent comments/labels.
     let mut k = start + 1;
     let mut closed = None;
     while k < len {
@@ -529,9 +514,11 @@ fn scan_typst_string(bytes: &[u8], out: &mut [u8], start: usize, mask_interior: 
         k += 1;
     }
     if let Some(close_idx) = closed {
-        for b in &mut out[start + 1..close_idx] {
-            if *b != b'\n' {
-                *b = b' ';
+        if mask_interior {
+            for b in &mut out[start + 1..close_idx] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
             }
         }
         close_idx + 1
@@ -564,7 +551,7 @@ pub(crate) fn mask_typst(src: &str, opts: TypstMaskOptions) -> String {
             i = mask_typst_raw_span(bytes, &mut out, i, opts.mask_raw_body, opts.mask_raw_delims);
             continue;
         }
-        if bytes[i] == b'"' && (!opts.mask_strings || !is_escaped_by_backslashes(bytes, i)) {
+        if bytes[i] == b'"' && !is_escaped_by_backslashes(bytes, i) {
             i = scan_typst_string(bytes, &mut out, i, opts.mask_strings);
             continue;
         }

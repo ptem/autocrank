@@ -27,7 +27,10 @@ pub use compile::parse_compile_error_summary;
 pub(crate) use compile::{compile_manuscript_pdf_cancellable, compile_manuscript_pdf_with_sandbox};
 #[cfg(test)]
 pub use compile::{derive_bibtex_command, summarize_compiler_failure};
-pub use fences::{ParsedManuscriptSource, extract_slot_inner_parts, parse_fenced_manuscript};
+pub use fences::{
+    ParsedManuscriptSource, extract_slot_inner_parts, parse_fenced_manuscript,
+    validate_manuscript_fences,
+};
 pub use format::{
     FormatFormFields, compute_page_geometry, load_global_manuscript_format,
     parse_format_config_fields, resolve_manuscript_format, save_global_manuscript_format,
@@ -59,12 +62,12 @@ pub use ops::{
     set_prose_setup_op, split_heading_op, update_manuscript_meta_op,
 };
 pub use precheck::extract_braced_args;
+#[cfg(test)]
+pub use precheck::run_manuscript_prechecks;
 pub use precheck::{
     extract_document_body, run_manuscript_prechecks_for_path,
     run_manuscript_prechecks_with_slot_evals,
 };
-#[cfg(test)]
-pub use precheck::{run_manuscript_prechecks, run_manuscript_prechecks_with_inspection};
 pub use proof_ops::{ProofPlacement, set_proof_placement_op};
 pub use render::{DiffHunk, DiffLineKind, strip_autocrank_fence_comments};
 pub use render_md::make_proof_sketch;

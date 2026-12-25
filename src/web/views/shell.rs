@@ -16,7 +16,7 @@ pub(super) fn thread_katex_macros(ws: &Workspace, thread_slug: &str) -> BTreeMap
 
 fn katex_macros_map(ws: &Workspace, td: &ThreadData, active_tab: &str) -> BTreeMap<String, String> {
     if active_tab == "manuscript" {
-        return crate::manuscript::workspace_katex_macros_map(ws, None);
+        return crate::manuscript::workspace_katex_macros_map(ws);
     }
     thread_katex_macros(ws, &td.slug)
 }
@@ -177,15 +177,8 @@ pub(super) fn inline_wordmark_svg() -> String {
         .replacen("<svg ", r#"<svg class="brand-logo" aria-hidden="true" "#, 1)
 }
 
-fn render_cooking_pan_svg(extra_cls: &str, clip_id: &str) -> String {
-    let cls = if extra_cls.is_empty() {
-        "swarm-icon cook-pan-svg".to_string()
-    } else {
-        format!("swarm-icon cook-pan-svg {extra_cls}")
-    };
-    format!(
-        r##"<svg class="{cls}" data-cook-pan="1" viewBox="0 0 100 92" aria-hidden="true"><defs><clipPath id="{clip_id}" clipPathUnits="userSpaceOnUse"><path d="M-80 -120 L180 -120 L180 67 L65 67 A27.5 5.4 0 0 1 10 67 L-80 67 Z"/></clipPath></defs><line class="pan-burner" data-pan-burner="1" x1="23.7" y1="86.4" x2="51.3" y2="86.4" stroke-width="3.0" stroke-linecap="round" opacity="0.52"/><g data-pan-rig="1"><g class="pan-back"><path class="pan-body" fill-rule="evenodd" d="M62.5 67.6 C66 67.2 69 65.8 73 64.2 L92.2 56.8 C95.2 55.6 97.4 57.5 96.7 60.1 C96.1 62.3 93.9 63.1 91.5 63.8 L72.5 69.8 C68.5 71 65.5 72.4 62.0 73.2 Z M93.35 59.8 A1.65 1.65 0 1 0 90.05 59.8 A1.65 1.65 0 1 0 93.35 59.8 Z"/><ellipse class="pan-cavity" cx="37.5" cy="67" rx="27.5" ry="5.4"/><path class="pan-back-rim" d="M10.6 67 A26.9 5.2 0 0 1 64.4 67" fill="none" stroke-width="1.2"/></g><g clip-path="url(#{clip_id})"><g data-pan-local="1"><g data-pan-slot="0" transform="translate(23.4,64.4) scale(0.96) rotate(-7)"><path class="glyph-accent glyph-thin" d="M-5.6 -7.4 L-5.6 7.4 M-2.2 -7.4 L-2.2 7.4 M-5.6 -7.4 L1.4 -7.4 C4.8 -7.4 6.4 -5.5 6.4 -3.1 C6.4 -0.7 4.8 1.2 1.4 1.2 L-2.2 1.2 M-5.6 7.4 L-2.2 7.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g><g data-pan-slot="1" transform="translate(37.5,65.2) scale(0.96) rotate(4)"><path class="glyph-ink" d="M-3.4 -6.4 C-1.0 -8.0 4.6 -7.6 5.2 -1.8 C5.6 3.4 3.2 7.4 -0.8 7.4 C-4.2 7.4 -5.8 5.0 -5.4 2.0 C-5.0 -0.8 -2.0 -2.2 1.0 -1.8 C3.4 -1.4 4.8 0.2 5.0 1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g><g data-pan-slot="2" transform="translate(51.6,64.4) scale(0.96) rotate(7)"><path class="glyph-accent" d="M-6.6 -4.6 C-5.2 -7.4 -2.8 -7.2 -1.4 -3.6 L1.4 3.6 C2.8 7.2 5.2 7.4 6.6 4.6 M5.2 -7.0 L-5.2 7.0" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g></g><g data-pan-world="1"></g></g><g class="pan-front"><path class="pan-body" d="M10 67 C11.4 76.4 16.1 81.8 22.2 81.8 L52.8 81.8 C58.9 81.8 63.6 76.4 65 67 A27.5 5.4 0 0 1 10 67 Z"/><path class="pan-front-lip" d="M10.6 67 A26.9 5.2 0 0 0 64.4 67" fill="none" stroke-width="1.35" stroke-linecap="round"/></g></g></svg>"##,
-    )
+fn render_cooking_pan_svg() -> &'static str {
+    r##"<svg class="swarm-icon cook-pan-svg swarm-strip-icon" data-cook-pan="1" viewBox="0 0 100 92" aria-hidden="true"><defs><clipPath id="cook-pan-clip-strip" clipPathUnits="userSpaceOnUse"><path d="M-80 -120 L180 -120 L180 67 L65 67 A27.5 5.4 0 0 1 10 67 L-80 67 Z"/></clipPath></defs><line class="pan-burner" data-pan-burner="1" x1="23.7" y1="86.4" x2="51.3" y2="86.4" stroke-width="3.0" stroke-linecap="round" opacity="0.52"/><g data-pan-rig="1"><g class="pan-back"><path class="pan-body" fill-rule="evenodd" d="M62.5 67.6 C66 67.2 69 65.8 73 64.2 L92.2 56.8 C95.2 55.6 97.4 57.5 96.7 60.1 C96.1 62.3 93.9 63.1 91.5 63.8 L72.5 69.8 C68.5 71 65.5 72.4 62.0 73.2 Z M93.35 59.8 A1.65 1.65 0 1 0 90.05 59.8 A1.65 1.65 0 1 0 93.35 59.8 Z"/><ellipse class="pan-cavity" cx="37.5" cy="67" rx="27.5" ry="5.4"/><path class="pan-back-rim" d="M10.6 67 A26.9 5.2 0 0 1 64.4 67" fill="none" stroke-width="1.2"/></g><g clip-path="url(#cook-pan-clip-strip)"><g data-pan-local="1"><g data-pan-slot="0" transform="translate(23.4,64.4) scale(0.96) rotate(-7)"><path class="glyph-accent glyph-thin" d="M-5.6 -7.4 L-5.6 7.4 M-2.2 -7.4 L-2.2 7.4 M-5.6 -7.4 L1.4 -7.4 C4.8 -7.4 6.4 -5.5 6.4 -3.1 C6.4 -0.7 4.8 1.2 1.4 1.2 L-2.2 1.2 M-5.6 7.4 L-2.2 7.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g><g data-pan-slot="1" transform="translate(37.5,65.2) scale(0.96) rotate(4)"><path class="glyph-ink" d="M-3.4 -6.4 C-1.0 -8.0 4.6 -7.6 5.2 -1.8 C5.6 3.4 3.2 7.4 -0.8 7.4 C-4.2 7.4 -5.8 5.0 -5.4 2.0 C-5.0 -0.8 -2.0 -2.2 1.0 -1.8 C3.4 -1.4 4.8 0.2 5.0 1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g><g data-pan-slot="2" transform="translate(51.6,64.4) scale(0.96) rotate(7)"><path class="glyph-accent" d="M-6.6 -4.6 C-5.2 -7.4 -2.8 -7.2 -1.4 -3.6 L1.4 3.6 C2.8 7.2 5.2 7.4 6.6 4.6 M5.2 -7.0 L-5.2 7.0" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g></g><g data-pan-world="1"></g></g><g class="pan-front"><path class="pan-body" d="M10 67 C11.4 76.4 16.1 81.8 22.2 81.8 L52.8 81.8 C58.9 81.8 63.6 76.4 65 67 A27.5 5.4 0 0 1 10 67 Z"/><path class="pan-front-lip" d="M10.6 67 A26.9 5.2 0 0 0 64.4 67" fill="none" stroke-width="1.35" stroke-linecap="round"/></g></g></svg>"##
 }
 
 pub(super) fn render_fallback_head_and_body(
@@ -233,7 +226,7 @@ fn render_swarm_strip(
     if mode.is_read_only() {
         return String::new();
     }
-    let pan_svg = render_cooking_pan_svg("swarm-strip-icon", "cook-pan-clip-strip");
+    let pan_svg = render_cooking_pan_svg();
     let Some(info) = summary else {
         return format!(
             r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false" hidden>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,

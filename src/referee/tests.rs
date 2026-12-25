@@ -2492,7 +2492,10 @@ fn fidelity_retains_removed_conventions_and_logs_call1_on_retry_error() {
             },
         ))
         .unwrap_err();
-    assert!(err.to_string().contains("provider failure on retry") || !err.to_string().is_empty());
+    assert!(
+        err.to_string().contains("provider failure on retry"),
+        "expected retry error message, got: {err:#}"
+    );
     let ledger = crate::ledger::load_run_ledger(root, None);
     assert_eq!(
         ledger.len(),
@@ -2884,4 +2887,38 @@ fn referee_prompt_rosetta_scoping_override_deltas_macros_fix_hint_and_excerpt_bu
             "{role:?} must include compact macro-prioritized unlinked hint:\n{p}"
         );
     }
+}
+
+#[test]
+fn spool_truncation_and_unhydrated_spool_classify_as_excerpt_coverage_abstain() {
+    let mut budget = ContextBudgetReport::default();
+    budget.record("spool_item", "@stacks/001A", 120, 900);
+    budget.record("unhydrated_spool", "@nlab/monad", 0, 0);
+
+    let mut notice = String::new();
+    super::prompt::render_packet_truncation_notice(&budget, &mut notice);
+    assert!(
+        notice.contains("EXCERPT_COVERAGE: ABSTAIN"),
+        "spool truncations must instruct EXCERPT_COVERAGE: ABSTAIN:\n{notice}"
+    );
+    assert!(
+        !notice.contains("CHECK_AUDIT: ABSTAIN"),
+        "spool-only truncations must NOT instruct CHECK_AUDIT: ABSTAIN:\n{notice}"
+    );
+    assert!(
+        notice.contains("omitted (spool not hydrated locally)"),
+        "unhydrated_spool must render human-readable omission:\n{notice}"
+    );
+    assert!(
+        !notice.contains("0 of 1 bytes") && !notice.contains("0 of 0 bytes"),
+        "unhydrated_spool must not print bogus byte counts:\n{notice}"
+    );
+    assert_eq!(
+        budget.truncated_items[1].format_log_summary(),
+        "@nlab/monad (unhydrated)"
+    );
+    assert_eq!(
+        budget.truncated_items[0].format_log_summary(),
+        "@stacks/001A (120/900B)"
+    );
 }

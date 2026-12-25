@@ -1047,3 +1047,49 @@ async fn oversized_manuscript_is_seam_audit_gate_and_honors_configured_cap() {
     assert!(!pre_unlim.is_over_seam_budget());
     assert!(pre_unlim.seam_budget_blocker().is_none());
 }
+
+#[test]
+fn validate_manuscript_fences_handles_custom_slot_and_ignores_end_prefix_comments() {
+    let raw = "\
+% autocrank:endnotes
+% autocrank:end_section
+% autocrank:begin t1/c1 mode=statement slot=intro-stmt local=abc hash=def
+\\begin{theorem}Statement.\\end{theorem}
+% autocrank:end t1/c1
+";
+    let errs = validate_manuscript_fences(raw, ManuscriptEngine::Tex, "manuscripts/p/paper.tex");
+    assert!(errs.is_empty(), "expected zero fence errors, got: {errs:?}");
+
+    let parsed = parse_fenced_manuscript(raw, ManuscriptEngine::Tex);
+    assert!(parsed.unclosed_fences.is_empty());
+    assert!(parsed.card_blocks.contains_key("intro-stmt"));
+
+    // Stray closing fences and duplicate IDs surface in hook diagnostics without aborting sync.
+    let bad = "\
+% autocrank:preamble-end
+% autocrank:prose p1
+First.
+% autocrank:end-prose p1
+% autocrank:prose p1
+Second.
+% autocrank:end-prose p1
+";
+    let bad_errs =
+        validate_manuscript_fences(bad, ManuscriptEngine::Tex, "manuscripts/p/paper.tex");
+    assert!(
+        bad_errs.iter().any(|e| e.contains("stray `preamble-end`")),
+        "expected stray preamble-end diagnostic: {bad_errs:?}"
+    );
+    assert!(
+        bad_errs
+            .iter()
+            .any(|e| e.contains("duplicate prose fence id `p1`")),
+        "expected duplicate prose diagnostic: {bad_errs:?}"
+    );
+    let bad_parsed = parse_fenced_manuscript(bad, ManuscriptEngine::Tex);
+    assert!(
+        bad_parsed.unclosed_fences.is_empty(),
+        "stray/duplicate diagnostics must not populate unclosed_fences: {:?}",
+        bad_parsed.unclosed_fences
+    );
+}

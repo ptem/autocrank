@@ -7,8 +7,8 @@ use super::{
     AuditCorpus, ContextBudgetReport, FidelityTarget, MAX_CHECK_DIFF_BYTES,
     MAX_EXCERPT_CLOSURE_NODES, MAX_INLINED_CHECK_BYTES, MAX_INLINED_EXCERPT_BYTES,
     MAX_INLINED_PROOF_FILE_BYTES, MAX_REFEREE_CHECK_STDERR_BYTES, MAX_REFEREE_CHECK_STDOUT_BYTES,
-    PromptRole, compose_fidelity_prompt, fence_lang_for_path, format_numbered_source,
-    git_show_file_bytes, render_unified_diff_tracked,
+    PromptRole, TruncatedPacketItem, compose_fidelity_prompt, fence_lang_for_path,
+    format_numbered_source, git_show_file_bytes, render_unified_diff_tracked,
 };
 use crate::library::parse_source_ref;
 use crate::merkle::{
@@ -1103,20 +1103,7 @@ fn render_cited_ambient_scopes_and_conflicts(
             cited_scopes.push((label, sc));
         }
     }
-    if cited_scopes.is_empty() {
-        return;
-    }
-
-    let target_scope = crate::conventions::resolve_thread_ambient_scope(
-        &ctx.ws.conventions,
-        Some(&ctx.thread.conventions),
-    );
     let target_label = format!("thread `{}`", ctx.thread.slug);
-    let conflicts = crate::conventions::detect_scope_default_conflicts(
-        &target_label,
-        &target_scope,
-        &cited_scopes,
-    );
     let mut used_cmds = BTreeSet::new();
     if ctx.use_anchors {
         for line in corpus.all_lines() {
@@ -1127,6 +1114,23 @@ fn render_cited_ambient_scopes_and_conflicts(
     }
     let symbol_conflict_lines =
         super::spools::collect_spool_symbol_conflicts(ctx, claim, &target_label, &used_cmds);
+    if cited_scopes.is_empty() && symbol_conflict_lines.is_empty() {
+        return;
+    }
+
+    let target_scope = crate::conventions::resolve_thread_ambient_scope(
+        &ctx.ws.conventions,
+        Some(&ctx.thread.conventions),
+    );
+    let conflicts = if cited_scopes.is_empty() {
+        Vec::new()
+    } else {
+        crate::conventions::detect_scope_default_conflicts(
+            &target_label,
+            &target_scope,
+            &cited_scopes,
+        )
+    };
     if !conflicts.is_empty() || !symbol_conflict_lines.is_empty() {
         out.push_str("### Convention conflicts (explicit contradictions; verify translation)\n");
         for c in &conflicts {
@@ -1156,33 +1160,37 @@ fn render_cited_ambient_scopes_and_conflicts(
         out.push('\n');
     }
 
-    out.push_str("### Standing assumptions of cited sources (unset defaults are unspecified, not contradictory)\n");
-    for (label, sc) in &cited_scopes {
-        let mut parts = Vec::new();
-        if let Some(ref assump) = sc.standing_assumptions {
-            parts.push(assump.clone());
+    if !cited_scopes.is_empty() {
+        out.push_str(
+            "### Standing assumptions of cited sources (unset defaults are unspecified, not contradictory)\n",
+        );
+        for (label, sc) in &cited_scopes {
+            let mut parts = Vec::new();
+            if let Some(ref assump) = sc.standing_assumptions {
+                parts.push(assump.clone());
+            }
+            if !sc.defaults.is_empty() {
+                let defs: Vec<String> = sc
+                    .defaults
+                    .iter()
+                    .map(|(k, v)| format!("`{k} = {v}`"))
+                    .collect();
+                parts.push(format!("defaults: {}", defs.join(", ")));
+            }
+            if !parts.is_empty() {
+                let line = format!("{label}: {}", parts.join(" | "));
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "CONV",
+                    &line,
+                    "- ",
+                    "  ",
+                );
+            }
         }
-        if !sc.defaults.is_empty() {
-            let defs: Vec<String> = sc
-                .defaults
-                .iter()
-                .map(|(k, v)| format!("`{k} = {v}`"))
-                .collect();
-            parts.push(format!("defaults: {}", defs.join(", ")));
-        }
-        if !parts.is_empty() {
-            let line = format!("{label}: {}", parts.join(" | "));
-            push_anchored_bullet(
-                out,
-                ctx.use_anchors.then_some(&mut *corpus),
-                "CONV",
-                &line,
-                "- ",
-                "  ",
-            );
-        }
+        out.push('\n');
     }
-    out.push('\n');
 }
 
 fn render_excerpt_shared_convs(
@@ -1555,16 +1563,6 @@ fn render_cited_sources_and_excerpts(
     excerpt_shared_convs
 }
 
-fn render_cited_spool_items(
-    ctx: &PromptCtx<'_>,
-    claim: &ClaimDoc,
-    out: &mut String,
-    corpus: &mut AuditCorpus,
-    budget: &mut ContextBudgetReport,
-) {
-    super::spools::render_cited_spool_items(ctx, claim, out, corpus, budget);
-}
-
 fn render_target_deps_and_sources(
     ctx: &PromptCtx<'_>,
     cid: &str,
@@ -1577,7 +1575,7 @@ fn render_target_deps_and_sources(
     render_upstream_deps_section(ctx, cid, claim, emitted_convs, out, corpus);
     render_used_by_section(ctx, cid, out);
     render_audited_excerpt_provenance(ctx, claim, out);
-    render_cited_spool_items(ctx, claim, out, corpus, budget);
+    super::spools::render_cited_spool_items(ctx, claim, out, corpus, budget);
     let excerpt_shared =
         render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus, budget);
     render_cited_ambient_scopes_and_conflicts(ctx, claim, out, corpus);
@@ -2100,25 +2098,31 @@ fn render_role_instructions(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &m
     }
 }
 
-fn render_packet_truncation_notice(budget: &ContextBudgetReport, out: &mut String) {
+pub(super) fn render_packet_truncation_notice(budget: &ContextBudgetReport, out: &mut String) {
     if budget.is_empty() {
         return;
     }
-    let has_checks = budget.truncated_items.iter().any(|i| i.kind != "excerpt");
-    let has_excerpts = budget.truncated_items.iter().any(|i| i.kind == "excerpt");
+    let has_checks = budget
+        .truncated_items
+        .iter()
+        .any(|i| !i.is_external_citation());
+    let has_excerpts = budget
+        .truncated_items
+        .iter()
+        .any(TruncatedPacketItem::is_external_citation);
     out.push_str("### Packet truncation notice\n");
     match (has_checks, has_excerpts) {
         (true, true) => {
             out.push_str(
-                "The following check and source excerpt artifacts exceeded the packet budget and were truncated. \
+                "The following check and source excerpt/spool artifacts exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
                  If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN`; \
-                 if verifying an external citation depends on omitted excerpt text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
+                 if verifying an external citation depends on omitted excerpt or spool text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
             );
         }
         (false, true) => {
             out.push_str(
-                "The following source excerpts exceeded the packet budget and were truncated or omitted. \
-                 If verifying an external citation depends on omitted excerpt text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
+                "The following source excerpts or spool citations exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
+                 If verifying an external citation depends on omitted excerpt or spool text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
             );
         }
         _ => {
@@ -2129,10 +2133,17 @@ fn render_packet_truncation_notice(budget: &ContextBudgetReport, out: &mut Strin
         }
     }
     for item in &budget.truncated_items {
-        out.push_str(&format!(
-            "- `{}` ({}): included {} of {} bytes\n",
-            item.label, item.kind, item.included_bytes, item.total_bytes
-        ));
+        if item.kind == "unhydrated_spool" {
+            out.push_str(&format!(
+                "- `{}` ({}): omitted (spool not hydrated locally)\n",
+                item.label, item.kind
+            ));
+        } else {
+            out.push_str(&format!(
+                "- `{}` ({}): included {} of {} bytes\n",
+                item.label, item.kind, item.included_bytes, item.total_bytes
+            ));
+        }
     }
     out.push('\n');
 }

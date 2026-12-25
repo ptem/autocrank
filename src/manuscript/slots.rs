@@ -121,42 +121,23 @@ fn find_manifest_card_slot<'a>(
 
 /// Surgically update a single card slot's body inside `manuscripts/<slug>/paper.{tex,typ}` while
 /// preserving surrounding prose, unmanaged TeX, and other card blocks.
-pub fn update_slot_block_in_file(
+/// Apply a single card-slot edit against an in-memory manuscript buffer without writing to disk.
+pub(super) fn apply_slot_edit_in_memory(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
+    manifest: &super::model::PaperManifest,
     slug: &str,
+    raw: &str,
     req: SlotEditRequest<'_>,
-) -> Result<SlotUpdateOutcome> {
-    let manifest = load_paper_manifest(&ws.root, slug)?;
+) -> Result<String> {
     let ManifestCardSlot {
         card_ref,
         mode,
         env,
         display_title,
         backing,
-    } = find_manifest_card_slot(&manifest, req.slot_id)
+    } = find_manifest_card_slot(manifest, req.slot_id)
         .ok_or_else(|| anyhow!("unknown card slot `{}` in manuscript `{slug}`", req.slot_id))?;
-
-    let dir = manuscript_dir(&ws.root, slug)?;
-    let src_path = dir.join(manifest.engine.source_filename());
-    let raw = if src_path.is_file() {
-        fs::read_to_string(&src_path)?
-    } else {
-        let _ = sync_manuscript_files(
-            ws,
-            ws_eval,
-            slug,
-            &CardSyncAction::PreserveExisting,
-            &BTreeMap::new(),
-        )?;
-        fs::read_to_string(&src_path)?
-    };
-    if let Some(exp) = req.expected_source_sha256
-        && !exp.is_empty()
-        && sha256_bytes(raw.as_bytes()) != exp
-    {
-        bail!("CONFLICT: manuscript changed on disk since you opened it; reload before saving");
-    }
 
     let normalized = raw.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
@@ -171,7 +152,7 @@ pub fn update_slot_block_in_file(
     };
 
     let existing_body = lines[start_idx + 1..end_idx].join("\n");
-    let link_ctx = RenderLinkContext::build(ws, &manifest);
+    let link_ctx = RenderLinkContext::build(ws, manifest);
 
     let (th, card_slug) = card_ref
         .split_once('/')
@@ -204,7 +185,7 @@ pub fn update_slot_block_in_file(
         sanitize_fence_lines(raw_override.trim(), manifest.engine)
     } else {
         let cur_parts = extract_slot_inner_parts(&existing_body, mode, manifest.engine);
-        if cur_parts.raw_wrapper_fallback && (req.statement.is_some() || req.proof.is_some()) {
+        if cur_parts.raw_wrapper_fallback {
             bail!(
                 "slot `{}` has a custom outer wrapper in {}; edit it directly in the TeX tab or pass raw body",
                 req.slot_id,
@@ -280,6 +261,41 @@ pub fn update_slot_block_in_file(
     if !joined.ends_with('\n') {
         joined.push('\n');
     }
+    Ok(joined)
+}
+
+pub fn update_slot_block_in_file(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    req: SlotEditRequest<'_>,
+) -> Result<SlotUpdateOutcome> {
+    let manifest = load_paper_manifest(&ws.root, slug)?;
+    let _ = find_manifest_card_slot(&manifest, req.slot_id)
+        .ok_or_else(|| anyhow!("unknown card slot `{}` in manuscript `{slug}`", req.slot_id))?;
+
+    let dir = manuscript_dir(&ws.root, slug)?;
+    let src_path = dir.join(manifest.engine.source_filename());
+    let raw = if src_path.is_file() {
+        fs::read_to_string(&src_path)?
+    } else {
+        let _ = sync_manuscript_files(
+            ws,
+            ws_eval,
+            slug,
+            &CardSyncAction::PreserveExisting,
+            &BTreeMap::new(),
+        )?;
+        fs::read_to_string(&src_path)?
+    };
+    if let Some(exp) = req.expected_source_sha256
+        && !exp.is_empty()
+        && sha256_bytes(raw.as_bytes()) != exp
+    {
+        bail!("CONFLICT: manuscript changed on disk since you opened it; reload before saving");
+    }
+
+    let joined = apply_slot_edit_in_memory(ws, ws_eval, &manifest, slug, &raw, req)?;
     atomic_write_bytes(&src_path, joined.as_bytes())?;
     Ok(SlotUpdateOutcome {
         source_sha256: sha256_bytes(joined.as_bytes()),
@@ -487,6 +503,62 @@ pub fn splice_backing_proofs_into_slot(
 
 /// Update a single prose block inside `paper.tex` (or `.typ`) surgically without altering any
 /// surrounding prose, unmanaged TeX, or card blocks.
+/// Apply a single prose-block edit against an in-memory manuscript buffer without writing to disk.
+pub(super) fn apply_prose_edit_in_memory(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    manifest: &super::model::PaperManifest,
+    raw: &str,
+    prose_id: &str,
+    new_text: &str,
+) -> Result<String> {
+    let pfx = manifest.engine.comment_prefix();
+    let start_tag = format!("{pfx} autocrank:prose {prose_id}");
+    let end_tag = format!("{pfx} autocrank:end-prose {prose_id}");
+    let clean_text = sanitize_fence_lines(new_text, manifest.engine);
+
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let start_idx = lines.iter().position(|l| l.trim() == start_tag);
+    let end_idx = start_idx.and_then(|s| {
+        lines[s + 1..]
+            .iter()
+            .position(|l| l.trim() == end_tag)
+            .map(|rel| s + 1 + rel)
+    });
+
+    if let (Some(si), Some(ei)) = (start_idx, end_idx) {
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 8);
+        for l in &lines[..=si] {
+            out_lines.push((*l).to_string());
+        }
+        if !clean_text.is_empty() {
+            for l in clean_text.lines() {
+                out_lines.push(l.to_string());
+            }
+        }
+        for l in &lines[ei..] {
+            out_lines.push((*l).to_string());
+        }
+        let mut joined = out_lines.join("\n");
+        if !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        Ok(joined)
+    } else {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(prose_id.to_string(), clean_text);
+        render_manuscript_source(
+            ws,
+            ws_eval,
+            manifest,
+            raw,
+            &overrides,
+            &CardSyncAction::PreserveExisting,
+        )
+    }
+}
+
 pub fn update_prose_block_in_file(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
@@ -509,51 +581,7 @@ pub fn update_prose_block_in_file(
     {
         bail!("CONFLICT: manuscript changed on disk since you opened it; reload before saving");
     }
-    let pfx = manifest.engine.comment_prefix();
-    let start_tag = format!("{pfx} autocrank:prose {prose_id}");
-    let end_tag = format!("{pfx} autocrank:end-prose {prose_id}");
-    let clean_text = sanitize_fence_lines(new_text, manifest.engine);
-
-    let normalized = raw.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.lines().collect();
-    let start_idx = lines.iter().position(|l| l.trim() == start_tag);
-    let end_idx = start_idx.and_then(|s| {
-        lines[s + 1..]
-            .iter()
-            .position(|l| l.trim() == end_tag)
-            .map(|rel| s + 1 + rel)
-    });
-
-    let updated = if let (Some(si), Some(ei)) = (start_idx, end_idx) {
-        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 8);
-        for l in &lines[..=si] {
-            out_lines.push((*l).to_string());
-        }
-        if !clean_text.is_empty() {
-            for l in clean_text.lines() {
-                out_lines.push(l.to_string());
-            }
-        }
-        for l in &lines[ei..] {
-            out_lines.push((*l).to_string());
-        }
-        let mut joined = out_lines.join("\n");
-        if !joined.ends_with('\n') {
-            joined.push('\n');
-        }
-        joined
-    } else {
-        let mut overrides = BTreeMap::new();
-        overrides.insert(prose_id.to_string(), clean_text);
-        render_manuscript_source(
-            ws,
-            ws_eval,
-            &manifest,
-            &raw,
-            &overrides,
-            &CardSyncAction::PreserveExisting,
-        )?
-    };
+    let updated = apply_prose_edit_in_memory(ws, ws_eval, &manifest, &raw, prose_id, new_text)?;
     atomic_write_bytes(&src_path, updated.as_bytes())?;
     Ok(sha256_bytes(updated.as_bytes()))
 }
@@ -847,6 +875,43 @@ pub fn apply_manuscript_slot_edit(
     let mutation = apply_manifest_slot_meta(&mut manifest, slug, input)?;
     let has_body_edit =
         input.statement.is_some() || input.proof.is_some() || input.raw_body.is_some();
+    let will_rewrite_target_wrapper = mutation.manifest_changed
+        && mutation.wrapper_changed
+        && was_fenced
+        && !has_body_edit
+        && matches!(
+            prev_state,
+            Some(
+                CardSyncState::LocalOverride
+                    | CardSyncState::CleanUpdate
+                    | CardSyncState::LocalConflict
+            )
+        );
+    let will_reassemble_target =
+        (input.statement.is_some() || input.proof.is_some()) && input.raw_body.is_none();
+    if will_rewrite_target_wrapper || will_reassemble_target {
+        preflight_slot_not_raw_fallback(
+            &existing_src,
+            manifest.engine,
+            &mutation.slot_id,
+            mutation.mode,
+        )
+        .map_err(SlotEditError::from_slot_op)?;
+    }
+    if mutation.changed_env.is_some()
+        && mutation.mode != CardRenderMode::Proof
+        && !mutation.card_ref.is_empty()
+    {
+        for pid in collect_companion_proof_slot_ids(&manifest, &mutation.card_ref) {
+            preflight_slot_not_raw_fallback(
+                &existing_src,
+                manifest.engine,
+                &pid,
+                CardRenderMode::Proof,
+            )
+            .map_err(SlotEditError::from_slot_op)?;
+        }
+    }
     let advance_local_baseline = mutation.wrapper_changed
         && slot_local_matches_upstream_fresh(ws, &old_manifest, &mutation.slot_id, &existing_src);
 
@@ -915,7 +980,7 @@ pub fn apply_manuscript_slot_edit(
         && !mutation.card_ref.is_empty()
     {
         sync_companion_proof_env(ws, ws_eval, slug, &mutation.card_ref, ne)
-            .map_err(SlotEditError::Internal)?;
+            .map_err(SlotEditError::from_slot_op)?;
     }
 
     let final_src = if mutation.manifest_changed || has_body_edit {
@@ -945,6 +1010,49 @@ pub fn apply_manuscript_slot_edit(
     })
 }
 
+fn preflight_slot_not_raw_fallback(
+    existing_src: &str,
+    engine: ManuscriptEngine,
+    slot_id: &str,
+    mode: CardRenderMode,
+) -> Result<()> {
+    let normalized = existing_src.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let Some((start_idx, end_idx, _, _)) = find_slot_fence_span(&lines, engine, slot_id) else {
+        return Ok(());
+    };
+    let existing_body = lines[start_idx + 1..end_idx].join("\n");
+    let cur_parts = extract_slot_inner_parts(&existing_body, mode, engine);
+    if cur_parts.raw_wrapper_fallback {
+        bail!(
+            "slot `{slot_id}` has a custom outer wrapper in {}; edit it directly in the TeX tab or pass raw body",
+            engine.source_filename()
+        );
+    }
+    Ok(())
+}
+
+fn collect_companion_proof_slot_ids(manifest: &PaperManifest, card_ref: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for sec in &manifest.sections {
+        for it in sec
+            .items
+            .iter()
+            .chain(sec.subsections.iter().flat_map(|sub| sub.items.iter()))
+        {
+            if let PaperItem::Card {
+                card, mode, slot, ..
+            } = it
+                && card == card_ref
+                && *mode == CardRenderMode::Proof
+            {
+                out.push(PaperItem::card_slot_id(card, *mode, slot.as_deref()));
+            }
+        }
+    }
+    out
+}
+
 /// When a statement-bearing slot changes `env`, also refresh any paired `Proof` slot's
 /// `[Proof of <Env>~\ref{<label>}]` wrapper in `paper.tex` so cross-references stay valid.
 pub fn sync_companion_proof_env(
@@ -958,7 +1066,11 @@ pub fn sync_companion_proof_env(
     let mut manifest = old_manifest.clone();
     let mut proof_slots: Vec<String> = Vec::new();
     for sec in &mut manifest.sections {
-        for it in &mut sec.items {
+        for it in sec.items.iter_mut().chain(
+            sec.subsections
+                .iter_mut()
+                .flat_map(|sub| sub.items.iter_mut()),
+        ) {
             if let PaperItem::Card {
                 card,
                 mode,
@@ -980,7 +1092,21 @@ pub fn sync_companion_proof_env(
     let dir = manuscript_dir(&ws.root, slug)?;
     let src_path = dir.join(manifest.engine.source_filename());
     let existing_src = read_optional_file(&src_path)?;
-    let advance_flags: Vec<(String, bool)> = proof_slots
+    let normalized = existing_src.replace("\r\n", "\n");
+    let src_lines: Vec<&str> = normalized.lines().collect();
+    let fenced_slots: Vec<String> = proof_slots
+        .into_iter()
+        .filter(|pid| find_slot_fence_span(&src_lines, manifest.engine, pid).is_some())
+        .collect();
+    for pid in &fenced_slots {
+        preflight_slot_not_raw_fallback(
+            &existing_src,
+            manifest.engine,
+            pid,
+            CardRenderMode::Proof,
+        )?;
+    }
+    let advance_flags: Vec<(String, bool)> = fenced_slots
         .iter()
         .map(|pid| {
             let adv = slot_local_matches_upstream_fresh(ws, &old_manifest, pid, &existing_src);
@@ -1049,5 +1175,169 @@ mod tests {
         .unwrap();
         assert!(changed);
         assert_eq!(backing, vec!["t1/helper-a", "t2/helper-b"]);
+    }
+
+    #[test]
+    fn raw_wrapper_fallback_preflight_prevents_double_wrap_and_manifest_drift() {
+        use crate::manuscript::model::PaperSubsection;
+        use crate::model::{CardKind, VerificationMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "slot-wrap", "t1", VerificationMode::Informal)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Main Result", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "h1", "Helper", CardKind::Claim).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = crate::merkle::evaluate_workspace(&ws);
+
+        crate::manuscript::create_manuscript(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            "Paper One",
+            vec![],
+            ManuscriptEngine::Tex,
+        )
+        .unwrap();
+        let mut m = load_paper_manifest(root, "paper-one").unwrap();
+        m.sections = vec![crate::manuscript::PaperSection {
+            id: "s1".into(),
+            title: "Main".into(),
+            level: 1,
+            appendix: false,
+            items: vec![PaperItem::Card {
+                card: "t1/c1".into(),
+                mode: CardRenderMode::Statement,
+                env: CardEnvKind::Theorem,
+                slot: Some("c1-stmt".into()),
+                display_title: None,
+                backing: Vec::new(),
+                extra: BTreeMap::new(),
+            }],
+            subsections: vec![PaperSubsection {
+                id: "sub1".into(),
+                title: "Deferred Proofs".into(),
+                items: vec![PaperItem::Card {
+                    card: "t1/c1".into(),
+                    mode: CardRenderMode::Proof,
+                    env: CardEnvKind::Theorem,
+                    slot: Some("c1-pf".into()),
+                    display_title: None,
+                    backing: Vec::new(),
+                    extra: BTreeMap::new(),
+                }],
+                extra: BTreeMap::new(),
+            }],
+            extra: BTreeMap::new(),
+        }];
+        save_paper_manifest(root, "paper-one", &m).unwrap();
+        sync_manuscript_files(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            &CardSyncAction::PreserveExisting,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let tex_path = root.join("manuscripts/paper-one/paper.tex");
+        let toml_path = root.join("manuscripts/paper-one/paper.toml");
+
+        // 1. Hand-edit `c1-stmt` into a custom raw wrapper.
+        update_slot_block_in_file(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            SlotEditRequest {
+                slot_id: "c1-stmt",
+                statement: None,
+                proof: None,
+                raw_body: Some("\\custombox{Hand-styled statement}"),
+                expected_source_sha256: None,
+                advance_local_baseline: false,
+            },
+        )
+        .unwrap();
+        let tex_before = fs::read_to_string(&tex_path).unwrap();
+        let toml_before = fs::read_to_string(&toml_path).unwrap();
+
+        // Wrapper-rewriting edit (`display_title`) must fail as BadInput WITHOUT mutating paper.toml or paper.tex.
+        let err = apply_manuscript_slot_edit(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            &ApplySlotEditInput {
+                slot_id: "c1-stmt",
+                display_title: DisplayTitleEdit::Set("Renamed Title".into()),
+                ..Default::default()
+            },
+        )
+        .expect_err("wrapper rewrite on custom raw_wrapper_fallback slot must fail");
+        assert!(matches!(err, SlotEditError::BadInput(_)));
+        assert_eq!(fs::read_to_string(&tex_path).unwrap(), tex_before);
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), toml_before);
+
+        // Backing-only edit must still succeed on the custom-wrapped slot.
+        apply_manuscript_slot_edit(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            &ApplySlotEditInput {
+                slot_id: "c1-stmt",
+                add_backing: &["t1/h1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 2. Restore `c1-stmt` to standard wrapper, hand-edit subsection companion `c1-pf`,
+        //    and verify changing `c1-stmt`'s env fails cleanly BEFORE saving paper.toml.
+        update_slot_block_in_file(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            SlotEditRequest {
+                slot_id: "c1-stmt",
+                statement: None,
+                proof: None,
+                raw_body: Some(
+                    "\\begin{theorem}[Main Result]\\label{theorem:c1}\nBody.\n\\end{theorem}",
+                ),
+                expected_source_sha256: None,
+                advance_local_baseline: false,
+            },
+        )
+        .unwrap();
+        update_slot_block_in_file(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            SlotEditRequest {
+                slot_id: "c1-pf",
+                statement: None,
+                proof: None,
+                raw_body: Some("\\customproof{Custom companion proof}"),
+                expected_source_sha256: None,
+                advance_local_baseline: false,
+            },
+        )
+        .unwrap();
+        let tex_before2 = fs::read_to_string(&tex_path).unwrap();
+        let toml_before2 = fs::read_to_string(&toml_path).unwrap();
+        let err2 = apply_manuscript_slot_edit(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            &ApplySlotEditInput {
+                slot_id: "c1-stmt",
+                env: Some("proposition"),
+                ..Default::default()
+            },
+        )
+        .expect_err("env change must preflight custom-wrapped subsection companion proof slot");
+        assert!(matches!(err2, SlotEditError::BadInput(_)));
+        assert_eq!(fs::read_to_string(&tex_path).unwrap(), tex_before2);
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), toml_before2);
     }
 }

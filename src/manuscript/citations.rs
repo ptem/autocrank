@@ -744,6 +744,16 @@ pub(super) fn extract_document_cite_keys(raw: &str, is_typst: bool) -> Vec<(usiz
     }
 }
 
+/// Extract citation keys directly from a document-body fragment (without stripping
+/// `\begin{document}` / `\end{document}` boundaries) for Gerby chapter export.
+pub(super) fn extract_body_cite_keys(body: &str, is_typst: bool) -> Vec<(usize, String)> {
+    if is_typst {
+        extract_typst_citation_data(body).0
+    } else {
+        extract_tex_citation_data(body, body, 1).cites
+    }
+}
+
 struct CitationIndex<'a> {
     known_keys: BTreeSet<String>,
     lib_key_map: BTreeMap<String, Vec<String>>,

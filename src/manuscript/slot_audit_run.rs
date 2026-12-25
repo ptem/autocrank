@@ -1115,7 +1115,7 @@ mod tests {
         CardEnvKind, CardSyncAction, ManuscriptEngine, PaperItem, PaperSection, SlotEditRequest,
         SlotProofState, create_manuscript, evaluate_all_slot_audits, inspect_manuscript,
         load_manuscript_slot_receipts, load_paper_manifest,
-        run_manuscript_prechecks_with_inspection, save_paper_manifest, sync_manuscript_files,
+        run_manuscript_prechecks_with_slot_evals, save_paper_manifest, sync_manuscript_files,
         update_prose_block_in_file, update_slot_block_in_file,
     };
     use crate::merkle::evaluate_workspace;
@@ -1257,12 +1257,13 @@ mod tests {
         let (_tmp, ws) = setup_slot_audit_fixture();
         let ws_eval = evaluate_workspace(&ws);
         let insp0 = inspect_manuscript(&ws, &ws_eval, "paper-one").unwrap();
-        let pre0 = run_manuscript_prechecks_with_inspection(
+        let pre0 = run_manuscript_prechecks_with_slot_evals(
             &insp0.source_raw,
             &insp0.manifest.rel_source_path("paper-one"),
             Some(&ws),
             None,
             Some(&insp0),
+            None,
         );
         assert!(
             !pre0
@@ -1403,12 +1404,13 @@ mod tests {
         let insp_mod = inspect_manuscript(&ws, &ws_eval, "paper-one").unwrap();
 
         // Unchecked overrides -> non-blocking warnings only.
-        let pre_unck = run_manuscript_prechecks_with_inspection(
+        let pre_unck = run_manuscript_prechecks_with_slot_evals(
             &insp_mod.source_raw,
             &insp_mod.manifest.rel_source_path("paper-one"),
             Some(&ws),
             None,
             Some(&insp_mod),
+            None,
         );
         assert!(
             pre_unck
@@ -1446,12 +1448,13 @@ mod tests {
             },
         )
         .unwrap();
-        let pre_abs = run_manuscript_prechecks_with_inspection(
+        let pre_abs = run_manuscript_prechecks_with_slot_evals(
             &insp_mod.source_raw,
             &insp_mod.manifest.rel_source_path("paper-one"),
             Some(&ws),
             None,
             Some(&insp_mod),
+            None,
         );
         assert!(
             pre_abs
@@ -1499,12 +1502,13 @@ mod tests {
             },
         )
         .unwrap();
-        let pre_blk = run_manuscript_prechecks_with_inspection(
+        let pre_blk = run_manuscript_prechecks_with_slot_evals(
             &insp_mod.source_raw,
             &insp_mod.manifest.rel_source_path("paper-one"),
             Some(&ws),
             None,
             Some(&insp_mod),
+            None,
         );
         assert!(
             pre_blk
@@ -1552,12 +1556,13 @@ mod tests {
             },
         )
         .unwrap();
-        let pre_ok = run_manuscript_prechecks_with_inspection(
+        let pre_ok = run_manuscript_prechecks_with_slot_evals(
             &insp_mod.source_raw,
             &insp_mod.manifest.rel_source_path("paper-one"),
             Some(&ws),
             None,
             Some(&insp_mod),
+            None,
         );
         assert!(
             !pre_ok

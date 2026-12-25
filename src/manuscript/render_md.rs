@@ -413,7 +413,155 @@ pub struct WikilinkResolveScope<'a> {
 
 enum MaskItem {
     Raw(String),
+    InlineCode(String),
     FencedCode(String),
+}
+
+enum InlineCodeSpan {
+    Code(usize, String),
+    /// Single-backtick wikilink `` `[[...]]` ``: returns the byte index of its closing
+    /// backtick so `mask_protected_spans` still masks math inside the label while
+    /// preventing the closing tick from pairing with later backticks.
+    WikilinkClose(usize),
+}
+
+fn is_block_start_after_nl(bytes: &[u8], line_start: usize) -> bool {
+    let mut p = line_start;
+    let mut spaces = 0usize;
+    while p < bytes.len() && bytes[p] == b' ' && spaces < 3 {
+        p += 1;
+        spaces += 1;
+    }
+    let Some(&first) = bytes.get(p) else {
+        return false;
+    };
+    if first == b'#' {
+        let mut q = p;
+        while q < bytes.len() && bytes[q] == b'#' {
+            q += 1;
+        }
+        if q - p <= 6 && matches!(bytes.get(q), None | Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            return true;
+        }
+    }
+    if first == b'>' {
+        return true;
+    }
+    if bytes[p..].starts_with(b"```")
+        || bytes[p..].starts_with(b"~~~")
+        || bytes[p..].starts_with(b"\\[")
+        || bytes[p..].starts_with(b"$$")
+        || bytes[p..].starts_with(b"\\begin{")
+    {
+        return true;
+    }
+    if matches!(first, b'-' | b'*' | b'+') && matches!(bytes.get(p + 1), Some(b' ' | b'\t')) {
+        return true;
+    }
+    if first.is_ascii_digit() {
+        let mut q = p;
+        while q < bytes.len() && bytes[q].is_ascii_digit() {
+            q += 1;
+        }
+        if matches!(bytes.get(q), Some(b'.' | b')'))
+            && matches!(bytes.get(q + 1), Some(b' ' | b'\t'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn consume_inline_code_span(input: &str, i: usize) -> Option<InlineCodeSpan> {
+    let bytes = input.as_bytes();
+    if bytes.get(i).copied() != Some(b'`') {
+        return None;
+    }
+    let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+    let body_start = i + tick_len;
+    let mut k = body_start;
+    while k < bytes.len() {
+        if bytes[k] == b'`' {
+            let run = bytes[k..].iter().take_while(|&&b| b == b'`').count();
+            if run == tick_len {
+                let raw_inner = &input[body_start..k];
+                // Preserve single-backtick wikilinks `` `[[...]]` `` for `convert_inline_md`,
+                // neutralizing the closing tick while letting math inside labels still be masked.
+                if tick_len == 1
+                    && raw_inner.starts_with("[[")
+                    && raw_inner.ends_with("]]")
+                    && !raw_inner.contains('\n')
+                {
+                    return Some(InlineCodeSpan::WikilinkClose(k));
+                }
+                let mut content = raw_inner;
+                if content.len() >= 2
+                    && content.starts_with(' ')
+                    && content.ends_with(' ')
+                    && !content.bytes().all(|b| b == b' ')
+                {
+                    content = &content[1..content.len() - 1];
+                }
+                let normalized = content.replace('\n', " ");
+                return Some(InlineCodeSpan::Code(k + run, normalized));
+            }
+            k += run;
+            continue;
+        }
+        if bytes[k] == b'\n'
+            && (bytes.get(k + 1).copied() == Some(b'\n') || is_block_start_after_nl(bytes, k + 1))
+        {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+fn render_inline_code_for_engine(code: &str, engine: ManuscriptEngine) -> String {
+    let mut out = String::with_capacity(code.len() + 12);
+    match engine {
+        ManuscriptEngine::Tex => {
+            out.push_str("\\texttt{");
+            for c in code.chars() {
+                match c {
+                    '\\' => out.push_str("\\textbackslash{}"),
+                    '{' => out.push_str("\\{"),
+                    '}' => out.push_str("\\}"),
+                    '$' => out.push_str("\\$"),
+                    '~' => out.push_str("\\textasciitilde{}"),
+                    '_' => out.push_str("\\_"),
+                    '%' => out.push_str("\\%"),
+                    '#' => out.push_str("\\#"),
+                    '&' => out.push_str("\\&"),
+                    '^' => out.push_str("\\textasciicircum{}"),
+                    other => out.push(other),
+                }
+            }
+            out.push('}');
+        }
+        ManuscriptEngine::Typst => {
+            if code.contains('`') {
+                // In Typst, `` is an empty raw literal and ```... parses a leading word as a
+                // language tag, so emit `#raw("...");` (terminated with `;` so adjacent `(`, `[`,
+                // `;`, or `.foo` are never parsed as chained calls/field accesses).
+                out.push_str("#raw(\"");
+                for c in code.chars() {
+                    match c {
+                        '\\' => out.push_str("\\\\"),
+                        '"' => out.push_str("\\\""),
+                        other => out.push(other),
+                    }
+                }
+                out.push_str("\");");
+            } else {
+                out.push('`');
+                out.push_str(code);
+                out.push('`');
+            }
+        }
+    }
+    out
 }
 
 fn consume_fenced_code_block(input: &str, i: usize) -> Option<(usize, String)> {
@@ -475,13 +623,44 @@ fn mask_protected_spans(input: &str) -> (String, Vec<MaskItem>) {
     let mut masked = String::with_capacity(input.len() + 32);
     let mut items: Vec<MaskItem> = Vec::new();
     let mut i = 0usize;
+    let mut skip_backtick_at: Option<usize> = None;
 
     while i < bytes.len() {
+        if skip_backtick_at == Some(i) {
+            skip_backtick_at = None;
+            masked.push('`');
+            i += 1;
+            continue;
+        }
         if let Some((next_i, code_body)) = consume_fenced_code_block(input, i) {
             let idx = items.len();
             items.push(MaskItem::FencedCode(code_body));
             masked.push_str(&format!("{MASK_OPEN}AC{idx}{MASK_CLOSE}\n"));
             i = next_i;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            if let Some(span) = consume_inline_code_span(input, i) {
+                match span {
+                    InlineCodeSpan::Code(next_i, inline_code) => {
+                        let idx = items.len();
+                        items.push(MaskItem::InlineCode(inline_code));
+                        masked.push_str(&format!("{MASK_OPEN}AC{idx}{MASK_CLOSE}"));
+                        i = next_i;
+                    }
+                    InlineCodeSpan::WikilinkClose(close_i) => {
+                        skip_backtick_at = Some(close_i);
+                        masked.push('`');
+                        i += 1;
+                    }
+                }
+            } else {
+                // CommonMark §6.1: emit an unmatched backtick run atomically as literal text
+                // so LaTeX ``...'' double quotes never split into a single-tick code opener.
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                masked.push_str(&input[i..i + run]);
+                i += run;
+            }
             continue;
         }
         if let Some(next_i) = consume_math_span(input, i)
@@ -514,6 +693,9 @@ fn unmask_protected_spans(text: &str, items: &[MaskItem], engine: ManuscriptEngi
         {
             match item {
                 MaskItem::Raw(raw) => out.push_str(raw),
+                MaskItem::InlineCode(code) => {
+                    out.push_str(&render_inline_code_for_engine(code, engine));
+                }
                 MaskItem::FencedCode(code) => match engine {
                     ManuscriptEngine::Tex => {
                         out.push_str("\\begin{verbatim}\n");
@@ -819,44 +1001,7 @@ fn convert_inline_md(
             continue;
         }
 
-        // 4. Inline code `` `...` ``
-        if chars[i] == '`'
-            && let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`')
-        {
-            flush_plain(&mut plain, &mut out);
-            match engine {
-                ManuscriptEngine::Tex => {
-                    out.push_str("\\texttt{");
-                    for &c in &chars[i + 1..i + 1 + rel] {
-                        match c {
-                            '\\' => out.push_str("\\textbackslash{}"),
-                            '{' => out.push_str("\\{"),
-                            '}' => out.push_str("\\}"),
-                            '$' => out.push_str("\\$"),
-                            '~' => out.push_str("\\textasciitilde{}"),
-                            '_' => out.push_str("\\_"),
-                            '%' => out.push_str("\\%"),
-                            '#' => out.push_str("\\#"),
-                            '&' => out.push_str("\\&"),
-                            '^' => out.push_str("\\textasciicircum{}"),
-                            other => out.push(other),
-                        }
-                    }
-                    out.push('}');
-                }
-                ManuscriptEngine::Typst => {
-                    out.push('`');
-                    for &c in &chars[i + 1..i + 1 + rel] {
-                        out.push(c);
-                    }
-                    out.push('`');
-                }
-            }
-            i = i + 1 + rel + 1;
-            continue;
-        }
-
-        // 5. Italics `*...*`
+        // 4. Italics `*...*` (inline code is already masked by `mask_protected_spans`)
         if chars[i] == '*'
             && (i == 0 || !chars[i - 1].is_alphanumeric())
             && let Some(end_em) = find_single_emphasis_end(&chars, i + 1)
@@ -1144,6 +1289,86 @@ mod tests {
         assert!(typ.contains("@lemma:lem-a"));
         assert!(typ.contains("Helper Bound"));
         assert!(!typ.contains("[["));
+
+        // Backtick-wrapped wikilink followed by inline code on the same line or in an adjacent
+        // list item must resolve the wikilink and preserve both code and list structure.
+        let same_line = "By `[[lem-a]]` and `x_1`.";
+        let mut unplaced_sl = Vec::new();
+        let mut scope_sl = WikilinkResolveScope {
+            ctx: &ctx,
+            owner_thread: "t1",
+            owner_deps: &[],
+            slot_backing: &[],
+            engine: ManuscriptEngine::Tex,
+            unplaced_out: &mut unplaced_sl,
+        };
+        let tex_sl = convert_card_markdown(same_line, ManuscriptEngine::Tex, Some(&mut scope_sl));
+        assert_eq!(tex_sl, "By Lemma~\\ref{lemma:lem-a} and \\texttt{x\\_1}.");
+
+        // Math inside a backtick-wrapped wikilink label must stay protected from TeX escaping
+        // while later inline code on the same line still renders cleanly.
+        let math_label = "By `[[lem-a|$x_1^2$ bound]]` and `y_0`.";
+        let mut unplaced_ml = Vec::new();
+        let mut scope_ml = WikilinkResolveScope {
+            ctx: &ctx,
+            owner_thread: "t1",
+            owner_deps: &[],
+            slot_backing: &[],
+            engine: ManuscriptEngine::Tex,
+            unplaced_out: &mut unplaced_ml,
+        };
+        let tex_ml = convert_card_markdown(math_label, ManuscriptEngine::Tex, Some(&mut scope_ml));
+        assert_eq!(
+            tex_ml,
+            "By $x_1^2$ bound~\\ref{lemma:lem-a} and \\texttt{y\\_0}."
+        );
+
+        let list_md = "- see `[[lem-a]]`\n- use `foo`";
+        let mut unplaced_list = Vec::new();
+        let mut scope_list = WikilinkResolveScope {
+            ctx: &ctx,
+            owner_thread: "t1",
+            owner_deps: &[],
+            slot_backing: &[],
+            engine: ManuscriptEngine::Tex,
+            unplaced_out: &mut unplaced_list,
+        };
+        let tex_list = convert_card_markdown(list_md, ManuscriptEngine::Tex, Some(&mut scope_list));
+        assert!(
+            tex_list.contains("\\item see Lemma~\\ref{lemma:lem-a}"),
+            "{tex_list:?}"
+        );
+        assert!(
+            tex_list.contains("\\item use \\texttt{foo}"),
+            "{tex_list:?}"
+        );
+
+        // Unclosed backtick in one list item must not swallow the next list item.
+        let unclosed_list = "- see `broken\n- use `bar`";
+        let tex_unclosed = convert_card_markdown(unclosed_list, ManuscriptEngine::Tex, None);
+        assert!(
+            tex_unclosed.contains("\\item use \\texttt{bar}"),
+            "{tex_unclosed:?}"
+        );
+
+        // LaTeX double quotes ``...'' must stay literal and never swallow math or inline code.
+        let latex_quotes = "We say ``good'' for $y_1^2$ using `foo`.";
+        let tex_quotes = convert_card_markdown(latex_quotes, ManuscriptEngine::Tex, None);
+        assert_eq!(
+            tex_quotes,
+            "We say ``good'' for $y_1^2$ using \\texttt{foo}."
+        );
+
+        // Unmatched backticks across display math must not swallow the display math block.
+        let cross_math = "the `canonical' map\n\\[ f(x) = y \\]\nand the `natural' one";
+        let tex_cm = convert_card_markdown(cross_math, ManuscriptEngine::Tex, None);
+        assert!(tex_cm.contains("\\[ f(x) = y \\]"), "{tex_cm:?}");
+        assert!(!tex_cm.contains("\\texttt{"), "{tex_cm:?}");
+
+        // Typst inline code containing a backtick emits `#raw("...");` so trailing `(x)` or `;`
+        // is never parsed as a call or swallowed by the `#`-expression.
+        let typ_tick = convert_card_markdown("Use `` a`b ``(x).", ManuscriptEngine::Typst, None);
+        assert_eq!(typ_tick, "Use #raw(\"a`b\");(x).");
     }
 
     #[test]

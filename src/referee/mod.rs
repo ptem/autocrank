@@ -26,13 +26,36 @@ pub(super) const MAX_QUOTE_RETRY_CORPUS_BYTES: usize = 24_000;
 pub(super) const QUOTE_RETRY_MAX_SECS: u64 = 90;
 pub(super) const QUOTE_RETRY_MIN_REMAINING_SECS: u64 = 15;
 
-/// Record of one check script, local Lean import, or diff clipped to stay within packet byte caps.
+/// Record of one check script, local Lean import, excerpt, spool item, or diff clipped or omitted
+/// to stay within packet byte caps (or because a spool is unhydrated locally).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TruncatedPacketItem {
     pub kind: &'static str,
     pub label: String,
     pub included_bytes: usize,
     pub total_bytes: usize,
+}
+
+impl TruncatedPacketItem {
+    /// True when this item is an external literature citation (`excerpt` or `spool_*` /
+    /// `unhydrated_spool`) audited under `EXCERPT_COVERAGE` rather than a local check artifact.
+    pub fn is_external_citation(&self) -> bool {
+        matches!(
+            self.kind,
+            "excerpt" | "spool_def" | "spool_item" | "unhydrated_spool"
+        )
+    }
+
+    pub fn format_log_summary(&self) -> String {
+        if self.kind == "unhydrated_spool" {
+            format!("{} (unhydrated)", self.label)
+        } else {
+            format!(
+                "{} ({}/{}B)",
+                self.label, self.included_bytes, self.total_bytes
+            )
+        }
+    }
 }
 
 /// Explicit report of any packet content clipped during `compose_referee_packet*`.

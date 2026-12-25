@@ -130,10 +130,6 @@ pub fn compose_manuscript_prompt(rel_path: &str, body: &str) -> String {
     )
 }
 
-fn is_none_like(s: &str) -> bool {
-    crate::model::is_none_like(s)
-}
-
 /// Parse the whole-manuscript referee verdict and enforce deterministic consistency:
 /// any non-empty `MUST_FIX` item demotes `PASS` to `NEEDS_REVISION`.
 pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
@@ -176,7 +172,7 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
     let clean_bullets = |lines: Vec<String>| -> Vec<String> {
         lines
             .into_iter()
-            .filter(|l| !is_none_like(l))
+            .filter(|l| !crate::model::is_none_like(l))
             .map(|l| l.trim_start_matches(['-', '*', '•']).trim().to_string())
             .filter(|l| !l.is_empty())
             .collect()

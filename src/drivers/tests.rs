@@ -2981,3 +2981,25 @@ fn http_driver_redacts_urls_and_refuses_redirects() {
         let _ = srv.await;
     });
 }
+
+#[tokio::test]
+async fn read_bounded_stream_preserves_multibyte_utf8_across_8kb_chunk_boundary() {
+    // Place 3-byte UTF-8 math symbols right across byte 8192 so chunked reads split them mid-codepoint.
+    let mut payload = "a".repeat(8191);
+    payload.push_str("∀x ∈ ℝ → ∃y\n");
+    let expected = payload.clone();
+
+    let mut seen_lines = Vec::new();
+    let got = super::cli::read_bounded_stream(std::io::Cursor::new(payload.into_bytes()), |l| {
+        seen_lines.push(l.to_string());
+    })
+    .await;
+
+    assert!(
+        !got.contains('\u{FFFD}'),
+        "chunked UTF-8 stream must not corrupt multi-byte chars across 8 KB boundaries"
+    );
+    assert_eq!(got, expected);
+    assert_eq!(seen_lines.len(), 1);
+    assert_eq!(seen_lines[0], expected);
+}

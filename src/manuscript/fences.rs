@@ -1,6 +1,6 @@
 use super::model::{CardRenderMode, ManuscriptEngine};
 use super::render_md::find_matching_tex_bracket;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedSlotParts {
@@ -50,162 +50,296 @@ pub(super) fn parse_kv_tokens(rest: &str) -> (String, BTreeMap<String, String>) 
     (first, map)
 }
 
-pub fn parse_fenced_manuscript(raw: &str, engine: ManuscriptEngine) -> ParsedManuscriptSource {
-    let prefix = engine.comment_prefix();
-    let marker = format!("{prefix} autocrank:");
-    let mut out = ParsedManuscriptSource::default();
+enum FenceDirective<'a> {
+    PreambleBegin,
+    PreambleEnd,
+    AbstractBegin,
+    AbstractEnd,
+    ProseBegin(&'a str),
+    ProseEnd(&'a str),
+    CardBegin {
+        slot: String,
+        card_ref: String,
+        local_hash: String,
+        merkle_hash: String,
+    },
+    CardEnd(&'a str),
+}
 
-    enum ActiveFence {
-        Preamble(Vec<String>),
-        Prose {
-            id: String,
-            lines: Vec<String>,
-        },
-        Card {
-            slot: String,
-            card_ref: String,
-            local_hash: String,
-            merkle_hash: String,
-            lines: Vec<String>,
-        },
+enum ActiveFence {
+    Preamble {
+        start_line: usize,
+        lines: Vec<String>,
+    },
+    Prose {
+        start_line: usize,
+        id: String,
+        lines: Vec<String>,
+    },
+    Card {
+        start_line: usize,
+        slot: String,
+        card_ref: String,
+        local_hash: String,
+        merkle_hash: String,
+        lines: Vec<String>,
+    },
+}
+
+impl ActiveFence {
+    fn describe(&self) -> String {
+        match self {
+            Self::Preamble { .. } => "preamble".to_string(),
+            Self::Prose { id, .. } => format!("prose `{id}`"),
+            Self::Card { slot, .. } => format!("card `{slot}`"),
+        }
     }
 
-    let describe_fence = |f: &ActiveFence| match f {
-        ActiveFence::Preamble(_) => "preamble".to_string(),
-        ActiveFence::Prose { id, .. } => format!("prose `{id}`"),
-        ActiveFence::Card { slot, .. } => format!("card `{slot}`"),
-    };
-    let mut active: Option<ActiveFence> = None;
-    let mut in_body = engine == ManuscriptEngine::Typst;
-    let mut in_abstract_container = false;
+    fn diag_parts(&self) -> (&'static str, &str, usize) {
+        match self {
+            Self::Preamble { start_line, .. } => ("preamble", "", *start_line),
+            Self::Prose { start_line, id, .. } => ("prose", id.as_str(), *start_line),
+            Self::Card {
+                start_line, slot, ..
+            } => ("card", slot.as_str(), *start_line),
+        }
+    }
+}
 
-    for (idx, line) in raw.replace("\r\n", "\n").lines().enumerate() {
-        let ln = idx + 1;
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(&marker) {
-            let rest = rest.trim();
-            if rest == "preamble-begin" {
-                if let Some(prev) = active.replace(ActiveFence::Preamble(Vec::new())) {
-                    out.unclosed_fences.push(format!(
-                        "unclosed {} before line {ln}",
-                        describe_fence(&prev)
-                    ));
+fn parse_fence_directive(rest: &str) -> Option<FenceDirective<'_>> {
+    if rest == "preamble-begin" {
+        return Some(FenceDirective::PreambleBegin);
+    }
+    if rest == "preamble-end" {
+        return Some(FenceDirective::PreambleEnd);
+    }
+    if rest == "abstract-begin" {
+        return Some(FenceDirective::AbstractBegin);
+    }
+    if rest == "abstract-end" {
+        return Some(FenceDirective::AbstractEnd);
+    }
+    if let Some(prose_rest) = rest.strip_prefix("prose ") {
+        let id = prose_rest.split_whitespace().next().unwrap_or("").trim();
+        if !id.is_empty() {
+            return Some(FenceDirective::ProseBegin(id));
+        }
+        return None;
+    }
+    if rest == "end-prose" {
+        return Some(FenceDirective::ProseEnd(""));
+    }
+    if let Some(end_prose) = rest.strip_prefix("end-prose ") {
+        return Some(FenceDirective::ProseEnd(end_prose.trim()));
+    }
+    if let Some(begin_rest) = rest.strip_prefix("begin ") {
+        let (card_ref, kv) = parse_kv_tokens(begin_rest);
+        let mode = kv
+            .get("mode")
+            .cloned()
+            .unwrap_or_else(|| "full".to_string());
+        let slot = kv
+            .get("slot")
+            .cloned()
+            .unwrap_or_else(|| format!("{card_ref}:{mode}"));
+        return Some(FenceDirective::CardBegin {
+            slot,
+            card_ref,
+            local_hash: kv.get("local").cloned().unwrap_or_default(),
+            merkle_hash: kv.get("hash").cloned().unwrap_or_default(),
+        });
+    }
+    if rest == "end" {
+        return Some(FenceDirective::CardEnd(""));
+    }
+    if let Some(end_card) = rest.strip_prefix("end ") {
+        return Some(FenceDirective::CardEnd(end_card.trim()));
+    }
+    None
+}
+
+struct FenceParseState<'a> {
+    out: ParsedManuscriptSource,
+    diag_label: Option<&'a str>,
+    diagnostics: Vec<String>,
+    active: Option<ActiveFence>,
+    seen_prose: BTreeSet<String>,
+    seen_slots: BTreeSet<String>,
+    in_abstract_container: bool,
+}
+
+impl<'a> FenceParseState<'a> {
+    fn open_fence(&mut self, next: ActiveFence, opened_label: &str, ln: usize) {
+        if let Some(prev) = self.active.replace(next) {
+            self.out
+                .unclosed_fences
+                .push(format!("unclosed {} before line {ln}", prev.describe()));
+            if let Some(rel) = self.diag_label {
+                let (k, id, sl) = prev.diag_parts();
+                self.diagnostics.push(format!(
+                    "{rel}:L{ln}: nested `{opened_label}` while `{k} {id}` (L{sl}) is still open"
+                ));
+            }
+        }
+    }
+
+    fn record_mismatch(&mut self, close_label: &str, prev: &ActiveFence, ln: usize) {
+        self.out.unclosed_fences.push(format!(
+            "mismatched {close_label} closing {} at line {ln}",
+            prev.describe()
+        ));
+        if let Some(rel) = self.diag_label {
+            let (k, id, sl) = prev.diag_parts();
+            self.diagnostics.push(format!(
+                "{rel}:L{ln}: mismatched `{close_label}` while `{k} {id}` (L{sl}) is still open"
+            ));
+        }
+    }
+
+    fn record_stray(&mut self, close_label: &str, kind_desc: &str, ln: usize) {
+        if let Some(rel) = self.diag_label {
+            self.diagnostics.push(format!(
+                "{rel}:L{ln}: stray `{close_label}` without opening {kind_desc}"
+            ));
+        }
+    }
+
+    fn apply_directive(&mut self, dir: FenceDirective<'_>, ln: usize) {
+        match dir {
+            FenceDirective::PreambleBegin => {
+                self.open_fence(
+                    ActiveFence::Preamble {
+                        start_line: ln,
+                        lines: Vec::new(),
+                    },
+                    "preamble-begin",
+                    ln,
+                );
+            }
+            FenceDirective::PreambleEnd => match self.active.take() {
+                Some(ActiveFence::Preamble { lines, .. }) => {
+                    self.out.preamble = Some(lines.join("\n"));
                 }
-                continue;
-            }
-            if rest == "preamble-end" {
-                match active.take() {
-                    Some(ActiveFence::Preamble(lines)) => out.preamble = Some(lines.join("\n")),
-                    Some(prev) => out.unclosed_fences.push(format!(
-                        "mismatched preamble-end closing {} at line {ln}",
-                        describe_fence(&prev)
-                    )),
-                    None => {}
-                }
-                continue;
-            }
-            if rest == "abstract-begin" {
-                in_abstract_container = true;
-                continue;
-            }
-            if rest == "abstract-end" {
-                in_abstract_container = false;
-                continue;
-            }
-            if let Some(prose_rest) = rest.strip_prefix("prose ") {
-                let id = prose_rest.split_whitespace().next().unwrap_or("").trim();
-                if !id.is_empty() {
-                    if let Some(prev) = active.replace(ActiveFence::Prose {
+                Some(prev) => self.record_mismatch("preamble-end", &prev, ln),
+                None => self.record_stray("preamble-end", "fence", ln),
+            },
+            FenceDirective::AbstractBegin => self.in_abstract_container = true,
+            FenceDirective::AbstractEnd => self.in_abstract_container = false,
+            FenceDirective::ProseBegin(id) => {
+                self.open_fence(
+                    ActiveFence::Prose {
+                        start_line: ln,
                         id: id.to_string(),
                         lines: Vec::new(),
-                    }) {
-                        out.unclosed_fences.push(format!(
-                            "unclosed {} before line {ln}",
-                            describe_fence(&prev)
-                        ));
-                    }
-                    continue;
+                    },
+                    &format!("prose {id}"),
+                    ln,
+                );
+                if let Some(rel) = self.diag_label
+                    && !self.seen_prose.insert(id.to_string())
+                {
+                    self.diagnostics
+                        .push(format!("{rel}:L{ln}: duplicate prose fence id `{id}`"));
                 }
             }
-            if let Some(end_prose) = rest.strip_prefix("end-prose") {
-                let end_id = end_prose.trim();
-                match active.take() {
-                    Some(ActiveFence::Prose { id, lines }) if end_id.is_empty() || end_id == id => {
-                        out.prose_blocks.insert(
-                            id,
-                            ParsedProseBlock {
-                                text: lines.join("\n"),
-                            },
-                        );
-                    }
-                    Some(prev) => out.unclosed_fences.push(format!(
-                        "mismatched end-prose `{end_id}` closing {} at line {ln}",
-                        describe_fence(&prev)
-                    )),
-                    None => {}
+            FenceDirective::ProseEnd(end_id) => match self.active.take() {
+                Some(ActiveFence::Prose { id, lines, .. }) if end_id.is_empty() || end_id == id => {
+                    self.out.prose_blocks.insert(
+                        id,
+                        ParsedProseBlock {
+                            text: lines.join("\n"),
+                        },
+                    );
                 }
-                continue;
-            }
-            if let Some(begin_rest) = rest.strip_prefix("begin ") {
-                let (card_ref, kv) = parse_kv_tokens(begin_rest);
-                let mode = kv
-                    .get("mode")
-                    .cloned()
-                    .unwrap_or_else(|| "full".to_string());
-                let slot = kv
-                    .get("slot")
-                    .cloned()
-                    .unwrap_or_else(|| format!("{card_ref}:{mode}"));
-                let local_hash = kv.get("local").cloned().unwrap_or_default();
-                let merkle_hash = kv.get("hash").cloned().unwrap_or_default();
-                let next = ActiveFence::Card {
-                    slot,
-                    card_ref,
-                    local_hash,
-                    merkle_hash,
-                    lines: Vec::new(),
-                };
-                if let Some(prev) = active.replace(next) {
-                    out.unclosed_fences.push(format!(
-                        "unclosed {} before line {ln}",
-                        describe_fence(&prev)
-                    ));
+                Some(prev) => {
+                    self.record_mismatch(&format!("end-prose {end_id}"), &prev, ln);
                 }
-                continue;
-            }
-            if let Some(end_card) = rest.strip_prefix("end") {
-                let end_key = end_card.trim();
-                match active.take() {
-                    Some(ActiveFence::Card {
+                None => self.record_stray(&format!("end-prose {end_id}"), "fence", ln),
+            },
+            FenceDirective::CardBegin {
+                slot,
+                card_ref,
+                local_hash,
+                merkle_hash,
+            } => {
+                let slot_for_diag = slot.clone();
+                self.open_fence(
+                    ActiveFence::Card {
+                        start_line: ln,
                         slot,
                         card_ref,
                         local_hash,
                         merkle_hash,
-                        lines,
-                    }) if end_key.is_empty() || end_key == slot || end_key == card_ref => {
-                        out.card_blocks.insert(
-                            slot,
-                            ParsedCardBlock {
-                                local_hash,
-                                merkle_hash,
-                                body: lines.join("\n"),
-                            },
-                        );
-                    }
-                    Some(prev) => out.unclosed_fences.push(format!(
-                        "mismatched end `{end_key}` closing {} at line {ln}",
-                        describe_fence(&prev)
-                    )),
-                    None => {}
+                        lines: Vec::new(),
+                    },
+                    &slot_for_diag,
+                    ln,
+                );
+                if let Some(rel) = self.diag_label
+                    && !self.seen_slots.insert(slot_for_diag.clone())
+                {
+                    self.diagnostics.push(format!(
+                        "{rel}:L{ln}: duplicate card fence slot `{slot_for_diag}`"
+                    ));
                 }
-                continue;
             }
+            FenceDirective::CardEnd(end_key) => match self.active.take() {
+                Some(ActiveFence::Card {
+                    slot,
+                    card_ref,
+                    local_hash,
+                    merkle_hash,
+                    lines,
+                    ..
+                }) if end_key.is_empty() || end_key == slot || end_key == card_ref => {
+                    self.out.card_blocks.insert(
+                        slot,
+                        ParsedCardBlock {
+                            local_hash,
+                            merkle_hash,
+                            body: lines.join("\n"),
+                        },
+                    );
+                }
+                Some(prev) => self.record_mismatch(&format!("end {end_key}"), &prev, ln),
+                None => self.record_stray(&format!("end {end_key}"), "card fence", ln),
+            },
+        }
+    }
+}
+
+fn parse_fenced_manuscript_inner(
+    raw: &str,
+    engine: ManuscriptEngine,
+    diag_label: Option<&str>,
+) -> (ParsedManuscriptSource, Vec<String>) {
+    let prefix = engine.comment_prefix();
+    let marker = format!("{prefix} autocrank:");
+    let mut state = FenceParseState {
+        out: ParsedManuscriptSource::default(),
+        diag_label,
+        diagnostics: Vec::new(),
+        active: None,
+        seen_prose: BTreeSet::new(),
+        seen_slots: BTreeSet::new(),
+        in_abstract_container: false,
+    };
+    let mut in_body = engine == ManuscriptEngine::Typst;
+
+    for (idx, line) in raw.replace("\r\n", "\n").lines().enumerate() {
+        let ln = idx + 1;
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&marker)
+            && let Some(dir) = parse_fence_directive(rest.trim())
+        {
+            state.apply_directive(dir, ln);
+            continue;
         }
 
-        match &mut active {
-            Some(ActiveFence::Preamble(lines)) => lines.push(line.to_string()),
-            Some(ActiveFence::Prose { lines, .. }) => lines.push(line.to_string()),
-            Some(ActiveFence::Card { lines, .. }) => lines.push(line.to_string()),
+        match &mut state.active {
+            Some(ActiveFence::Preamble { lines, .. })
+            | Some(ActiveFence::Prose { lines, .. })
+            | Some(ActiveFence::Card { lines, .. }) => lines.push(line.to_string()),
             None => {
                 if engine == ManuscriptEngine::Tex {
                     if trimmed.contains("\\begin{document}") {
@@ -218,20 +352,42 @@ pub fn parse_fenced_manuscript(raw: &str, engine: ManuscriptEngine) -> ParsedMan
                     }
                 }
                 if in_body
-                    && !in_abstract_container
+                    && !state.in_abstract_container
                     && !trimmed.is_empty()
                     && !is_generated_structural_line(trimmed, engine)
                 {
-                    out.unmanaged_extra.push(line.to_string());
+                    state.out.unmanaged_extra.push(line.to_string());
                 }
             }
         }
     }
-    if let Some(prev) = active {
-        out.unclosed_fences
-            .push(format!("unclosed {} at end of file", describe_fence(&prev)));
+    if let Some(prev) = state.active {
+        state
+            .out
+            .unclosed_fences
+            .push(format!("unclosed {} at end of file", prev.describe()));
+        if let Some(rel) = state.diag_label {
+            let (k, id, sl) = prev.diag_parts();
+            state.diagnostics.push(format!(
+                "{rel}:L{sl}: unclosed `{k} {id}` fence (missing matching closing marker)"
+            ));
+        }
     }
-    out
+    (state.out, state.diagnostics)
+}
+
+pub fn parse_fenced_manuscript(raw: &str, engine: ManuscriptEngine) -> ParsedManuscriptSource {
+    parse_fenced_manuscript_inner(raw, engine, None).0
+}
+
+/// Validate `% autocrank:` / `// autocrank:` fence balance and uniqueness for post-edit hooks,
+/// sharing the canonical parser with `parse_fenced_manuscript`.
+pub fn validate_manuscript_fences(
+    raw: &str,
+    engine: ManuscriptEngine,
+    rel_label: &str,
+) -> Vec<String> {
+    parse_fenced_manuscript_inner(raw, engine, Some(rel_label)).1
 }
 
 fn is_generated_structural_line(trimmed: &str, engine: ManuscriptEngine) -> bool {

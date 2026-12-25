@@ -515,7 +515,6 @@ impl ProofFileCache {
             visited.into_iter().filter(|p| p != &file_path).collect();
 
         Ok(ResolvedProofFile {
-            file_path,
             path_str: path_str.to_string(),
             fragment: Some(frag.to_string()),
             preamble_macros,

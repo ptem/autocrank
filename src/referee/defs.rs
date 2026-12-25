@@ -223,22 +223,7 @@ pub(super) fn has_any_transitive_def_diff_vs_oid(
     let old_set = old_closure.all_def_keys();
     let cur_set = cur_closure.all_def_keys();
     if old_set != cur_set {
-        for (dt, dc) in old_set.union(&cur_set) {
-            let old_doc = old_docs
-                .get(&(dt.clone(), dc.clone()))
-                .cloned()
-                .flatten()
-                .or_else(|| load_card_at_oid(reader, q.base_oid, dt, dc));
-            let cur_doc = q.ws.card(dt, dc);
-            let is_def = old_doc
-                .as_ref()
-                .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
-                || cur_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
-            if is_def {
-                return true;
-            }
-        }
-        return false;
+        return true;
     }
     for (dt, dc) in &old_set {
         let old_doc = old_docs
@@ -247,16 +232,11 @@ pub(super) fn has_any_transitive_def_diff_vs_oid(
             .flatten()
             .or_else(|| load_card_at_oid(reader, q.base_oid, dt, dc));
         let cur_doc = q.ws.card(dt, dc);
-        match (old_doc, cur_doc) {
-            (Some(a), Some(b)) => {
-                if compute_card_statement_hash(a.frontmatter.kind, &a.statement_section)
-                    != compute_card_statement_hash(b.frontmatter.kind, &b.statement_section)
-                {
-                    return true;
-                }
-            }
-            (None, Some(_)) | (Some(_), None) => return true,
-            (None, None) => {}
+        if let (Some(a), Some(b)) = (old_doc, cur_doc)
+            && compute_card_statement_hash(a.frontmatter.kind, &a.statement_section)
+                != compute_card_statement_hash(b.frontmatter.kind, &b.statement_section)
+        {
+            return true;
         }
     }
     false
@@ -299,15 +279,6 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(
                 .or_else(|| load_card_at_oid(reader, h, &dt, &dc)),
             None => q.ws.card(&dt, &dc).cloned(),
         };
-        let is_def = old_doc
-            .as_ref()
-            .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
-            || cur_doc
-                .as_ref()
-                .is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
-        if !is_def {
-            continue;
-        }
         match (in_old, in_cur) {
             (false, true) => {
                 if let Some(b) = cur_doc {
@@ -327,8 +298,8 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(
                     ));
                 }
             }
-            (true, true) => match (old_doc, cur_doc) {
-                (Some(a), Some(b)) => {
+            (true, true) => {
+                if let (Some(a), Some(b)) = (old_doc, cur_doc) {
                     let ah = compute_card_statement_hash(a.frontmatter.kind, &a.statement_section);
                     let bh = compute_card_statement_hash(b.frontmatter.kind, &b.statement_section);
                     if ah != bh {
@@ -344,20 +315,7 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(
                         ));
                     }
                 }
-                (None, Some(b)) => {
-                    diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) added since baseline",
-                        b.frontmatter.title
-                    ));
-                }
-                (Some(a), None) => {
-                    diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) removed since baseline",
-                        a.frontmatter.title
-                    ));
-                }
-                (None, None) => {}
-            },
+            }
             (false, false) => {}
         }
     }

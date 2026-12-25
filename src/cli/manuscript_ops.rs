@@ -657,9 +657,9 @@ fn apply_cli_slot_mode_or_placement(
         }
         CardRenderMode::Proof | CardRenderMode::Appendix => {
             let mut m_tmp = load_paper_manifest(&ws.root, &args.slug)?;
-            let mut next_slot = None;
-            for sec in &mut m_tmp.sections {
-                for it in &mut sec.items {
+            let mut located: Option<(usize, Option<usize>, usize)> = None;
+            'find_slot: for (si, sec) in m_tmp.sections.iter_mut().enumerate() {
+                for (ii, it) in sec.items.iter_mut().enumerate() {
                     if let PaperItem::Card {
                         card, mode, slot, ..
                     } = it
@@ -667,15 +667,26 @@ fn apply_cli_slot_mode_or_placement(
                     {
                         *slot = None;
                         *mode = cmode;
-                        next_slot = Some(PaperItem::card_slot_id(card, *mode, None));
-                        break;
+                        located = Some((si, None, ii));
+                        break 'find_slot;
                     }
                 }
-                if next_slot.is_some() {
-                    break;
+                for (sub_i, sub) in sec.subsections.iter_mut().enumerate() {
+                    for (ii, it) in sub.items.iter_mut().enumerate() {
+                        if let PaperItem::Card {
+                            card, mode, slot, ..
+                        } = it
+                            && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == active_slot
+                        {
+                            *slot = None;
+                            *mode = cmode;
+                            located = Some((si, Some(sub_i), ii));
+                            break 'find_slot;
+                        }
+                    }
                 }
             }
-            let Some(updated_slot) = next_slot else {
+            let Some((si, sub_opt, ii)) = located else {
                 bail!(
                     "unknown card slot `{}` in manuscript `{}`",
                     args.slot,
@@ -683,6 +694,13 @@ fn apply_cli_slot_mode_or_placement(
                 );
             };
             m_tmp.ensure_unique_slots();
+            let updated_item = match sub_opt {
+                None => &m_tmp.sections[si].items[ii],
+                Some(sub_i) => &m_tmp.sections[si].subsections[sub_i].items[ii],
+            };
+            let updated_slot = updated_item
+                .effective_slot_id()
+                .ok_or_else(|| anyhow!("mutated card item missing slot id"))?;
             save_paper_manifest(&ws.root, &args.slug, &m_tmp)?;
             sync_manuscript_files(
                 ws,

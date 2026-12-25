@@ -444,7 +444,7 @@ pub(super) fn render_cited_spool_items(
                     "`@{mount}/{item_id}` ({role_lbl}, unhydrated spool{susp_tag}): {pin_note} [run `autocrank spool fetch` to inspect full statement]"
                 );
                 acc.budget
-                    .record("unhydrated_spool", format!("@{mount}/{item_id}"), 0, 1);
+                    .record("unhydrated_spool", format!("@{mount}/{item_id}"), 0, 0);
                 push_anchored_bullet(
                     acc.out,
                     ctx.use_anchors.then_some(&mut *acc.corpus),

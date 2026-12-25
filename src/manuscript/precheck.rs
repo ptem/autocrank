@@ -81,23 +81,12 @@ pub fn run_manuscript_prechecks_for_path(
     ws: Option<&Workspace>,
     td: Option<&ThreadData>,
 ) -> ManuscriptPrecheckReport {
-    run_manuscript_prechecks_with_inspection(raw, rel_path, ws, td, None)
+    run_manuscript_prechecks_with_slot_evals(raw, rel_path, ws, td, None, None)
 }
 
-/// Path-, workspace-, and managed-manuscript-inspection-aware prechecks.
-pub fn run_manuscript_prechecks_with_inspection(
-    raw: &str,
-    rel_path: &str,
-    ws: Option<&Workspace>,
-    td: Option<&ThreadData>,
-    insp: Option<&super::sync::ManuscriptInspection>,
-) -> ManuscriptPrecheckReport {
-    run_manuscript_prechecks_with_slot_evals(raw, rel_path, ws, td, insp, None)
-}
-
-/// Same as `run_manuscript_prechecks_with_inspection`, accepting precomputed per-slot audit
-/// evaluations so callers that already evaluated the workspace and slot audits do not recompute
-/// them a second time.
+/// Path-, workspace-, and managed-manuscript-inspection-aware prechecks, accepting optional
+/// precomputed per-slot audit evaluations so callers that already evaluated the workspace and
+/// slot audits do not recompute them a second time.
 pub fn run_manuscript_prechecks_with_slot_evals(
     raw: &str,
     rel_path: &str,
@@ -219,15 +208,7 @@ pub fn run_manuscript_prechecks_with_slot_evals(
     };
     let mut seen_dead: BTreeSet<&str> = BTreeSet::new();
 
-    let typst_stripped;
-    let scan_body = if is_typst {
-        typst_stripped = strip_typst_comments(body);
-        typst_stripped.as_str()
-    } else {
-        body
-    };
-
-    for (idx, line) in scan_body.lines().enumerate() {
+    for (idx, line) in body_for_len.lines().enumerate() {
         let code_line = if is_typst {
             line
         } else {
