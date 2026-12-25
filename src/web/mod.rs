@@ -156,6 +156,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library_verify::library_verify_commit_handler),
         ),
         (
+            "/api/library/remove",
+            Method::POST,
+            post(library_sources::library_bulk_remove_handler),
+        ),
+        (
             "/library/{source}/e/{excerpt}/suspect",
             Method::POST,
             post(library::library_suspect_excerpt_handler),

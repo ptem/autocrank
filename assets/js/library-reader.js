@@ -433,9 +433,13 @@
         + (!st.readOnly ? '<button type="button" class="lib-txt-link" data-open-menu="' + esc(k) + '" aria-label="More actions">&hellip;</button>' : "");
 
     var borderCls = ex.suspect ? " is-suspect" : broken ? " is-changed" : "";
+    var discChkHtml = (isVerify && !st.readOnly)
+      ? '<input type="checkbox" class="lib-chk" data-verify-discard-chk="' + esc(k) + '"' + (st.selectedVerifyDiscard && st.selectedVerifyDiscard.has(k) ? " checked" : "") + ' aria-label="Select excerpt to discard" data-stop="1" />'
+      : "";
     return '<article class="lib-ex-row' + borderCls + (isActive ? " active" : "") + '" id="ex-' + esc(src.id + "__" + ex.slug) + '" data-ex-row="' + esc(ex.slug) + '" data-ex-key="' + esc(k) + '" data-ex-page="' + (ex.page_start || 1) + '" data-ex-mode="' + esc(mode) + '">'
       + '<div class="lib-ex-head" data-ex-head-dbl="' + esc(k) + '" title="' + (st.readOnly ? "" : "Double-click header to edit") + '">'
       + '<div class="lib-ex-head-left">'
+      + discChkHtml
       + '<span class="lib-ex-loc">' + esc(L.formatExcerptLoc(ex)) + "</span>"
       + '<span class="lib-ex-title">' + esc(ex.title) + "</span>"
       + statusTxt
@@ -786,6 +790,11 @@
       + "</details>";
   };
 
+  L.renderVerifyDiscardBtnHtml = function (cnt, readOnly) {
+    if (readOnly || !cnt) return "";
+    return '<button type="button" class="ctrl-xs err-b" data-act="bulk-discard-excerpts">Discard selected (' + cnt + ")</button>";
+  };
+
   L.renderVerifyTab = function () {
     var st = L.state;
     var qPapers = L.verifyQueuePapers();
@@ -886,6 +895,7 @@
     var activePg = st.verifyViewPage || (curEx && curEx.page_start) || 1;
     var rightPane = L.renderSourceDocumentPane(curPaper, activePg, { isVerify: true, verifyEx: curEx });
 
+    var discardCnt = st.selectedVerifyDiscard ? st.selectedVerifyDiscard.size : 0;
     var footerHtml = '<div class="lib-verify-foot">'
       + '<div class="lib-verify-foot-left">'
       + "<span>" + totalStaged + " of " + L.totalPending() + " queued &middot; Source " + (curIdx + 1) + " of " + qPapers.length + "</span>"
@@ -893,6 +903,7 @@
           : (totalStaged > 0 ? '<button type="button" class="lib-txt-link live" data-act="open-precommit">All sources reviewed &middot; Review &amp; sign &rarr;</button>' : ""))
       + "</div>"
       + '<div class="lib-btn-row">'
+      + '<span id="lib-verify-discard-slot">' + L.renderVerifyDiscardBtnHtml(discardCnt, st.readOnly) + "</span>"
       + (totalStaged ? '<button type="button" class="ctrl-xs ghost" data-act="clear-staged">Unstage all</button>' : "")
       + (!st.readOnly ? '<button type="button" class="ctrl-sm primary" id="lib-verify-commit-btn"' + (totalStaged ? "" : " disabled") + ' data-act="open-precommit">Review &amp; sign (' + totalStaged + ")</button>" : "")
       + "</div></div>";
@@ -933,6 +944,7 @@
     } else {
       st.stagedMap.set(key, { body_hash: ex.body_hash, raw_sha256: ex.raw_sha256, action: "verify" });
       st.expandedStaged.delete(key);
+      if (st.selectedVerifyDiscard) st.selectedVerifyDiscard.delete(key);
       var ready = L.pendingExs(src).filter(function (e) { return !e.suspect && !e.is_stub; });
       var next = ready.find(function (e) { return !L.isStagedFresh(src, e); });
       if (next) { st.verifyExSlug = next.slug; st.verifyViewPage = null; }
@@ -1507,6 +1519,166 @@
           if (sub) sub.disabled = false;
         });
       };
+    });
+  };
+
+  L.syncVerifyDiscardDomInPlace = function () {
+    var st = L.state;
+    if (!st) return;
+    var slot = L.byId("lib-verify-discard-slot");
+    if (slot) slot.innerHTML = L.renderVerifyDiscardBtnHtml(st.selectedVerifyDiscard ? st.selectedVerifyDiscard.size : 0, st.readOnly);
+  };
+
+  /* ---------- Bulk Sources Fetch & Bulk Remove / Discard Modal ---------- */
+  L.bulkFetchSelectedSources = function () {
+    var st = L.state;
+    if (!st || st.readOnly || st.bulkBusy) return;
+    var targets = Array.from(st.selectedSources).map(L.findSource).filter(function (s) {
+      return s && L.isMissingPdf(s) && s.can_hydrate_remote;
+    });
+    if (!targets.length) {
+      L.showToast("No selected sources have a remote PDF to fetch");
+      return;
+    }
+    st.bulkBusy = true;
+    if (typeof L.syncSelectionDomInPlace === "function") L.syncSelectionDomInPlace();
+    var fetched = 0, failed = 0, idx = 0;
+    function next() {
+      if (idx >= targets.length) {
+        st.bulkBusy = false;
+        if (typeof L.syncSelectionDomInPlace === "function") L.syncSelectionDomInPlace();
+        L.fetchSnapshotState({ force: true });
+        var msg = "Fetched " + L.plural(fetched, "PDF", "PDFs") + (failed ? (" (" + failed + " failed)") : "");
+        L.showToast(msg);
+        return;
+      }
+      var src = targets[idx++];
+      L.showToast("Fetching PDF " + idx + "/" + targets.length + ": " + (src._ref || src.id));
+      dom.postJson("/library/" + encodeURIComponent(src.id) + "/hydrate", {}).then(function (res) {
+        if (res.ok && res.body && res.body.ok) {
+          fetched++;
+          st.selectedSources.delete(src.id);
+        } else {
+          failed++;
+        }
+        next();
+      }).catch(function () {
+        failed++;
+        next();
+      });
+    }
+    next();
+  };
+
+  L.openBulkRemoveModal = function (kind) {
+    var st = L.state;
+    if (!st || st.readOnly) return;
+    var isSources = kind === "sources";
+    var targets = isSources ? Array.from(st.selectedSources) : Array.from(st.selectedVerifyDiscard || []);
+    if (!targets.length) return;
+    var allowVerified = isSources;
+    var title = isSources ? "Remove selected sources" : "Discard selected excerpts";
+    var unitSing = isSources ? "source" : "excerpt";
+    var unitPlur = isSources ? "sources" : "excerpts";
+
+    dom.postJson("/api/library/remove", {
+      targets: targets,
+      dry_run: true,
+      allow_verified: allowVerified
+    }).then(function (res) {
+      if (!res.ok || !res.body || !res.body.ok) {
+        L.showToast((res.body && res.body.error) || res.error || "Failed to inspect selected items");
+        return;
+      }
+      var removable = Array.isArray(res.body.removed) ? res.body.removed : [];
+      var blocked = Array.isArray(res.body.blocked) ? res.body.blocked : [];
+      var verExCount = res.body.verified_excerpts || 0;
+
+      var fmtTarget = function (t) {
+        if (isSources) {
+          var s = L.findSource(t);
+          return s ? ('<strong class="mono">' + esc(s._ref || s.id) + "</strong> " + esc(s.title || s.citation)) : ('<code class="mono">' + esc(t) + "</code>");
+        }
+        var found = L.findExcerptByKey(t);
+        return found
+          ? ('<strong class="mono">' + esc(found.src._ref || found.src.id) + " " + esc(L.formatExcerptLoc(found.ex)) + "</strong> " + esc(found.ex.title))
+          : ('<code class="mono">' + esc(t) + "</code>");
+      };
+
+      var parts = ['<div class="form-stack">'];
+      if (removable.length) {
+        parts.push('<div class="small">Ready to ' + (isSources ? "remove " : "discard ") + '<strong>' + L.plural(removable.length, unitSing, unitPlur) + "</strong> from disk:</div>");
+        parts.push('<table class="lib-kbd-table"><tbody>' + removable.map(function (t) {
+          return "<tr><td>" + fmtTarget(t) + "</td></tr>";
+        }).join("") + "</tbody></table>");
+        if (isSources && verExCount > 0) {
+          parts.push('<div class="alert warn">Includes ' + L.plural(verExCount, "verified excerpt", "verified excerpts") + " inside unreferenced sources.</div>");
+        }
+      } else {
+        parts.push('<div class="alert warn">None of the selected ' + unitPlur + " can be removed safely.</div>");
+      }
+      if (blocked.length) {
+        parts.push('<div class="small muted">Skipped (' + blocked.length + " protected or referenced):</div>");
+        parts.push('<table class="lib-kbd-table"><tbody>' + blocked.map(function (b) {
+          return "<tr><td>" + fmtTarget(b.target) + '<div class="small muted">' + esc(b.reason) + "</div></td></tr>";
+        }).join("") + "</tbody></table>");
+      }
+      parts.push('<div id="lib-bulk-rm-err" class="alert error" hidden></div></div>');
+
+      var actionLabel = isSources
+        ? ("Remove " + L.plural(removable.length, "source", "sources"))
+        : ("Discard " + L.plural(removable.length, "excerpt", "excerpts"));
+      var foot = '<span></span><div class="lib-btn-row"><button type="button" class="ctrl-sm ghost" id="lib-bulk-rm-cancel">Cancel</button>'
+        + '<button type="button" class="ctrl-sm err-b" id="lib-bulk-rm-confirm"' + (removable.length ? "" : " disabled") + ">" + esc(actionLabel) + "</button></div>";
+
+      L.openGenericModal(title, '<span class="mono small muted">' + targets.length + " selected</span>", parts.join(""), foot, function () {
+        var cBtn = L.byId("lib-bulk-rm-cancel"); if (cBtn) cBtn.onclick = L.closeGenericModal;
+        var okBtn = L.byId("lib-bulk-rm-confirm");
+        if (okBtn) okBtn.onclick = function () {
+          if (!removable.length) return;
+          okBtn.disabled = true;
+          var eb = L.byId("lib-bulk-rm-err"); if (eb) eb.hidden = true;
+          dom.postJson("/api/library/remove", {
+            targets: removable,
+            dry_run: false,
+            allow_verified: allowVerified
+          }).then(function (r2) {
+            if (r2.ok && r2.body && r2.body.ok) {
+              var done = Array.isArray(r2.body.removed) ? r2.body.removed : [];
+              var skipped = Array.isArray(r2.body.blocked) ? r2.body.blocked.length : 0;
+              done.forEach(function (t) {
+                if (isSources) {
+                  st.selectedSources.delete(t);
+                  st.openPaperIds = st.openPaperIds.filter(function (id) { return id !== t; });
+                  if (st.previewSourceId === t) st.previewSourceId = null;
+                  if (st.activePaperId === t) st.activePaperId = null;
+                  if (st.verifyPaperId === t) st.verifyPaperId = null;
+                  Array.from(st.stagedMap.keys()).forEach(function (k) { if (k.indexOf(t + "#") === 0) st.stagedMap.delete(k); });
+                  if (st.selectedVerifyDiscard) {
+                    Array.from(st.selectedVerifyDiscard).forEach(function (k) { if (k.indexOf(t + "#") === 0) st.selectedVerifyDiscard.delete(k); });
+                  }
+                } else {
+                  if (st.selectedVerifyDiscard) st.selectedVerifyDiscard.delete(t);
+                  st.stagedMap.delete(t);
+                }
+              });
+              if (isSources) L.saveOpenPapers();
+              L.closeGenericModal();
+              L.fetchSnapshotState({ force: true });
+              var msg = (isSources ? "Removed " : "Discarded ") + L.plural(done.length, unitSing, unitPlur) + (skipped ? (" (" + skipped + " skipped)") : "");
+              L.showToast(msg);
+            } else {
+              if (eb) { eb.hidden = false; eb.textContent = (r2.body && r2.body.error) || r2.error || "Failed to remove selected items."; }
+              okBtn.disabled = false;
+            }
+          }).catch(function () {
+            if (eb) { eb.hidden = false; eb.textContent = "Network error while removing selected items."; }
+            okBtn.disabled = false;
+          });
+        };
+      });
+    }).catch(function () {
+      L.showToast("Network error while inspecting selected items");
     });
   };
 

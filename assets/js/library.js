@@ -615,6 +615,8 @@
       verifyViewPage: null,
       stagedMap: new Map(),
       expandedStaged: new Set(),
+      selectedVerifyDiscard: new Set(),
+      bulkBusy: false,
 
       searchQuery: (boot.initial_query || "").trim(),
       searchOpen: false,
@@ -947,6 +949,21 @@
         var countChanged = nextSnap.sources.length !== (prevSnap.sources || []).length;
         st.snap = nextSnap;
         st.etag = nextSnap.version_etag || "";
+        var liveSrcIds = new Set(nextSnap.sources.map(function (s) { return s.id; }));
+        var livePendingKeys = new Set();
+        nextSnap.sources.forEach(function (s) {
+          (s.excerpts || []).forEach(function (e) {
+            if (e.effective_status !== "verified") livePendingKeys.add(exKey(s.id, e.slug));
+          });
+        });
+        Array.from(st.selectedSources).forEach(function (id) { if (!liveSrcIds.has(id)) st.selectedSources.delete(id); });
+        if (st.selectedVerifyDiscard) {
+          Array.from(st.selectedVerifyDiscard).forEach(function (k) { if (!livePendingKeys.has(k)) st.selectedVerifyDiscard.delete(k); });
+        }
+        st.openPaperIds = st.openPaperIds.filter(function (id) { return liveSrcIds.has(id); });
+        if (st.previewSourceId && !liveSrcIds.has(st.previewSourceId)) st.previewSourceId = null;
+        if (st.activePaperId && !liveSrcIds.has(st.activePaperId)) st.activePaperId = st.openPaperIds[0] || (nextSnap.sources[0] ? nextSnap.sources[0].id : null);
+        if (st.verifyPaperId && !liveSrcIds.has(st.verifyPaperId)) st.verifyPaperId = null;
         if (deltas.length) st.agentDeltas = st.agentDeltas.concat(deltas).slice(-12);
         L.rebuildSearchIndex();
 
@@ -1232,10 +1249,19 @@
     var st = L.state;
     var bulkCount = st.selectedSources.size;
     if (bulkCount > 0) {
+      var fetchableCount = Array.from(st.selectedSources).map(L.findSource).filter(function (s) {
+        return s && L.isMissingPdf(s) && s.can_hydrate_remote;
+      }).length;
       return '<div class="lib-sub-controls">'
         + '<strong class="mono">' + bulkCount + " selected</strong>"
         + (!st.staticExport ? '<button type="button" class="ctrl-xs primary" data-act="bulk-open-reader">Open in Excerpts</button>' : "")
         + '<button type="button" class="ctrl-xs" data-act="bulk-copy-bib">Copy BibTeX</button>'
+        + (!st.readOnly && !st.staticExport && fetchableCount > 0
+            ? '<button type="button" class="ctrl-xs" data-act="bulk-fetch-pdfs"' + (st.bulkBusy ? " disabled" : "") + '>' + (st.bulkBusy ? "Fetching..." : ("Fetch PDFs (" + fetchableCount + ")")) + "</button>"
+            : "")
+        + (!st.readOnly && !st.staticExport
+            ? '<button type="button" class="ctrl-xs err-b" data-act="bulk-remove-sources"' + (st.bulkBusy ? " disabled" : "") + '>Remove</button>'
+            : "")
         + '<button type="button" class="ctrl-xs ghost" data-act="clear-sel">Clear selection</button>'
         + "</div>";
     }
@@ -1736,6 +1762,15 @@
         if (t.checked) st.selectedSources.add(bulkSid);
         else st.selectedSources.delete(bulkSid);
         L.syncSelectionDomInPlace();
+        return;
+      }
+      var discKey = t.getAttribute("data-verify-discard-chk");
+      if (discKey) {
+        if (!st.selectedVerifyDiscard) st.selectedVerifyDiscard = new Set();
+        if (t.checked) st.selectedVerifyDiscard.add(discKey);
+        else st.selectedVerifyDiscard.delete(discKey);
+        if (typeof L.syncVerifyDiscardDomInPlace === "function") L.syncVerifyDiscardDomInPlace();
+        else L.renderAll({ preserveScroll: true, skipUrl: true });
       }
     });
 
@@ -2268,6 +2303,12 @@
     } else if (a === "bulk-copy-bib") {
       var bib = Array.from(st.selectedSources).map(L.findSource).filter(Boolean).map(L.formatBibtexEntry).join("\n\n");
       L.copyText(bib, "Copied BibTeX (" + st.selectedSources.size + ")");
+    } else if (a === "bulk-fetch-pdfs") {
+      if (typeof L.bulkFetchSelectedSources === "function") L.bulkFetchSelectedSources();
+    } else if (a === "bulk-remove-sources") {
+      if (typeof L.openBulkRemoveModal === "function") L.openBulkRemoveModal("sources");
+    } else if (a === "bulk-discard-excerpts") {
+      if (typeof L.openBulkRemoveModal === "function") L.openBulkRemoveModal("excerpts");
     } else if (a === "open-thread-reader") {
       var scoped = L.getScopedSources();
       scoped.slice(0, 8).forEach(function (s) { if (st.openPaperIds.indexOf(s.id) === -1) st.openPaperIds.unshift(s.id); });
@@ -2344,6 +2385,7 @@
           var k = L.exKey(ps.id, e.slug);
           if (L.isCleanStageable(ps, e) && !L.isStagedFresh(ps, e)) {
             st.stagedMap.set(k, { body_hash: e.body_hash, raw_sha256: e.raw_sha256, action: "verify" });
+            if (st.selectedVerifyDiscard) st.selectedVerifyDiscard.delete(k);
             added++;
           }
         });

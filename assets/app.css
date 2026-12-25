@@ -10195,7 +10195,7 @@ details.cm-disc[open] > summary .cm-chev { transform: rotate(90deg); }
 .lib-app .ctrl-sm.ghost:hover, .ctrl-xs.ghost:hover, .lib-link-ctrl.ghost:hover { background: var(--card-hover); color: var(--fg); border-color: var(--border); }
 .lib-app .ctrl-sm.active, .ctrl-xs.active { background: var(--accent-bg); border-color: var(--border-strong); color: var(--fg); font-weight: 500; }
 .ctrl-xs.warn-b { border-color: color-mix(in srgb, var(--warning) 48%, transparent); color: var(--warning); background: var(--warning-bg); }
-.ctrl-xs.err-b { border-color: var(--error-border); color: var(--error); background: var(--error-bg); }
+.ctrl-sm.err-b, .ctrl-xs.err-b { border-color: var(--error-border); color: var(--error); background: var(--error-bg); }
 input.ctrl-xs, select.ctrl-xs { cursor: text; }
 select.ctrl-xs { cursor: pointer; }
 
@@ -10837,6 +10837,11 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
 
 .lib-ex-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; cursor: pointer; user-select: none; }
 .lib-ex-head-left { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.lib-ex-head-left .lib-chk { align-self: center; opacity: 0.32; transition: opacity 0.1s; }
+.lib-ex-row:hover .lib-ex-head-left .lib-chk,
+.lib-ex-row.active .lib-ex-head-left .lib-chk,
+.lib-ex-row:focus-within .lib-ex-head-left .lib-chk,
+.lib-ex-head-left .lib-chk:checked { opacity: 1; }
 .lib-ex-loc { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--fg-soft); white-space: nowrap; }
 .lib-ex-title { font-weight: 600; font-size: 14px; color: var(--fg); }
 .lib-ex-status { font-size: 11.5px; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }

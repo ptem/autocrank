@@ -38,55 +38,78 @@ fn ref_matches_target(raw_ref: &str, source_id: &str, excerpt_slug: Option<&str>
     }
 }
 
+/// Collect all cards and cross-excerpts referencing `source_id` (or `source_id#excerpt_slug`)
+/// from an already-loaded workspace. When `excerpt_slug` is `None`, excerpts belonging to
+/// `source_id` itself are ignored so intra-source prerequisites do not block removing the source.
+pub fn collect_source_ref_impact_in_workspace(
+    ws: &Workspace,
+    source_id: &str,
+    excerpt_slug: Option<&str>,
+) -> LibraryRefImpact {
+    let mut impact = LibraryRefImpact::default();
+    for (t_slug, td) in &ws.threads {
+        for (c_slug, card) in &td.claims {
+            let cref = format!("{t_slug}/{c_slug}");
+            if card
+                .frontmatter
+                .sources
+                .iter()
+                .any(|s| ref_matches_target(s, source_id, excerpt_slug))
+            {
+                impact.citing_cards.push(cref.clone());
+            }
+            if card
+                .frontmatter
+                .audited_excerpt
+                .as_deref()
+                .is_some_and(|a| ref_matches_target(a, source_id, excerpt_slug))
+            {
+                impact.audited_by_cards.push(cref);
+            }
+        }
+    }
+    for (sid, ex_map) in &ws.library.excerpts {
+        for (ex, doc) in ex_map {
+            if sid == source_id && (excerpt_slug.is_none() || excerpt_slug == Some(ex.as_str())) {
+                continue;
+            }
+            let hits = doc.frontmatter.context.iter().any(|ctx| {
+                let resolved = if ctx.contains('#') {
+                    ctx.clone()
+                } else {
+                    format!("{sid}#{ctx}")
+                };
+                ref_matches_target(&resolved, source_id, excerpt_slug)
+            });
+            if hits {
+                impact.context_excerpts.push(format!("{sid}#{ex}"));
+            }
+        }
+    }
+    impact
+}
+
+/// Fallible reference impact lookup that fails closed when workspace configuration cannot be loaded.
+pub fn try_collect_source_ref_impact(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: Option<&str>,
+) -> Result<LibraryRefImpact> {
+    let ws = Workspace::load(root)?;
+    Ok(collect_source_ref_impact_in_workspace(
+        &ws,
+        source_id,
+        excerpt_slug,
+    ))
+}
+
 /// Collect all cards and cross-excerpts referencing `source_id` (or `source_id#excerpt_slug`).
 pub fn collect_source_ref_impact(
     root: &Path,
     source_id: &str,
     excerpt_slug: Option<&str>,
 ) -> LibraryRefImpact {
-    let mut impact = LibraryRefImpact::default();
-    if let Ok(ws) = Workspace::load(root) {
-        for (t_slug, td) in &ws.threads {
-            for (c_slug, card) in &td.claims {
-                let cref = format!("{t_slug}/{c_slug}");
-                if card
-                    .frontmatter
-                    .sources
-                    .iter()
-                    .any(|s| ref_matches_target(s, source_id, excerpt_slug))
-                {
-                    impact.citing_cards.push(cref.clone());
-                }
-                if card
-                    .frontmatter
-                    .audited_excerpt
-                    .as_deref()
-                    .is_some_and(|a| ref_matches_target(a, source_id, excerpt_slug))
-                {
-                    impact.audited_by_cards.push(cref);
-                }
-            }
-        }
-        for (sid, ex_map) in &ws.library.excerpts {
-            for (ex, doc) in ex_map {
-                if sid == source_id && excerpt_slug.is_some_and(|e| e == ex) {
-                    continue;
-                }
-                let hits = doc.frontmatter.context.iter().any(|ctx| {
-                    let resolved = if ctx.contains('#') {
-                        ctx.clone()
-                    } else {
-                        format!("{sid}#{ctx}")
-                    };
-                    ref_matches_target(&resolved, source_id, excerpt_slug)
-                });
-                if hits {
-                    impact.context_excerpts.push(format!("{sid}#{ex}"));
-                }
-            }
-        }
-    }
-    impact
+    try_collect_source_ref_impact(root, source_id, excerpt_slug).unwrap_or_default()
 }
 
 /// Rewrite all references from `old_id` -> `new_id` across cards, excerpt `context`, and receipts.
@@ -181,7 +204,7 @@ pub fn remove_source_or_excerpt(
     let Some(src) = index.sources.get(source_id).cloned() else {
         bail!("unknown library source `{source_id}`");
     };
-    let impact = collect_source_ref_impact(root, source_id, excerpt_slug);
+    let impact = try_collect_source_ref_impact(root, source_id, excerpt_slug)?;
     if !impact.is_empty() && !force {
         bail!(
             "refusing to remove `{target}`: referenced by {} card(s), {} audit card(s), {} excerpt(s) (pass `--force` to override)",

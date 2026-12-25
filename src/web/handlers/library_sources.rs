@@ -560,3 +560,309 @@ pub async fn library_save_source_scope_handler(
         Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
+#[derive(Deserialize)]
+pub struct LibraryBulkRemovePayload {
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub allow_verified: bool,
+}
+
+#[derive(serde::Serialize)]
+struct BulkRemoveBlockedItem {
+    target: String,
+    reason: String,
+}
+
+fn parse_remove_target(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty target".to_string());
+    }
+    match trimmed.split_once('#') {
+        Some((s, e)) => {
+            let st = s.trim();
+            let et = e.trim();
+            if !is_valid_slug(st) || !is_valid_slug(et) {
+                return Err(format!("invalid excerpt target `{trimmed}`"));
+            }
+            Ok((st.to_string(), Some(et.to_string())))
+        }
+        None => {
+            if !is_valid_slug(trimmed) {
+                return Err(format!("invalid source target `{trimmed}`"));
+            }
+            Ok((trimmed.to_string(), None))
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct BulkRemoveOutcome {
+    removed: Vec<String>,
+    blocked: Vec<BulkRemoveBlockedItem>,
+    verified_excerpts: usize,
+}
+
+struct BulkTargetPlan {
+    key: String,
+    sid: String,
+    ex_opt: Option<String>,
+    verified_count: usize,
+    impact: crate::workspace_ops::LibraryRefImpact,
+}
+
+fn format_ref_block_reason(
+    key: &str,
+    impact: &crate::workspace_ops::LibraryRefImpact,
+    remaining_ctx: usize,
+) -> String {
+    format!(
+        "refusing to remove `{key}`: referenced by {} card(s), {} audit card(s), {} excerpt(s) (pass `--force` to override)",
+        impact.citing_cards.len(),
+        impact.audited_by_cards.len(),
+        remaining_ctx
+    )
+}
+
+fn count_remaining_context(
+    impact: &crate::workspace_ops::LibraryRefImpact,
+    accepted_keys: &std::collections::BTreeSet<String>,
+    accepted_sources: &std::collections::BTreeSet<String>,
+) -> usize {
+    impact
+        .context_excerpts
+        .iter()
+        .filter(|ctx| {
+            let src_part = ctx.split('#').next().unwrap_or("");
+            !accepted_keys.contains(ctx.as_str()) && !accepted_sources.contains(src_part)
+        })
+        .count()
+}
+
+fn plan_bulk_remove_targets(
+    ws: &crate::workspace::Workspace,
+    normalized: &[(String, String, Option<String>)],
+    allow_verified: bool,
+) -> (Vec<BulkTargetPlan>, Vec<BulkRemoveBlockedItem>) {
+    let lib = &ws.library;
+    let mut pending = Vec::new();
+    let mut blocked = Vec::new();
+
+    for (key, sid, ex_opt) in normalized {
+        if !lib.index.sources.contains_key(sid) {
+            blocked.push(BulkRemoveBlockedItem {
+                target: key.clone(),
+                reason: format!("unknown library source `{sid}`"),
+            });
+            continue;
+        }
+        let verified_count = if let Some(ex) = ex_opt {
+            if lib.excerpts.get(sid).and_then(|m| m.get(ex)).is_none() {
+                blocked.push(BulkRemoveBlockedItem {
+                    target: key.clone(),
+                    reason: format!("unknown excerpt `{key}`"),
+                });
+                continue;
+            }
+            let is_ver = lib.effective_excerpt_status(sid, ex)
+                == crate::library::EffectiveExcerptStatus::Verified;
+            if is_ver && !allow_verified {
+                blocked.push(BulkRemoveBlockedItem {
+                    target: key.clone(),
+                    reason: "verified excerpt cannot be bulk-discarded".to_string(),
+                });
+                continue;
+            }
+            usize::from(is_ver)
+        } else {
+            let v_cnt = lib
+                .excerpts
+                .get(sid)
+                .map(|m| {
+                    m.keys()
+                        .filter(|ex| {
+                            lib.effective_excerpt_status(sid, ex)
+                                == crate::library::EffectiveExcerptStatus::Verified
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if v_cnt > 0 && !allow_verified {
+                blocked.push(BulkRemoveBlockedItem {
+                    target: key.clone(),
+                    reason: format!("contains {v_cnt} verified excerpt(s)"),
+                });
+                continue;
+            }
+            v_cnt
+        };
+
+        let impact = crate::workspace_ops::collect_source_ref_impact_in_workspace(
+            ws,
+            sid,
+            ex_opt.as_deref(),
+        );
+        if !impact.citing_cards.is_empty() || !impact.audited_by_cards.is_empty() {
+            blocked.push(BulkRemoveBlockedItem {
+                target: key.clone(),
+                reason: format_ref_block_reason(key, &impact, impact.context_excerpts.len()),
+            });
+            continue;
+        }
+        pending.push(BulkTargetPlan {
+            key: key.clone(),
+            sid: sid.clone(),
+            ex_opt: ex_opt.clone(),
+            verified_count,
+            impact,
+        });
+    }
+    (pending, blocked)
+}
+
+/// Peel removable leaves iteratively so intra-batch context chains and mixed
+/// `<source>` + `<source>#<excerpt>` selections behave identically in dry_run and live runs.
+fn peel_bulk_remove_order(
+    mut pending: Vec<BulkTargetPlan>,
+    blocked: &mut Vec<BulkRemoveBlockedItem>,
+) -> Vec<BulkTargetPlan> {
+    let mut accepted_order: Vec<BulkTargetPlan> = Vec::new();
+    let mut accepted_keys = std::collections::BTreeSet::new();
+    let mut accepted_sources = std::collections::BTreeSet::new();
+
+    loop {
+        let mut progressed = false;
+        let mut still_pending = Vec::with_capacity(pending.len());
+        for item in pending {
+            if item.ex_opt.is_some() && accepted_sources.contains(&item.sid) {
+                progressed = true;
+                continue;
+            }
+            if count_remaining_context(&item.impact, &accepted_keys, &accepted_sources) == 0 {
+                accepted_keys.insert(item.key.clone());
+                if item.ex_opt.is_none() {
+                    accepted_sources.insert(item.sid.clone());
+                }
+                accepted_order.push(item);
+                progressed = true;
+            } else {
+                still_pending.push(item);
+            }
+        }
+        pending = still_pending;
+        if !progressed {
+            break;
+        }
+    }
+
+    for item in pending {
+        let rem = count_remaining_context(&item.impact, &accepted_keys, &accepted_sources);
+        blocked.push(BulkRemoveBlockedItem {
+            target: item.key.clone(),
+            reason: format_ref_block_reason(&item.key, &item.impact, rem),
+        });
+    }
+    accepted_order
+}
+
+fn execute_bulk_remove(
+    root: &std::path::Path,
+    normalized: &[(String, String, Option<String>)],
+    dry_run: bool,
+    allow_verified: bool,
+) -> anyhow::Result<BulkRemoveOutcome> {
+    let ws = crate::workspace::Workspace::load(root)?;
+    let (pending, mut blocked) = plan_bulk_remove_targets(&ws, normalized, allow_verified);
+    let accepted_order = peel_bulk_remove_order(pending, &mut blocked);
+
+    let mut removed: Vec<String> = Vec::new();
+    let mut verified_excerpts: usize = 0;
+    for item in accepted_order {
+        if dry_run {
+            verified_excerpts += item.verified_count;
+            removed.push(item.key);
+            continue;
+        }
+        match crate::workspace_ops::remove_source_or_excerpt(root, &item.key, false, false) {
+            Ok(_) => {
+                verified_excerpts += item.verified_count;
+                removed.push(item.key);
+            }
+            Err(e) => blocked.push(BulkRemoveBlockedItem {
+                target: item.key,
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    Ok(BulkRemoveOutcome {
+        removed,
+        blocked,
+        verified_excerpts,
+    })
+}
+
+/// `POST /api/library/remove`: dry-run preview or bulk removal of unreferenced library sources
+/// (`<source>`) or pending excerpts (`<source>#<excerpt>`). Never force-deletes cited items.
+pub async fn library_bulk_remove_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Json(payload): axum::Json<LibraryBulkRemovePayload>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_error(code, msg);
+    }
+    if payload.targets.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "No targets specified");
+    }
+    if payload.targets.len() > 200 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "At most 200 targets may be removed in a single request",
+        );
+    }
+    let mut normalized: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in &payload.targets {
+        let (sid, ex_opt) = match parse_remove_target(raw) {
+            Ok(v) => v,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        };
+        let key = match &ex_opt {
+            Some(ex) => format!("{sid}#{ex}"),
+            None => sid.clone(),
+        };
+        if seen.insert(key.clone()) {
+            normalized.push((key, sid, ex_opt));
+        }
+    }
+    // Evaluate whole sources ahead of child excerpts so mixed `["s", "s#e1"]` batches subsume cleanly.
+    normalized.sort_by_key(|(_, _, ex_opt)| usize::from(ex_opt.is_some()));
+
+    let root = state.root.clone();
+    let dry_run = payload.dry_run;
+    let allow_verified = payload.allow_verified;
+    let res = state
+        .run_evidence_blocking(move || {
+            execute_bulk_remove(&root, &normalized, dry_run, allow_verified)
+        })
+        .await;
+    match res {
+        Ok(Ok(outcome)) => axum::Json(serde_json::json!({
+            "ok": true,
+            "dry_run": dry_run,
+            "removed": outcome.removed,
+            "blocked": outcome.blocked,
+            "verified_excerpts": outcome.verified_excerpts,
+        }))
+        .into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
+    }
+}

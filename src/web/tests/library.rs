@@ -2968,3 +2968,166 @@ async fn library_standing_setup_scope_and_excerpt_verify_hash_roundtrip() {
         .await;
     assert_eq!(r_locked.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn library_bulk_remove_dry_run_guards_cited_and_verified() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_serre_excerpt_workspace(root);
+
+    // Add an unreferenced shelf source + an unverified draft excerpt on serre1979.
+    let mut idx = crate::library::load_library(root).index;
+    idx.sources.insert(
+        "shelf-paper".to_string(),
+        toml::from_str("citation = \"Shelf 2020\"\nprovenance = \"external_ref\"\n").unwrap(),
+    );
+    crate::library::save_library_index(root, &idx).unwrap();
+    std::fs::write(
+        root.join("library/excerpts/serre1979/noisy-draft.md"),
+        "+++\ntitle = \"Noisy draft\"\nstatus = \"draft\"\n+++\n\nNoisy imported text.\n",
+    )
+    .unwrap();
+    // Mark ramification-bound verified and cite serre1979 from a card.
+    let lib0 = crate::library::load_library(root);
+    let doc0 = &lib0.excerpts["serre1979"]["ramification-bound"];
+    crate::library::write_excerpt_verify_receipt_with_hash(
+        root,
+        "serre1979",
+        "ramification-bound",
+        crate::library::excerpt_verify_hash(doc0),
+        crate::model::ExcerptVerifyMethod::HumanVerified,
+        Some("tester".to_string()),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t2/cards/citer.md"),
+        "+++\ntitle = \"Citer\"\nsources = [\"serre1979#ramification-bound\"]\n+++\n\n## Statement\n\nUses Serre.\n\n## Proof\n\nDone.\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. Verify-style bulk discard (allow_verified = false): blocks verified excerpt, deletes draft.
+    let r_dry = app
+        .post_json(
+            "/api/library/remove",
+            r#"{"targets":["serre1979#ramification-bound","serre1979#noisy-draft"],"dry_run":true,"allow_verified":false}"#,
+        )
+        .await;
+    assert_eq!(r_dry.status(), StatusCode::OK);
+    let j_dry = TestApp::body_json(r_dry).await;
+    assert_eq!(
+        j_dry["removed"],
+        serde_json::json!(["serre1979#noisy-draft"])
+    );
+    assert_eq!(j_dry["blocked"].as_array().unwrap().len(), 1);
+    assert!(
+        root.join("library/excerpts/serre1979/noisy-draft.md")
+            .is_file(),
+        "dry_run must not mutate disk"
+    );
+
+    let r_del_ex = app
+        .post_json(
+            "/api/library/remove",
+            r#"{"targets":["serre1979#ramification-bound","serre1979#noisy-draft"],"dry_run":false,"allow_verified":false}"#,
+        )
+        .await;
+    assert_eq!(r_del_ex.status(), StatusCode::OK);
+    let j_del_ex = TestApp::body_json(r_del_ex).await;
+    assert_eq!(
+        j_del_ex["removed"],
+        serde_json::json!(["serre1979#noisy-draft"])
+    );
+    assert_eq!(j_del_ex["blocked"].as_array().unwrap().len(), 1);
+    assert!(
+        !root
+            .join("library/excerpts/serre1979/noisy-draft.md")
+            .exists()
+    );
+    assert!(
+        root.join("library/excerpts/serre1979/ramification-bound.md")
+            .is_file()
+    );
+
+    // 2. Sources bulk remove: deletes unreferenced shelf-paper (even with intra-source excerpt
+    // context links), refuses cited serre1979, and does NOT count serre1979's verified excerpts.
+    std::fs::create_dir_all(root.join("library/excerpts/shelf-paper")).unwrap();
+    std::fs::write(
+        root.join("library/excerpts/shelf-paper/def-1.md"),
+        "+++\ntitle = \"Def 1\"\nstatus = \"draft\"\n+++\n\nBase def.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("library/excerpts/shelf-paper/thm-2.md"),
+        "+++\ntitle = \"Thm 2\"\nstatus = \"draft\"\ncontext = [\"def-1\"]\n+++\n\nUses def-1.\n",
+    )
+    .unwrap();
+    let r_del_src = app
+        .post_json(
+            "/api/library/remove",
+            r#"{"targets":["shelf-paper","serre1979"],"dry_run":false,"allow_verified":true}"#,
+        )
+        .await;
+    assert_eq!(r_del_src.status(), StatusCode::OK);
+    let j_del_src = TestApp::body_json(r_del_src).await;
+    assert_eq!(j_del_src["removed"], serde_json::json!(["shelf-paper"]));
+    assert_eq!(j_del_src["blocked"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        j_del_src["verified_excerpts"].as_u64(),
+        Some(0),
+        "blocked source's verified excerpts must not be counted in verified_excerpts"
+    );
+    let lib_after = crate::library::load_library(root);
+    assert!(!lib_after.index.sources.contains_key("shelf-paper"));
+    assert!(lib_after.index.sources.contains_key("serre1979"));
+
+    // 2b. Intra-batch excerpt context chain (`draft-b` depends on `draft-a`) deletes cleanly in
+    // either input order with identical dry_run and live results.
+    std::fs::write(
+        root.join("library/excerpts/serre1979/draft-a.md"),
+        "+++\ntitle = \"Draft A\"\nstatus = \"draft\"\n+++\n\nBase.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("library/excerpts/serre1979/draft-b.md"),
+        "+++\ntitle = \"Draft B\"\nstatus = \"draft\"\ncontext = [\"draft-a\"]\n+++\n\nUses A.\n",
+    )
+    .unwrap();
+    let r_chain_dry = app
+        .post_json(
+            "/api/library/remove",
+            r#"{"targets":["serre1979#draft-a","serre1979#draft-b"],"dry_run":true,"allow_verified":false}"#,
+        )
+        .await;
+    assert_eq!(r_chain_dry.status(), StatusCode::OK);
+    let j_chain_dry = TestApp::body_json(r_chain_dry).await;
+    assert_eq!(
+        j_chain_dry["removed"],
+        serde_json::json!(["serre1979#draft-b", "serre1979#draft-a"])
+    );
+    assert!(j_chain_dry["blocked"].as_array().unwrap().is_empty());
+
+    let r_chain_live = app
+        .post_json(
+            "/api/library/remove",
+            r#"{"targets":["serre1979#draft-a","serre1979#draft-b"],"dry_run":false,"allow_verified":false}"#,
+        )
+        .await;
+    assert_eq!(r_chain_live.status(), StatusCode::OK);
+    let j_chain_live = TestApp::body_json(r_chain_live).await;
+    assert_eq!(j_chain_live["removed"], j_chain_dry["removed"]);
+    assert!(j_chain_live["blocked"].as_array().unwrap().is_empty());
+    assert!(!root.join("library/excerpts/serre1979/draft-a.md").exists());
+    assert!(!root.join("library/excerpts/serre1979/draft-b.md").exists());
+
+    // 3. ReadOnly mode rejects /api/library/remove.
+    let ro_app = TestApp::read_only(root);
+    let r_ro = ro_app
+        .post_json(
+            "/api/library/remove",
+            r#"{"targets":["serre1979"],"dry_run":true}"#,
+        )
+        .await;
+    assert_eq!(r_ro.status(), StatusCode::NOT_FOUND);
+}
