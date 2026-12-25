@@ -180,16 +180,27 @@ def run_visual_qa(args: argparse.Namespace) -> int:
     else:
         themes = ["dark"] if args.fast else ["dark", "light"]
 
+    interactive_only = bool(getattr(args, "interactive_only", False))
+    if interactive_only and args.no_interactive:
+        raise SystemExit("--interactive-only cannot be combined with --no-interactive")
+    if interactive_only and (args.views or args.save_baseline or args.diff_baseline):
+        raise SystemExit("--interactive-only cannot be combined with --views, --save-baseline, or --diff-baseline")
+
     viewports = parse_viewports(args.viewports, args.fast, args.include_narrow)
-    run_balmer = not args.no_balmer and not args.fast and not args.views
-    run_interactive = (not args.no_interactive) and (args.interactive or (not args.fast and not args.views))
+    run_views = not interactive_only
+    run_balmer = run_views and not args.no_balmer and not args.fast and not args.views
+    run_interactive = interactive_only or ((not args.no_interactive) and (args.interactive or (not args.fast and not args.views)))
     mask_volatile = bool(args.save_baseline or args.diff_baseline)
+    no_screenshots = bool(getattr(args, "no_screenshots", False))
+    if no_screenshots and mask_volatile:
+        raise SystemExit("--no-screenshots cannot be combined with --save-baseline or --diff-baseline")
     t_start = time.monotonic()
 
     out_dir = Path(args.out_dir)
     if not out_dir.is_absolute():
         out_dir = REPO_ROOT / out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if run_views and not no_screenshots:
+        out_dir.mkdir(parents=True, exist_ok=True)
     baseline_dir = Path(args.baseline_dir)
     if not baseline_dir.is_absolute():
         baseline_dir = REPO_ROOT / baseline_dir
@@ -205,7 +216,13 @@ def run_visual_qa(args: argparse.Namespace) -> int:
         if args.url:
             base_url = args.url.rstrip("/")
         else:
-            ac_bin_path = resolve_and_ensure_binary(REPO_ROOT, no_build=args.no_build)
+            # Live views read assets/ from disk via AUTOCRANK_DEV_ASSETS; only rebuild Rust on
+            # assets/ edits when running interactive static-export suites that test embedded bytes.
+            ac_bin_path = resolve_and_ensure_binary(
+                REPO_ROOT,
+                no_build=args.no_build,
+                include_assets=run_interactive,
+            )
             ac_bin = str(ac_bin_path)
             ws_dir = tmp_dir / "workspace"
             seed_showcase(ws_dir, ac_bin_path)
@@ -218,30 +235,32 @@ def run_visual_qa(args: argparse.Namespace) -> int:
         _check_js_compile(cdp, REPO_ROOT, failures)
 
         pre_js = VOLATILE_MASK_JS if mask_volatile else None
-        for theme in themes:
-            cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
-            for vp_name, vw, vh in viewports:
-                cdp.call("Emulation.setDeviceMetricsOverride", {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False})
-                for name, path, after_js, ready_js, extra_wait in checks:
-                    geom, page_fail = verify_view(
-                        cdp,
-                        base_url,
-                        path,
-                        after_js=after_js,
-                        ready_js=ready_js,
-                        pre_capture_js=pre_js,
-                        extra_wait_s=extra_wait if mask_volatile else (0.3 if extra_wait > 0 else 0.0),
-                    )
-                    tag = f"{name}-{vp_name}-{theme}"
-                    status_lbl = "PASS" if not page_fail else "FAIL"
-                    print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
-                    for f in page_fail:
-                        print(f"       -> {f}")
-                        failures.append(f"{tag}: {f}")
-                    shot = cdp.call("Page.captureScreenshot", {"format": "png"})
-                    png_path = out_dir / f"{tag}.png"
-                    png_path.write_bytes(base64.b64decode(shot["data"]))
-                    captured.append(str(png_path))
+        if run_views:
+            for theme in themes:
+                cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+                for vp_name, vw, vh in viewports:
+                    cdp.call("Emulation.setDeviceMetricsOverride", {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False})
+                    for name, path, after_js, ready_js, extra_wait in checks:
+                        geom, page_fail = verify_view(
+                            cdp,
+                            base_url,
+                            path,
+                            after_js=after_js,
+                            ready_js=ready_js,
+                            pre_capture_js=pre_js,
+                            extra_wait_s=extra_wait if mask_volatile else (0.3 if extra_wait > 0 else 0.0),
+                        )
+                        tag = f"{name}-{vp_name}-{theme}"
+                        status_lbl = "PASS" if not page_fail else "FAIL"
+                        print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
+                        for f in page_fail:
+                            print(f"       -> {f}")
+                            failures.append(f"{tag}: {f}")
+                        if not no_screenshots:
+                            shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                            png_path = out_dir / f"{tag}.png"
+                            png_path.write_bytes(base64.b64decode(shot["data"]))
+                            captured.append(str(png_path))
 
         if run_balmer:
             cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1728, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
@@ -259,10 +278,11 @@ def run_visual_qa(args: argparse.Namespace) -> int:
                     for f in page_fail:
                         print(f"       -> {f}")
                         failures.append(f"{tag}: {f}")
-                    shot = cdp.call("Page.captureScreenshot", {"format": "png"})
-                    png_path = out_dir / f"{tag}.png"
-                    png_path.write_bytes(base64.b64decode(shot["data"]))
-                    captured.append(str(png_path))
+                    if not no_screenshots:
+                        shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                        png_path = out_dir / f"{tag}.png"
+                        png_path.write_bytes(base64.b64decode(shot["data"]))
+                        captured.append(str(png_path))
 
         if run_interactive:
             # Clear accumulated screenshot captures so Chromium's 50-entry history cap never prunes interactive popstate tests.
@@ -298,7 +318,12 @@ def run_visual_qa(args: argparse.Namespace) -> int:
 
         cdp.close()
         elapsed = time.monotonic() - t_start
-        print(f"\nCaptured {len(captured)} screenshot(s) in {out_dir} ({elapsed:.1f}s)")
+        if interactive_only:
+            print(f"\nVerified interactive browser suites ({elapsed:.1f}s)")
+        elif no_screenshots:
+            print(f"\nVerified {len(checks) * len(themes) * len(viewports) + (3 * len(themes) if run_balmer else 0)} view(s) without screenshots ({elapsed:.1f}s)")
+        else:
+            print(f"\nCaptured {len(captured)} screenshot(s) in {out_dir} ({elapsed:.1f}s)")
         if failures:
             print(f"FAILED with {len(failures)} visual/geometry issue(s).")
             return 1

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reproducibly regenerate all 21 `docs/images/*.png` screenshots from the showcase fixtures.
 
-Run inside `nix develop .#qa`:
-    python3 ./scripts/capture-docs-screenshots.py [--only stats-share,cards-workbench-anatomy]
+Run via cached direnv (preferred) or `nix develop .#qa`:
+    direnv exec . python3 ./scripts/capture-docs-screenshots.py [--only stats-share,cards-workbench-anatomy]
 
 Every screenshot is captured at 1728x1080 in standard dark theme (except
 `workbench-balmer-light.png` in Balmer light theme), verified against zero horizontal/vertical

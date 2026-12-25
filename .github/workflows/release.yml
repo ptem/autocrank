@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -25,11 +29,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: apple-darwin
-            targets: aarch64-apple-darwin, x86_64-apple-darwin
+          - label: aarch64-apple-darwin
+            targets: aarch64-apple-darwin
             os: macos-15
             kind: darwin
             run_tests: true
+          # Separate Intel runner pool avoids macos-15 capacity starvation and runs
+          # native x86_64 smoke tests without Rosetta (deprecates Aug 2027).
+          - label: x86_64-apple-darwin
+            targets: x86_64-apple-darwin
+            os: macos-15-intel
+            kind: darwin
+            run_tests: false
           - label: x86_64-unknown-linux-musl
             targets: x86_64-unknown-linux-musl
             os: ubuntu-24.04
@@ -77,32 +88,45 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          components: rustfmt, clippy
           targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.label }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Check formatting
-        if: matrix.run_tests
-        run: cargo fmt --check
-
-      - name: Run clippy
-        if: matrix.run_tests
-        run: cargo clippy --locked --all-targets -- -D warnings
-
+      # fmt and clippy are already enforced by ci.yml; run unit/E2E tests here for
+      # macOS coverage (always) and Linux tag verification (skipped on dry-run dispatch).
       - name: Run unit and E2E tests
-        if: matrix.run_tests
+        if: matrix.run_tests && (matrix.kind != 'linux-musl' || github.event_name == 'push')
         run: cargo test --locked
+
+      - name: Restore cached musl packages (Linux)
+        if: matrix.kind == 'linux-musl'
+        id: musl_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/musl-debs
+          key: musl-debs-v1-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04
 
       - name: Install musl toolchain (Linux)
         if: matrix.kind == 'linux-musl'
         shell: bash
         run: |
           set -euo pipefail
+          if [ "${{ steps.musl_cache.outputs.cache-hit }}" = "true" ] && compgen -G "/tmp/musl-debs/*.deb" >/dev/null; then
+            if sudo dpkg -i /tmp/musl-debs/*.deb; then
+              exit 0
+            fi
+            echo "Cached musl .deb install failed; cleaning cache and falling back to apt-get."
+            sudo rm -f /tmp/musl-debs/*.deb
+          fi
+          mkdir -p /tmp/musl-debs
           sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev
+          sudo apt-get install -y -f --no-install-recommends \
+            -o Dir::Cache::archives=/tmp/musl-debs \
+            musl-tools musl-dev
+          sudo rm -rf /tmp/musl-debs/lock /tmp/musl-debs/partial
 
       - name: Build release binary
         shell: bash
@@ -147,7 +171,9 @@ jobs:
               smoketest_bin "$bin"
             elif [ "$target" = "x86_64-apple-darwin" ]; then
               file "$bin" | grep -q 'x86_64'
-              if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              if [ "$(uname -m)" = "x86_64" ]; then
+                smoketest_bin "$bin"
+              elif arch -x86_64 /usr/bin/true 2>/dev/null; then
                 smoketest_bin arch -x86_64 "$bin"
               else
                 echo "Rosetta 2 unavailable on runner; verified Mach-O x86_64 header."

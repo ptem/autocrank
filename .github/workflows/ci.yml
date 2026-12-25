@@ -9,35 +9,91 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: fmt, clippy & test
+  # Fail-open path classifier: skips heavy Rust/MSRV/Chromium jobs on docs-only
+  # commits, while always running everything on workflow_dispatch or diff errors.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      visual: ${{ steps.filter.outputs.visual }}
+      msrv: ${{ steps.filter.outputs.msrv }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          emit_all() {
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "visual=true" >> "$GITHUB_OUTPUT"
+            echo "msrv=true" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            emit_all
+            exit 0
+          fi
+
+          diff_files=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ] && git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+            diff_files=$(git diff --name-only "${PR_BASE}...HEAD" || true)
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            diff_files=$(git diff --name-only "${PUSH_BEFORE}..HEAD" || true)
+          else
+            emit_all
+            exit 0
+          fi
+
+          if [ -z "$diff_files" ]; then
+            emit_all
+            exit 0
+          fi
+
+          rust=false
+          visual=false
+          msrv=false
+          while IFS= read -r path; do
+            case "$path" in
+              src/*|tests/*|assets/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|docs/cli-reference.md|.github/workflows/ci.yml)
+                rust=true
+                msrv=true
+                ;;
+              clippy.toml)
+                rust=true
+                ;;
+            esac
+            case "$path" in
+              src/*|assets/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|scripts/visual-qa.py|scripts/seed-demo.sh|scripts/seed_showcase.py|scripts/qa/*|tests/fixtures/cli-shims/*|install.sh|.github/workflows/ci.yml)
+                visual=true
+                ;;
+            esac
+          done <<< "$diff_files"
+
+          echo "rust=${rust}" >> "$GITHUB_OUTPUT"
+          echo "visual=${visual}" >> "$GITHUB_OUTPUT"
+          echo "msrv=${msrv}" >> "$GITHUB_OUTPUT"
+
+  static:
+    name: Scripts & repo health
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check formatting
-        run: cargo fmt --check
-      - name: Run clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Run unit and E2E tests (under symlinked temp root)
-        shell: bash
-        run: |
-          set -euo pipefail
-          real_tmp=$(mktemp -d)
-          sym_tmp="${real_tmp}-sym"
-          trap 'rm -rf "$sym_tmp" "$real_tmp"' EXIT
-          ln -s "$real_tmp" "$sym_tmp"
-          TMPDIR="$sym_tmp" cargo test --locked
-      - name: Verify non-test binary build
-        run: cargo build --locked
       - name: Check version sync
         run: ./scripts/bump-version.sh --check
       - name: Validate shell and Python scripts
@@ -50,6 +106,68 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/qa -t scripts -p 'test_*.py'
           python3 ./scripts/repo-health.py
+
+  # Rust jobs run on free 4-vCPU Cobalt 100 ARM64 runners (~1.6x faster rustc than x64).
+  clippy:
+    name: fmt & clippy
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Unit & E2E tests
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run unit and E2E tests (under symlinked temp root)
+        shell: bash
+        run: |
+          set -euo pipefail
+          real_tmp=$(mktemp -d)
+          sym_tmp="${real_tmp}-sym"
+          trap 'rm -rf "$sym_tmp" "$real_tmp"' EXIT
+          ln -s "$real_tmp" "$sym_tmp"
+          TMPDIR="$sym_tmp" cargo test --locked
+
+  # Headless Chrome is preinstalled on ubuntu-24.04 x64; shard view geometry and
+  # interactive suites across two parallel jobs sharing one Cargo target cache.
+  visual-qa-views:
+    name: Visual QA (views & install)
+    needs: [changes]
+    if: needs.changes.outputs.visual == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-visual-bin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build binary
+        run: cargo build --locked
       - name: Test install.sh against local mock archive
         shell: bash
         run: |
@@ -68,17 +186,40 @@ jobs:
             AUTOCRANK_INSTALL_DIR="${tmp}/bin" \
             sh install.sh
           "${tmp}/bin/autocrank" --version
-      - name: Run headless Chromium visual & interactive QA
-        run: python3 ./scripts/visual-qa.py --fast --interactive --no-build --out-dir /tmp/visual-qa
+      - name: Run headless Chromium view geometry QA
+        run: python3 ./scripts/visual-qa.py --fast --no-interactive --no-build --no-screenshots --out-dir /tmp/visual-qa
+
+  visual-qa-interactive:
+    name: Visual QA (interactive)
+    needs: [changes]
+    if: needs.changes.outputs.visual == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-visual-bin
+          save-if: "false"
+      - name: Build binary
+        run: cargo build --locked
+      - name: Run headless Chromium interactive QA
+        run: python3 ./scripts/visual-qa.py --fast --interactive-only --no-build --no-screenshots --out-dir /tmp/visual-qa
 
   msrv:
     name: MSRV (Rust 1.88)
-    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.msrv == 'true'
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check MSRV compatibility
         run: cargo check --locked --all-targets

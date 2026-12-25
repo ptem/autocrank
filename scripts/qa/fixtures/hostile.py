@@ -5,7 +5,7 @@ Never used for marketing/docs screenshots. Exercises:
 - Malformed card frontmatter (`bad-frontmatter.md` -> Workspace diagnostics banner on Workbench)
 - Broken statement lock (`locked-edited.md` -> LOCK! error state)
 - Unicode math + XSS payloads (`unicode-xss.md` -> `$α$`, `$$x ∈ X$$`, `\\verb§foo§`, escaped scripts)
-- Untracked `.autocrank/local.toml` with deliberate low-contrast dual custom themes
+- Out-of-repo machine config (`repos/<key>/local.toml`) with deliberate low-contrast dual custom themes
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ def seed_hostile_workspace(
     ev_dir.mkdir(parents=True, exist_ok=True)
     (ev_dir / "corrupt-card.json").write_text('{"referee": {"verdict": "PASS"', encoding="utf-8")
 
-    # Initialize git BEFORE writing untracked `.autocrank/local.toml` so `load_repo_settings` honors it.
+    # Initialize git BEFORE computing `repo_key` so `load_repo_settings` resolves the repo entry.
     if shutil.which("git", path=hermetic_env().get("PATH")):
         run_cmd(["git", "-C", str(target), "init", "-b", "main"])
         run_cmd(["git", "-C", str(target), "config", "user.name", "hostile-qa"])

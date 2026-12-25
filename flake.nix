@@ -3,9 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, crane }:
     let
       version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
@@ -22,6 +23,30 @@
             ./tests
             ./docs/cli-reference.md
           ];
+        };
+      mkCraneEnv = pkgs:
+        let
+          craneLib = crane.mkLib pkgs;
+          rustSrc = mkRustSrc pkgs;
+          commonArgs = {
+            pname = "autocrank";
+            inherit version;
+            src = rustSrc;
+            strictDeps = true;
+            # Tests that spawn git or bind localhost sockets (e.g. `autocrank serve --port 0`)
+            # require Darwin local loopback access in the Nix macOS sandbox.
+            __darwinAllowLocalNetworking = true;
+            nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+          };
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          devCargoArtifacts = craneLib.buildDepsOnly (commonArgs // {
+            pnameSuffix = "-dev-deps";
+            CARGO_PROFILE = "";
+          });
+        in
+        {
+          inherit craneLib rustSrc commonArgs cargoArtifacts devCargoArtifacts;
         };
 
       # Composable tool bundles for math research repositories.
@@ -78,51 +103,41 @@
 
       packages = forAllSystems (system: pkgs:
         let
-          rustSrc = mkRustSrc pkgs;
+          c = mkCraneEnv pkgs;
         in
         rec {
-          autocrank = pkgs.rustPlatform.buildRustPackage {
-            pname = "autocrank";
-            inherit version;
-            src = rustSrc;
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
-            # Tests that spawn git or bind localhost sockets (e.g. `autocrank serve --port 0`)
-            # require Darwin local loopback access in the Nix macOS sandbox.
-            __darwinAllowLocalNetworking = true;
-            nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
-            buildInputs = [ pkgs.sqlite ];
+          autocrank = c.craneLib.buildPackage (c.commonArgs // {
+            inherit (c) cargoArtifacts;
+            # Full unit and E2E test coverage runs in checks.tests under the dev profile
+            # so release builds avoid compiling 221K LOC a second time at -O3.
+            doCheck = false;
             meta = {
               description = "Local-first, Merkle-verified iterative mathematics workbench";
               homepage = "https://ptem.github.io/autocrank/";
               license = pkgs.lib.licenses.mpl20;
             };
-          };
+          });
           default = autocrank;
         });
 
       checks = forAllSystems (system: pkgs:
         let
-          rustSrc = mkRustSrc pkgs;
+          c = mkCraneEnv pkgs;
         in
         {
-          # Fold clippy into the build+test check derivation so Cargo dependencies compile once.
-          autocrank = self.packages.${system}.autocrank.overrideAttrs (old: {
-            pname = "autocrank-check";
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clippy ];
-            postCheck = ''
-              ${old.postCheck or ""}
-              ${pkgs.rust.envVars.setEnv} cargo clippy -j "$NIX_BUILD_CORES" \
-                --profile "$cargoCheckType" \
-                --target "${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec}" \
-                --offline --all-targets -- -D warnings
-            '';
+          autocrank = self.packages.${system}.autocrank;
+          tests = c.craneLib.cargoTest (c.commonArgs // {
+            cargoArtifacts = c.devCargoArtifacts;
+            CARGO_PROFILE = "";
+          });
+          clippy = c.craneLib.cargoClippy (c.commonArgs // {
+            inherit (c) cargoArtifacts;
+            cargoClippyExtraArgs = "--all-targets -- -D warnings";
           });
           fmt = pkgs.runCommand "autocrank-fmt-check" {
             nativeBuildInputs = [ pkgs.rustfmt ];
           } ''
-            cd ${rustSrc}
+            cd ${c.rustSrc}
             find src tests -name '*.rs' -exec rustfmt --edition 2024 --check {} +
             mkdir -p $out
           '';
@@ -158,6 +173,7 @@
               pkgs.git
               pkgs.python3
               pkgs.watchexec
+              pkgs.sccache
             ] ++ linuxDevPkgs;
           };
           qa = mkDevShell {
@@ -171,6 +187,7 @@
               pkgs.poppler-utils
               pkgs.lean4
               pkgs.watchexec
+              pkgs.sccache
             ] ++ linuxDevPkgs ++ pkgs.lib.optionals isLinux [ pkgs.chromium pkgs.bubblewrap ];
             shellHook = ''
               if [ -t 1 ] && [ -t 2 ]; then

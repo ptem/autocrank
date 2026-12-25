@@ -20,6 +20,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+ORIG_ARGS=("$@")
+if [[ -z "${IN_NIX_SHELL:-}" && -z "${AUTOCRANK_CONTRACT_IN_DIRENV:-}" ]] && command -v direnv >/dev/null 2>&1 && [[ -d "$ROOT/.direnv" ]]; then
+  echo "==> Entering cached direnv shell..."
+  exec env AUTOCRANK_CONTRACT_IN_DIRENV=1 direnv exec "$ROOT" "$ROOT/scripts/cli-contract-check.sh" "${ORIG_ARGS[@]}"
+fi
+if [[ -z "${AUTOCRANK_CONTRACT_IN_NIX:-}" ]] && ! command -v cargo >/dev/null 2>&1 && command -v nix >/dev/null 2>&1 && [[ -f "$ROOT/flake.nix" ]]; then
+  echo "==> Entering nix develop $ROOT..."
+  exec env AUTOCRANK_CONTRACT_IN_NIX=1 nix develop "$ROOT" --command "$ROOT/scripts/cli-contract-check.sh" "${ORIG_ARGS[@]}"
+fi
+
 LIVE=0
 RECORD=0
 DRIVERS=""

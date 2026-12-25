@@ -22,11 +22,10 @@ from qa.css_health import (
     print_css_report,
     update_css_baseline,
 )
-from qa.js_health import scan_js_tree, strip_js_comments_and_strings
+from qa.js_health import scan_js_tree
 from qa.rust_lexer import (
     prod_line_count,
     strip_comments_and_strings,
-    strip_rust_tests,
     strip_rust_tests_with_spans,
 )
 from qa.rust_metrics import (
@@ -67,8 +66,6 @@ __all__ = [
     "evaluate_baseline",
     "print_report",
     "prod_line_count",
-    "strip_js_comments_and_strings",
-    "strip_rust_tests",
     "update_baseline_file",
 ]
 

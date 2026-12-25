@@ -124,6 +124,7 @@ def resolve_and_ensure_binary(
     explicit_bin: str | Path | None = None,
     *,
     no_build: bool = False,
+    include_assets: bool = True,
 ) -> Path:
     """Resolve `autocrank` binary, failing loudly on invalid explicit overrides and rebuilding default if stale."""
     chosen = str(explicit_bin) if explicit_bin is not None else os.environ.get("AUTOCRANK_BIN")
@@ -147,7 +148,8 @@ def resolve_and_ensure_binary(
     if not needs_build:
         bin_mtime = bin_path.stat().st_mtime
         watch_files = [repo_root / "Cargo.toml", repo_root / "Cargo.lock"]
-        for d in (repo_root / "src", repo_root / "assets"):
+        watch_dirs = (repo_root / "src", repo_root / "assets") if include_assets else (repo_root / "src",)
+        for d in watch_dirs:
             if d.is_dir():
                 watch_files.append(d)
                 watch_files.extend(d.rglob("*"))
@@ -155,11 +157,10 @@ def resolve_and_ensure_binary(
             needs_build = True
     if needs_build:
         print("Building target/debug/autocrank (stale or missing)...")
-        subprocess.run(
-            ["cargo", "build", "--offline", "--manifest-path", str(repo_root / "Cargo.toml"), "--bin", "autocrank"],
-            cwd=str(repo_root),
-            check=True,
-        )
+        cmd = ["cargo", "build", "--offline", "--manifest-path", str(repo_root / "Cargo.toml"), "--bin", "autocrank"]
+        if not os.environ.get("IN_NIX_SHELL") and (repo_root / ".direnv").is_dir() and shutil.which("direnv"):
+            cmd = ["direnv", "exec", str(repo_root), *cmd]
+        subprocess.run(cmd, cwd=str(repo_root), check=True)
     return bin_path
 
 
@@ -339,8 +340,14 @@ def start_isolated_server(
     ws_dir: Path,
     repo_root: Path,
     tmp_dir: Path,
+    *,
+    dev_assets: bool = True,
 ) -> tuple[subprocess.Popen[str], str]:
     srv_env = build_isolated_env(repo_root, tmp_dir)
+    if dev_assets:
+        assets_dir = repo_root / "assets"
+        if assets_dir.is_dir():
+            srv_env["AUTOCRANK_DEV_ASSETS"] = str(assets_dir)
     proc = subprocess.Popen(
         [str(ac_bin), "--root", str(ws_dir), "serve", "--host", "127.0.0.1", "--port", "0"],
         stdout=subprocess.PIPE,

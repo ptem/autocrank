@@ -7,9 +7,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REF=""
 TAG=""
+WORKFLOWS_RAW=""
 WATCH=0
 DRY_RUN=0
 ALLOW_STALE=0
+FORCE=0
 
 usage() {
   cat <<'EOF'
@@ -19,12 +21,14 @@ Dispatch pre-release dry runs of ci.yml, release.yml (Ubuntu + macOS tests and
 4-target binary smoke tests, publish skipped), and nix-check.yml via GitHub CLI.
 
 Options:
-  --ref <branch>   Remote branch ref to run against (default: current git branch)
-  --tag <label>    Optional dry-run tag label for release.yml (default: v<Cargo.toml>-dryrun)
-  --watch          Wait for the triggered runs to appear and watch them to completion
-  --allow-stale    Allow dispatching even if local HEAD differs from origin/<ref>
-  --dry-run        Print the gh commands without dispatching workflows
-  -h, --help       Show this help
+  --ref <branch>         Remote branch ref to run against (default: current git branch)
+  --tag <label>          Optional dry-run tag label for release.yml (default: v<Cargo.toml>-dryrun)
+  --workflows <csv>      Subset of workflows to dispatch: ci, release, nix-check (default: all)
+  --watch                Wait for the triggered runs to appear and watch them in parallel
+  --force                Dispatch ci.yml/nix-check.yml even if already green or running for origin/<ref>
+  --allow-stale          Allow dispatching even if local HEAD differs from origin/<ref>
+  --dry-run              Print the gh commands without dispatching workflows
+  -h, --help             Show this help
 EOF
 }
 
@@ -32,7 +36,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref) REF="${2:?missing value for --ref}"; shift 2 ;;
     --tag) TAG="${2:?missing value for --tag}"; shift 2 ;;
+    --workflows) WORKFLOWS_RAW="${2:?missing value for --workflows}"; shift 2 ;;
     --watch) WATCH=1; shift ;;
+    --force) FORCE=1; shift ;;
     --allow-stale) ALLOW_STALE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -49,15 +55,15 @@ if [[ -z "$REF" ]]; then
   fi
 fi
 
+REMOTE_SHA="$(git -C "$ROOT" rev-parse --verify --quiet "refs/remotes/origin/${REF}" || true)"
 if [[ "$ALLOW_STALE" -eq 0 ]]; then
-  remote_sha="$(git -C "$ROOT" rev-parse --verify --quiet "refs/remotes/origin/${REF}" || true)"
-  if [[ -z "$remote_sha" ]]; then
+  if [[ -z "$REMOTE_SHA" ]]; then
     echo "FAIL: origin/${REF} not found locally. Push '${REF}' (or fetch origin) first, or pass --allow-stale." >&2
     exit 1
   fi
   local_branch_sha="$(git -C "$ROOT" rev-parse --verify --quiet "refs/heads/${REF}" || true)"
-  if [[ -n "$local_branch_sha" && "$local_branch_sha" != "$remote_sha" ]]; then
-    echo "FAIL: local branch '${REF}' (${local_branch_sha:0:8}) differs from origin/${REF} (${remote_sha:0:8})." >&2
+  if [[ -n "$local_branch_sha" && "$local_branch_sha" != "$REMOTE_SHA" ]]; then
+    echo "FAIL: local branch '${REF}' (${local_branch_sha:0:8}) differs from origin/${REF} (${REMOTE_SHA:0:8})." >&2
     echo "Push '${REF}' first so GitHub Actions tests your latest commits, or pass --allow-stale." >&2
     exit 1
   fi
@@ -69,7 +75,39 @@ if [[ -n "$CURRENT_BRANCH" && "$REF" == "$CURRENT_BRANCH" ]]; then
   fi
 fi
 
-WORKFLOWS=(ci.yml release.yml nix-check.yml)
+WORKFLOWS=()
+if [[ -n "$WORKFLOWS_RAW" ]]; then
+  IFS=',' read -r -a requested_wfs <<< "$WORKFLOWS_RAW"
+  for raw_wf in "${requested_wfs[@]}"; do
+    wf_norm="${raw_wf// /}"
+    case "$wf_norm" in
+      ci|ci.yml) wf_file="ci.yml" ;;
+      release|release.yml) wf_file="release.yml" ;;
+      nix-check|nix-check.yml) wf_file="nix-check.yml" ;;
+      "") continue ;;
+      *)
+        echo "FAIL: unknown workflow '${raw_wf}' (expected ci, release, or nix-check)." >&2
+        exit 2
+        ;;
+    esac
+    seen=0
+    for existing in "${WORKFLOWS[@]}"; do
+      if [[ "$existing" == "$wf_file" ]]; then
+        seen=1
+        break
+      fi
+    done
+    if [[ "$seen" -eq 0 ]]; then
+      WORKFLOWS+=("$wf_file")
+    fi
+  done
+  if [[ "${#WORKFLOWS[@]}" -eq 0 ]]; then
+    echo "FAIL: --workflows must name at least one workflow (ci, release, nix-check)." >&2
+    exit 2
+  fi
+else
+  WORKFLOWS=(ci.yml release.yml nix-check.yml)
+fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   if ! command -v gh >/dev/null 2>&1; then
@@ -82,9 +120,59 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   fi
 fi
 
+TO_DISPATCH=()
+WATCH_WORKFLOWS=()
+declare -A RUN_IDS=()
+
+if [[ "$DRY_RUN" -eq 0 && "$FORCE" -eq 0 && -n "$REMOTE_SHA" ]]; then
+  for wf in "${WORKFLOWS[@]}"; do
+    # release.yml does not auto-run on branch pushes, so always dispatch it.
+    if [[ "$wf" == "release.yml" ]]; then
+      TO_DISPATCH+=("$wf")
+      WATCH_WORKFLOWS+=("$wf")
+      continue
+    fi
+    if [[ "$wf" == "ci.yml" ]]; then
+      # Only reuse full workflow_dispatch ci.yml runs so a docs-only push run
+      # (which skips clippy/test/visual/msrv) never satisfies a dry-CI check.
+      jq_filter='([.[] | select(.event == "workflow_dispatch" and .status == "completed" and .conclusion == "success")] | .[0].databaseId) as $ok | ([.[] | select(.event == "workflow_dispatch" and (.status == "queued" or .status == "in_progress" or .status == "requested" or .status == "waiting" or .status == "pending"))] | .[0].databaseId) as $act | if $ok != null then "ok:\($ok)" elif $act != null then "active:\($act)" else "" end'
+    else
+      jq_filter='([.[] | select(.status == "completed" and .conclusion == "success")] | .[0].databaseId) as $ok | ([.[] | select(.status == "queued" or .status == "in_progress" or .status == "requested" or .status == "waiting" or .status == "pending")] | .[0].databaseId) as $act | if $ok != null then "ok:\($ok)" elif $act != null then "active:\($act)" else "" end'
+    fi
+    existing_state="$(
+      cd "$ROOT" && gh run list \
+        --workflow "$wf" \
+        --commit "$REMOTE_SHA" \
+        --limit 10 \
+        --json databaseId,event,status,conclusion \
+        --jq "$jq_filter" \
+        2>/dev/null || true
+    )"
+    case "$existing_state" in
+      ok:*)
+        passed_id="${existing_state#ok:}"
+        echo "==> Skipping ${wf}: already passed for ${REMOTE_SHA:0:8} (run ${passed_id}; pass --force to re-run)"
+        continue
+        ;;
+      active:*)
+        active_id="${existing_state#active:}"
+        echo "==> Reusing in-flight ${wf} run ${active_id} for ${REMOTE_SHA:0:8}"
+        RUN_IDS["$wf"]="$active_id"
+        WATCH_WORKFLOWS+=("$wf")
+        continue
+        ;;
+    esac
+    TO_DISPATCH+=("$wf")
+    WATCH_WORKFLOWS+=("$wf")
+  done
+else
+  TO_DISPATCH=("${WORKFLOWS[@]}")
+  WATCH_WORKFLOWS=("${WORKFLOWS[@]}")
+fi
+
 declare -A PREV_RUN_IDS=()
 if [[ "$DRY_RUN" -eq 0 && "$WATCH" -eq 1 ]]; then
-  for wf in "${WORKFLOWS[@]}"; do
+  for wf in "${TO_DISPATCH[@]}"; do
     prev_id="$(
       cd "$ROOT" && gh run list \
         --workflow "$wf" \
@@ -121,62 +209,94 @@ run_dispatch() {
   fi
 }
 
-for wf in "${WORKFLOWS[@]}"; do
+for wf in "${TO_DISPATCH[@]}"; do
   run_dispatch "$wf"
 done
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   if [[ "$WATCH" -eq 1 ]]; then
-    echo "[dry-run] Would snapshot previous workflow_dispatch run IDs and watch the 3 newly created runs."
+    echo "[dry-run] Would snapshot previous workflow_dispatch run IDs and watch ${#TO_DISPATCH[@]} newly created run(s) in parallel."
   fi
+  exit 0
+fi
+
+if [[ "${#WATCH_WORKFLOWS[@]}" -eq 0 ]]; then
+  echo "OK: all requested workflows already passed for '${REF}' (${REMOTE_SHA:0:8})."
   exit 0
 fi
 
 if [[ "$WATCH" -eq 0 ]]; then
-  echo "OK: dispatched ${WORKFLOWS[*]} on '${REF}'. Inspect with: gh run list --branch ${REF} --event workflow_dispatch --limit 6"
+  if [[ "${#DISPATCHED[@]}" -gt 0 ]]; then
+    echo "OK: dispatched ${DISPATCHED[*]} on '${REF}'. Inspect with: gh run list --branch ${REF} --limit 6"
+  else
+    echo "OK: reusing in-flight runs on '${REF}'. Inspect with: gh run list --branch ${REF} --limit 6"
+  fi
   exit 0
 fi
 
-echo "==> Waiting for newly dispatched runs on '${REF}'..."
-declare -A RUN_IDS=()
-for _ in $(seq 1 20); do
-  for wf in "${WORKFLOWS[@]}"; do
-    if [[ -n "${RUN_IDS[$wf]:-}" ]]; then
-      continue
+if [[ "${#TO_DISPATCH[@]}" -gt 0 ]]; then
+  echo "==> Waiting for newly dispatched runs on '${REF}'..."
+  for _ in $(seq 1 20); do
+    pending=0
+    for wf in "${TO_DISPATCH[@]}"; do
+      if [[ -n "${RUN_IDS[$wf]:-}" ]]; then
+        continue
+      fi
+      pending=1
+      prev_id="${PREV_RUN_IDS[$wf]:-0}"
+      run_id="$(
+        cd "$ROOT" && gh run list \
+          --workflow "$wf" \
+          --branch "$REF" \
+          --event workflow_dispatch \
+          --limit 5 \
+          --json databaseId \
+          --jq "[.[] | select(.databaseId > ${prev_id})] | sort_by(.databaseId) | last | .databaseId // empty"
+      )"
+      if [[ -n "$run_id" ]]; then
+        RUN_IDS["$wf"]="$run_id"
+        echo "    found ${wf}: run ${run_id}"
+      fi
+    done
+    if [[ "$pending" -eq 0 ]]; then
+      break
     fi
-    prev_id="${PREV_RUN_IDS[$wf]:-0}"
-    run_id="$(
-      cd "$ROOT" && gh run list \
-        --workflow "$wf" \
-        --branch "$REF" \
-        --event workflow_dispatch \
-        --limit 5 \
-        --json databaseId \
-        --jq "[.[] | select(.databaseId > ${prev_id})] | sort_by(.databaseId) | last | .databaseId // empty"
-    )"
-    if [[ -n "$run_id" ]]; then
-      RUN_IDS["$wf"]="$run_id"
-      echo "    found ${wf}: run ${run_id}"
-    fi
+    sleep 3
   done
-  if [[ "${#RUN_IDS[@]}" -eq "${#WORKFLOWS[@]}" ]]; then
-    break
-  fi
-  sleep 3
-done
+fi
+
+WATCH_TMP="$(mktemp -d)"
+trap 'rm -rf "$WATCH_TMP"' EXIT
 
 FAILURES=0
-for wf in "${WORKFLOWS[@]}"; do
+declare -A WATCH_PIDS=()
+for wf in "${WATCH_WORKFLOWS[@]}"; do
   rid="${RUN_IDS[$wf]:-}"
   if [[ -z "$rid" ]]; then
     echo "FAIL: timed out finding dispatched run for ${wf}." >&2
     FAILURES=1
     continue
   fi
-  echo "==> Watching ${wf} (run ${rid})..."
-  if ! (cd "$ROOT" && gh run watch "$rid" --exit-status); then
-    echo "FAIL: ${wf} (run ${rid}) failed." >&2
-    FAILURES=1
+  echo "==> Watching ${wf} (run ${rid}) in parallel..."
+  (
+    log="${WATCH_TMP}/${wf}.log"
+    if (cd "$ROOT" && gh run watch "$rid" --exit-status >"$log" 2>&1); then
+      echo "PASS: ${wf} (run ${rid})"
+    else
+      echo "FAIL: ${wf} (run ${rid}) failed:" >&2
+      tail -n 30 "$log" >&2 || true
+      exit 1
+    fi
+  ) &
+  WATCH_PIDS["$wf"]=$!
+done
+
+for wf in "${WATCH_WORKFLOWS[@]}"; do
+  pid="${WATCH_PIDS[$wf]:-}"
+  if [[ -n "$pid" ]]; then
+    if ! wait "$pid"; then
+      FAILURES=1
+    fi
   fi
 done
 

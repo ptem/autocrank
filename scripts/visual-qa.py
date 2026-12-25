@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Zero-Node, stdlib-only Chrome DevTools Protocol (CDP) visual, interactive, and diff QA for autocrank.
 
-Run inside `nix develop .#qa`:
-    python3 ./scripts/visual-qa.py [--fast] [--interactive] [--views graph,library] [--save-baseline | --diff-baseline]
+Run via cached direnv (preferred inside sandbox) or `nix develop .#qa`:
+    direnv exec . python3 ./scripts/visual-qa.py [--fast] [--interactive] [--views graph,library] [--save-baseline | --diff-baseline]
 """
 
 from __future__ import annotations
@@ -31,7 +31,9 @@ def main() -> int:
     parser.add_argument("--no-balmer", action="store_true", help="Skip Balmer theme captures")
     parser.add_argument("--no-interactive", action="store_true", help="Skip interactive HUD/sash/flow suites")
     parser.add_argument("--interactive", action="store_true", help="Run interactive suites even with --fast")
+    parser.add_argument("--interactive-only", action="store_true", help="Run JS compile check and interactive suites only, skipping static view captures")
     parser.add_argument("--no-build", action="store_true", help="Skip auto-building target/debug/autocrank when sources are newer")
+    parser.add_argument("--no-screenshots", action="store_true", help="Run DOM geometry and interactive assertions without encoding/writing PNG screenshots")
     parser.add_argument("--save-baseline", action="store_true", help="Save captured PNGs as local visual-diff baseline")
     parser.add_argument("--diff-baseline", action="store_true", help="Diff captured PNGs against baseline and emit diff-report.html")
     parser.add_argument("--diff-tol", type=int, default=6, help="Per-channel RGBA tolerance for visual diff (default: 6)")

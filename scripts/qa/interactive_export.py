@@ -11,7 +11,6 @@ from qa.cdp import (
     drain_cdp_errors,
     eval_js,
     navigate_and_wait,
-    wait_raf_settled,
     wait_until,
 )
 from qa.interactive_library import check_library_static_export
@@ -278,15 +277,11 @@ def run_export_and_a11y_suites(
         cdp,
         """(() => {
               document.querySelector('#card-modal [data-cm-tab="lean"]')?.click();
-              const left = document.querySelector('#card-modal .cm-doc-col')?.getBoundingClientRect();
               const right = document.querySelector('#card-modal .cm-right-col')?.getBoundingClientRect();
               const leanVis = !!document.querySelector('#card-modal [data-cm-panel="lean"]:not([hidden])');
               return {
                 leanVis,
-                leftW: left ? Math.round(left.width) : 0,
                 rightW: right ? Math.round(right.width) : 0,
-                rightTop: right ? Math.round(right.top) : 0,
-                leftBottom: left ? Math.round(left.bottom) : 0,
               };
             })()""",
     ) or {}

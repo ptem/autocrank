@@ -256,8 +256,8 @@ def find_chromium() -> str:
         )
 
     raise SystemExit(
-        "No Chromium binary in PATH. Run inside `nix develop .#qa` "
-        "(e.g. `nix develop .#qa -c python3 ./scripts/visual-qa.py`) or set CHROMIUM_BIN."
+        "No Chromium binary in PATH. Run via `direnv exec . python3 ./scripts/visual-qa.py` "
+        "(or inside `nix develop .#qa`), or set CHROMIUM_BIN."
     )
 
 
@@ -268,13 +268,15 @@ def wait_cdp_target(
 ) -> str:
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{debug_port}/json/list"
+    # Bypass HTTP_PROXY/http_proxy so loopback CDP polling is never hijacked by host/sandbox proxies.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             raise RuntimeError(
                 f"Chromium exited early (code {proc.returncode}) before CDP became ready on port {debug_port}"
             )
         try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
+            with opener.open(url, timeout=1.0) as resp:
                 pages = json.loads(resp.read().decode("utf-8"))
                 for p in pages:
                     if p.get("type") == "page" and p.get("webSocketDebuggerUrl"):
@@ -298,6 +300,25 @@ def launch_chromium(
 ) -> tuple[subprocess.Popen[bytes], SimpleCDPClient]:
     cdp_port = find_free_port()
     profile_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Isolate HOME/XDG dirs inside tmp so read-only host HOME never breaks crashpad or NSS DB,
+    # and strip proxy variables so headless Chromium talks directly to loopback servers.
+    chrome_env = os.environ.copy()
+    env_root = profile_dir.parent / "chrome-env"
+    for var, sub in (
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+    ):
+        d = env_root / sub
+        d.mkdir(parents=True, exist_ok=True)
+        chrome_env[var] = str(d)
+    crash_dir = env_root / "crash-dumps"
+    crash_dir.mkdir(parents=True, exist_ok=True)
+    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        chrome_env.pop(proxy_var, None)
+
     stderr_path = profile_dir.parent / "chrome-stderr.log"
     stderr_fh = stderr_path.open("wb")
     try:
@@ -309,10 +330,19 @@ def launch_chromium(
                 "--disable-lcd-text",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
+                "--no-proxy-server",
+                "--disable-crash-reporter",
+                f"--crash-dumps-dir={crash_dir}",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-renderer-backgrounding",
                 f"--user-data-dir={profile_dir}",
                 f"--remote-debugging-port={cdp_port}",
                 "about:blank",
             ],
+            env=chrome_env,
             stdout=subprocess.DEVNULL,
             stderr=stderr_fh,
         )

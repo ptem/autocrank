@@ -29,7 +29,7 @@ DEFAULT_COUPLING_CEILINGS: dict[str, int] = {
 # `x == "" || y` is never confused with `x = || y`.
 _TOKEN_RE = re.compile(
     r"=>|->|&&|\|\||::|==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^="
-    r"|\"\"|''"
+    r'|"[ \t\n]*"|\'[ \t\n]*\''
     r"|'[A-Za-z_][A-Za-z0-9_]*"
     r"|[0-9][0-9A-Za-z_.]*"
     r"|[A-Za-z_][A-Za-z0-9_]*"
@@ -165,7 +165,6 @@ def _score_fn_body(
     tokens: list[str],
     open_brace: int,
     close_brace: int,
-    rel: str,
     outer_qual: str,
     results: list[tuple[str, int, int]],
 ) -> tuple[int, int]:
@@ -209,7 +208,7 @@ def _score_fn_body(
                     else (tokens[i + 1] if i + 1 < body_open else "")
                 )
                 sub_qual = f"{outer_qual}::{hdr}" if outer_qual and hdr else (hdr or outer_qual)
-                _scan_item_range(tokens, body_open + 1, end_b, rel, sub_qual, results)
+                _scan_item_range(tokens, body_open + 1, end_b, sub_qual, results)
                 i = end_b + 1
                 prev_tok = "}"
                 continue
@@ -220,7 +219,7 @@ def _score_fn_body(
                 body_close = _find_matching_token(tokens, pos_tok, "{", "}")
                 inner_name = tokens[i + 1]
                 inner_qual = f"{outer_qual}::{inner_name}" if outer_qual else inner_name
-                icog, inest = _score_fn_body(tokens, pos_tok, body_close, rel, inner_qual, results)
+                icog, inest = _score_fn_body(tokens, pos_tok, body_close, inner_qual, results)
                 results.append((inner_qual, icog, inest))
                 i = body_close + 1
                 prev_tok = "}"
@@ -345,7 +344,6 @@ def _scan_item_range(
     tokens: list[str],
     start: int,
     end: int,
-    rel: str,
     prefix: str,
     results: list[tuple[str, int, int]],
 ) -> None:
@@ -359,7 +357,7 @@ def _scan_item_range(
                 close_b = _find_matching_token(tokens, body_open, "{", "}")
                 hdr = _clean_impl_header(tokens[i + 1 : body_open])
                 sub = f"{prefix}::{hdr}" if prefix and hdr else (hdr or prefix)
-                _scan_item_range(tokens, body_open + 1, close_b, rel, sub, results)
+                _scan_item_range(tokens, body_open + 1, close_b, sub, results)
                 i = close_b + 1
                 prev_tok = "}"
                 continue
@@ -369,7 +367,7 @@ def _scan_item_range(
             if body_open is not None:
                 close_b = _find_matching_token(tokens, body_open, "{", "}")
                 sub = f"{prefix}::{name}" if prefix and name else (name or prefix)
-                _scan_item_range(tokens, body_open + 1, close_b, rel, sub, results)
+                _scan_item_range(tokens, body_open + 1, close_b, sub, results)
                 i = close_b + 1
                 prev_tok = "}"
                 continue
@@ -379,7 +377,7 @@ def _scan_item_range(
                 body_close = _find_matching_token(tokens, pos_tok, "{", "}")
                 name = tokens[i + 1]
                 qual = f"{prefix}::{name}" if prefix else name
-                cog, nest = _score_fn_body(tokens, pos_tok, body_close, rel, qual, results)
+                cog, nest = _score_fn_body(tokens, pos_tok, body_close, qual, results)
                 results.append((qual, cog, nest))
                 i = body_close + 1
                 prev_tok = "}"
@@ -398,7 +396,7 @@ def analyze_functions(rust_code_only: dict[str, str]) -> dict[str, tuple[int, in
     for rel, code in sorted(rust_code_only.items()):
         tokens = _TOKEN_RE.findall(code)
         raw: list[tuple[str, int, int]] = []
-        _scan_item_range(tokens, 0, len(tokens), rel, "", raw)
+        _scan_item_range(tokens, 0, len(tokens), "", raw)
         seen: dict[str, int] = defaultdict(int)
         for qual, cog, nest in raw:
             base = f"{rel}::{qual}"

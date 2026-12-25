@@ -246,16 +246,6 @@ def seed_secondary_cards(target: Path) -> None:
 def seed_notes(target: Path) -> None:
     notes_dir = target / "threads" / "spectral-gap" / "notes"
     notes_dir.mkdir(parents=True, exist_ok=True)
-    (notes_dir / "scratch.md").write_text(
-        textwrap.dedent("""\
-            # Working scratch: spectral-gap
-
-            - `?` Recompute exact Lanczos eigenvalues for `p = 5, 7, 11` with Lubotzky generators to replace suspect `draft-note-2025#prop-3`.
-            - `?` Verify whether `mixing-time-corollary` needs `character-sums/kloosterman-cancellation` or only the `L^2`-to-TV reduction.
-            - `diameter-bound` is clean on Frontier (`#1`) once we decide the explicit constant in `cheeger-inequality`.
-        """),
-        encoding="utf-8",
-    )
     (notes_dir / "spectral-gap-draft.tex").write_text(
         textwrap.dedent("""\
             \\documentclass{article}

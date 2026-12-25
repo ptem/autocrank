@@ -54,13 +54,10 @@
     "src/lean.rs::strip_lean_comments": 134,
     "src/manuscript/fences.rs::parse_fenced_manuscript": 87,
     "src/refactor/refactor_rewrite.rs::rewrite_manuscript_card_refs": 90,
-    "src/referee/prompt.rs::render_check_modified_section": 103,
-    "src/web/views/graph/drawer.rs::render_card_preview_drawer": 96,
-    "src/web/views/manuscript/gates.rs::render_gates_drawer_inner": 83,
+    "src/referee/prompt.rs::render_check_modified_section": 86,
     "src/web/views/manuscript/loom.rs::render_loom_document": 96,
     "src/web/views/manuscript/prose_render.rs::tex_prose_to_markdown_inner": 103,
     "src/workspace/card_doc.rs::rewrite_body_for_kind_change": 105,
-    "src/workspace_ops/context.rs::render_card_links_and_doubts_context": 106,
     "src/workspace_ops/threads.rs::compute_thread_graph": 102
   },
   "grandfathered_nesting": {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI wrapper and re-export shim for modular autocrank QA fixture seeders.
+"""CLI wrapper for modular autocrank QA fixture seeders.
 
 Usage:
     python3 ./scripts/seed_showcase.py [/tmp/autocrank-demo] [--scenario showcase|stress|sync|hostile]
@@ -32,7 +32,6 @@ def main() -> int:
     parser.add_argument("target", nargs="?", default="/tmp/autocrank-demo", help="Target directory to create/overwrite")
     parser.add_argument(
         "--scenario",
-        "--kind",
         dest="scenario",
         choices=SCENARIOS,
         default="showcase",
@@ -58,14 +57,6 @@ def main() -> int:
     print(f"Seeded {args.scenario} workspace at {target}")
     return 0
 
-
-__all__ = [
-    "SCENARIOS",
-    "seed_hostile_workspace",
-    "seed_showcase",
-    "seed_stress_workspace",
-    "seed_sync_fixtures",
-]
 
 if __name__ == "__main__":
     sys.exit(main())
