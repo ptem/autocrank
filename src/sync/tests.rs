@@ -1253,7 +1253,7 @@ fn sync_binary_and_delete_modify_conflicts_preserve_bytes_and_block_non_conflict
             matches!(done, SyncOutcome::Synced { pushed: true, .. }),
             "expected clean sync after resolving binary + DU conflicts, got {done:?}"
         );
-        let committed_pdf = git_show_bytes_opt(&bob, &format!("HEAD:{pdf_rel}"))
+        let committed_pdf = crate::git::git_show_bytes_opt(&bob, &format!("HEAD:{pdf_rel}"))
             .await
             .unwrap();
         assert_eq!(committed_pdf, alice_bytes);
@@ -1663,8 +1663,8 @@ fn sync_works_inside_linked_git_worktree_and_refuses_cherry_pick_and_revert() {
             SyncNavIndicator::Clean
         );
 
-        // 4. `settings::ensure_local_git_exclude` in linked worktree writes to `common_dir/info/exclude`.
-        crate::settings::ensure_local_git_exclude(&bob_wt);
+        // 4. `git::ensure_git_info_exclude_entry` in linked worktree writes to `common_dir/info/exclude`.
+        crate::git::ensure_git_info_exclude_entry(&bob_wt, ".autocrank/");
         let exclude = fs::read_to_string(bob_main.join(".git/info/exclude")).unwrap();
         assert!(exclude.lines().any(|l| l.trim() == ".autocrank/"));
     });

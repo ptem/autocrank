@@ -2008,18 +2008,17 @@ pub struct SaveExcerptOutcome {
     pub verified: bool,
 }
 
-/// Save raw Markdown/frontmatter edits to an existing library excerpt with optimistic concurrency,
-/// `OpenedTexExact` / `HumanVerified` receipt synchronization, and legacy card restamping.
-/// Writes the verification receipt before updating `status = "verified"` on disk so receipt write
-/// failures never leave an unreceipted verified excerpt claiming `"Saved & verified"`.
-pub fn save_excerpt_raw(
+pub(super) const EXCERPT_CONFLICT_MSG: &str = "Excerpt changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.";
+
+/// Validate slugs, locate the excerpt file, and verify its on-disk SHA-256 without parsing
+/// existing frontmatter/UTF-8 (allowing raw edits to repair broken files).
+pub(super) fn verify_excerpt_sha_on_disk(
     root: &Path,
     source_id: &str,
     excerpt_slug: &str,
-    raw_text: &str,
     expected_sha256: &str,
-    want_verify: bool,
-) -> std::result::Result<SaveExcerptOutcome, SaveExcerptError> {
+    conflict_msg: &str,
+) -> std::result::Result<(PathBuf, Vec<u8>), SaveExcerptError> {
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         return Err(SaveExcerptError::BadInput(
             "Invalid source or excerpt slug".into(),
@@ -2036,15 +2035,60 @@ pub fn save_excerpt_raw(
         )));
     }
     let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
-    let cur_sha = sha256_bytes(&existing_bytes);
-    if cur_sha != expected_sha256 {
-        return Err(SaveExcerptError::Conflict(
-            "Excerpt changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering."
-                .into(),
-        ));
+    if sha256_bytes(&existing_bytes) != expected_sha256 {
+        return Err(SaveExcerptError::Conflict(conflict_msg.to_string()));
     }
-    let (mut fm, body) = split_excerpt_frontmatter(raw_text)
+    Ok((path, existing_bytes))
+}
+
+pub(super) struct LoadedExcerptForEdit {
+    pub(super) path: PathBuf,
+    pub(super) fm: ExcerptFrontmatter,
+    pub(super) body: String,
+}
+
+/// Validate slugs, verify on-disk SHA-256, and parse existing frontmatter + body for structured
+/// excerpt edits (single disk read, hash, and parse).
+pub(super) fn load_excerpt_for_edit(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    expected_sha256: &str,
+    conflict_msg: &str,
+) -> std::result::Result<LoadedExcerptForEdit, SaveExcerptError> {
+    let (path, existing_bytes) =
+        verify_excerpt_sha_on_disk(root, source_id, excerpt_slug, expected_sha256, conflict_msg)?;
+    let raw_existing = String::from_utf8(existing_bytes)
+        .map_err(|e| SaveExcerptError::Internal(anyhow::anyhow!("invalid UTF-8: {e}")))?;
+    let (fm, body) = split_excerpt_frontmatter(&raw_existing)
         .map_err(|e| SaveExcerptError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
+    Ok(LoadedExcerptForEdit { path, fm, body })
+}
+
+pub(super) struct ExcerptCommit<'a> {
+    pub(super) path: &'a Path,
+    pub(super) fm: ExcerptFrontmatter,
+    pub(super) body: String,
+    /// When `Some`, written verbatim (with CRLF normalized) if `fm.status` did not change.
+    pub(super) raw_if_unmodified: Option<&'a str>,
+    pub(super) want_verify: bool,
+}
+
+/// Commit a validated excerpt document and synchronize its `.evidence/_excerpts/` receipt
+/// (writing the receipt before updating `status = "verified"` on disk).
+pub(super) fn commit_excerpt_checked(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    commit: ExcerptCommit<'_>,
+) -> std::result::Result<SaveExcerptOutcome, SaveExcerptError> {
+    let ExcerptCommit {
+        path,
+        mut fm,
+        body,
+        raw_if_unmodified,
+        want_verify,
+    } = commit;
     if want_verify && fm.suspect {
         return Err(SaveExcerptError::BadInput(
             "Cannot verify suspect excerpt; clear suspect flag with a reason or escalate via Audit as claim.".into(),
@@ -2055,14 +2099,17 @@ pub fn save_excerpt_raw(
     let matches_tex = inline_scope_empty && excerpt_matches_source_tex(root, source_id, &body);
     let auto_verified = !fm.suspect && fm.status != ExcerptStatus::Verified && matches_tex;
     let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
-    let to_write = if need_rewrite_fm {
+    if need_rewrite_fm {
         fm.status = ExcerptStatus::Verified;
-        let fm_str = toml::to_string_pretty(&fm).map_err(|e| {
-            SaveExcerptError::Internal(anyhow::anyhow!("serialize excerpt frontmatter: {e}"))
-        })?;
-        format!("+++\n{fm_str}+++\n{body}")
-    } else {
-        raw_text.replace("\r\n", "\n")
+    }
+    let to_write = match raw_if_unmodified {
+        Some(raw) if !need_rewrite_fm => raw.replace("\r\n", "\n"),
+        _ => {
+            let fm_str = toml::to_string_pretty(&fm).map_err(|e| {
+                SaveExcerptError::Internal(anyhow::anyhow!("serialize excerpt frontmatter: {e}"))
+            })?;
+            format!("+++\n{fm_str}+++\n{body}")
+        }
     };
 
     if fm.status == ExcerptStatus::Verified {
@@ -2106,9 +2153,9 @@ pub fn save_excerpt_raw(
         // receipt (`OpenedTexExact` or original `HumanVerified` attribution), while edits to
         // `verbatim_body` or forged `status = "verified"` frontmatter surface cleanly as `MOD`
         // or missing-receipt until explicitly re-verified.
-        atomic_write_bytes(&path, to_write.as_bytes()).map_err(SaveExcerptError::Internal)?;
+        atomic_write_bytes(path, to_write.as_bytes()).map_err(SaveExcerptError::Internal)?;
     } else {
-        atomic_write_bytes(&path, to_write.as_bytes()).map_err(SaveExcerptError::Internal)?;
+        atomic_write_bytes(path, to_write.as_bytes()).map_err(SaveExcerptError::Internal)?;
         remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
     }
 
@@ -2116,6 +2163,42 @@ pub fn save_excerpt_raw(
         auto_verified,
         verified: want_verify || auto_verified,
     })
+}
+
+/// Save raw Markdown/frontmatter edits to an existing library excerpt with optimistic concurrency,
+/// `OpenedTexExact` / `HumanVerified` receipt synchronization, and legacy card restamping.
+/// Writes the verification receipt before updating `status = "verified"` on disk so receipt write
+/// failures never leave an unreceipted verified excerpt claiming `"Saved & verified"`.
+#[cfg(test)]
+pub(crate) fn save_excerpt_raw(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    raw_text: &str,
+    expected_sha256: &str,
+    want_verify: bool,
+) -> std::result::Result<SaveExcerptOutcome, SaveExcerptError> {
+    let (path, _) = verify_excerpt_sha_on_disk(
+        root,
+        source_id,
+        excerpt_slug,
+        expected_sha256,
+        EXCERPT_CONFLICT_MSG,
+    )?;
+    let (fm, body) = split_excerpt_frontmatter(raw_text)
+        .map_err(|e| SaveExcerptError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
+    commit_excerpt_checked(
+        root,
+        source_id,
+        excerpt_slug,
+        ExcerptCommit {
+            path: &path,
+            fm,
+            body,
+            raw_if_unmodified: Some(raw_text),
+            want_verify,
+        },
+    )
 }
 
 pub fn set_excerpt_status(

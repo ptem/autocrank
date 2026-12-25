@@ -16,7 +16,7 @@ pub use trails::{
     route_snippet_for_single_card, spawn_trail_from_note, update_trail_meta_in_raw,
 };
 use validate::{
-    check_statement_lock_for_link, collect_thread_audited_excerpt_cycles, effective_runners,
+    check_statement_lock_for_link, collect_workspace_audited_excerpt_cycles, effective_runners,
     format_new_file_diff, format_update_diff, populate_downstream_staleness,
     render_new_card_markdown, replace_or_insert_proof_section, resolve_script_source,
     validate_rendered_card_invariants, validate_source_script_for_graduation, verify_triage_ref,
@@ -542,12 +542,17 @@ fn simulate_plan(
             ));
         }
     }
-    let pre_audited_cycles = collect_thread_audited_excerpt_cycles(ws, &plan.thread);
-    let post_audited_cycles = collect_thread_audited_excerpt_cycles(&ws_clone, &plan.thread);
-    for (slug, audited) in post_audited_cycles {
-        if !pre_audited_cycles.contains(&(slug.clone(), audited.clone())) {
+    let pre_audited_cycles = collect_workspace_audited_excerpt_cycles(ws);
+    let post_audited_cycles = collect_workspace_audited_excerpt_cycles(&ws_clone);
+    for (th, slug, audited) in post_audited_cycles {
+        if !pre_audited_cycles.contains(&(th.clone(), slug.clone(), audited.clone())) {
+            let card_lbl = if th == plan.thread {
+                slug
+            } else {
+                format!("{th}/{slug}")
+            };
             let msg = format!(
-                "indirect circular `audited_excerpt` cycle on `{slug}` involving `{audited}`"
+                "indirect circular `audited_excerpt` cycle on `{card_lbl}` involving `{audited}`"
             );
             if !global_blockers.contains(&msg) {
                 global_blockers.push(msg);

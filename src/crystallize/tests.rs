@@ -1,4 +1,4 @@
-use super::trails::set_trail_status_in_raw;
+use super::trails::{TrailMetaPatch, update_trail_meta_in_raw};
 use super::validate::contains_forbidden_hashed_token;
 use super::*;
 use crate::model::VerificationMode;
@@ -10,13 +10,19 @@ use tempfile::tempdir;
 fn parse_and_update_headerless_vim_trail() {
     let raw = "# Cheeger constant\n\n- [?] Check sqrt(2) factor.\n";
     let meta = parse_trail_meta("explore-cheeger.md", raw);
-    assert!(!meta.has_frontmatter);
     assert_eq!(meta.title, "Cheeger constant");
     assert_eq!(meta.status, TrailStatus::Active);
 
-    let updated = set_trail_status_in_raw("explore-cheeger.md", raw, TrailStatus::Pruned).unwrap();
+    let updated = update_trail_meta_in_raw(
+        "explore-cheeger.md",
+        raw,
+        TrailMetaPatch {
+            status: Some(TrailStatus::Pruned),
+            ..TrailMetaPatch::default()
+        },
+    )
+    .unwrap();
     let meta2 = parse_trail_meta("explore-cheeger.md", &updated);
-    assert!(meta2.has_frontmatter);
     assert_eq!(meta2.status, TrailStatus::Pruned);
     assert!(updated.contains("# Cheeger constant"));
 }
@@ -579,5 +585,23 @@ fn route_snippet_preserves_multiline_indentation_and_strips_note_links_cleanly()
             && !routed_interval.statement.contains("[my trail]"),
         "note link must still be stripped: {:?}",
         routed_interval.statement
+    );
+}
+
+#[test]
+fn replace_or_insert_proof_section_deduplicates_trailing_proof_after_notes() {
+    let body = "## Statement\n\nClaim.\n\n## Notes\n\nKeep me.\n\n## Proof\n\nOld proof.\n";
+    let updated = super::validate::replace_or_insert_proof_section(body, "Proof", "New proof.");
+    assert_eq!(
+        updated.matches("## Proof").count(),
+        1,
+        "must not emit duplicate ## Proof headings: {updated:?}"
+    );
+    assert!(updated.contains("New proof."), "{updated:?}");
+    assert!(!updated.contains("Old proof."), "{updated:?}");
+    assert!(updated.contains("Keep me."), "{updated:?}");
+    assert!(
+        updated.find("## Proof").unwrap() < updated.find("## Notes").unwrap(),
+        "new proof must sit before ## Notes: {updated:?}"
     );
 }

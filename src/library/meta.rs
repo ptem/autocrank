@@ -1099,9 +1099,12 @@ pub fn has_doubt_marker(text: &str) -> bool {
 
 pub fn is_stub_excerpt(doc: &ExcerptDoc) -> bool {
     let v = doc.verbatim_body.trim();
-    v.is_empty()
-        || v.to_ascii_lowercase()
-            .contains("transcribe the exact theorem statement")
+    if v.is_empty() {
+        return true;
+    }
+    let low = v.to_ascii_lowercase();
+    low.contains("transcribe the exact theorem statement")
+        || low.contains("transcribe the exact statement and hypotheses here")
 }
 
 #[cfg(test)]

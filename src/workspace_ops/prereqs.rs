@@ -5,7 +5,7 @@ use crate::workspace::{
     ThreadData, Workspace, git_path_in_head, git_rev_parse_head, normalize_repo_rel_path,
     repo_rel_for_abs_path,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::process::Command;
 
 /// Policy knobs for `collect_card_prereq_paths`, keeping each caller's prerequisite semantics explicit.
@@ -167,76 +167,110 @@ pub(crate) fn collect_card_prereq_paths(
         let skip_expansion =
             opts.skip_dead_end_expansion && doc.frontmatter.kind == CardKind::DeadEnd;
         if !skip_expansion {
-            for raw_dep in &doc.frontmatter.deps {
-                let (dt, dc) = parse_card_ref(t, raw_dep);
-                if !opts.only_existing_deps || ws.card(dt, dc).is_some() {
-                    queue.push_back(CardKey::new(dt, dc));
-                }
-            }
-
-            let mut cited_sids: BTreeSet<String> = BTreeSet::new();
-            let skip_ae = if opts.skip_audited_excerpt {
-                doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
-                    let (ae_sid, ae_ex) = crate::library::parse_source_ref(ae);
-                    cited_sids.insert(ae_sid.to_string());
-                    ae_ex.map(|ae_slug| (ae_sid, ae_slug))
-                })
-            } else {
-                None
-            };
-            let mut ex_seeds: Vec<(String, String)> = Vec::new();
-            for raw_src in &doc.frontmatter.sources {
-                let (src_id, ex_opt) = crate::library::parse_source_ref(raw_src);
-                cited_sids.insert(src_id.to_string());
-                if let Some(ex_slug) = ex_opt {
-                    ex_seeds.push((src_id.to_string(), ex_slug.to_string()));
-                }
-            }
-            for v in ws.library.walk_excerpt_bfs(ex_seeds, skip_ae) {
-                cited_sids.insert(v.source_id.clone());
-                if visited_excerpts.insert((v.source_id.clone(), v.excerpt_slug.clone())) {
-                    result.paths.insert(format!(
-                        "library/excerpts/{}/{}.md",
-                        v.source_id, v.excerpt_slug
-                    ));
-                    if opts.include_evidence {
-                        result.paths.insert(format!(
-                            ".evidence/_excerpts/{}/{}.json",
-                            v.source_id, v.excerpt_slug
-                        ));
-                    }
-                }
-            }
-            if opts.include_transcripts {
-                for sid in cited_sids {
-                    let default_rel = format!("transcripts/{sid}.md");
-                    let tr_rel = ws
-                        .library
-                        .index
-                        .sources
-                        .get(&sid)
-                        .and_then(|s| s.transcript.as_deref())
-                        .unwrap_or(&default_rel);
-                    let tr_norm = tr_rel.trim().trim_start_matches("./");
-                    if !tr_norm.is_empty() && !tr_norm.contains("..") {
-                        let rel_path = format!("library/{tr_norm}");
-                        if ws.root.join(&rel_path).is_file()
-                            || ws
-                                .library
-                                .index
-                                .sources
-                                .get(&sid)
-                                .is_some_and(|s| s.transcript.is_some())
-                        {
-                            result.paths.insert(rel_path);
-                        }
-                    }
-                }
-            }
+            expand_card_refs(
+                ws,
+                t,
+                doc,
+                opts,
+                &mut queue,
+                &mut visited_excerpts,
+                &mut result.paths,
+            );
         }
     }
 
     result
+}
+
+fn expand_card_refs(
+    ws: &Workspace,
+    t: &str,
+    doc: &ClaimDoc,
+    opts: PrereqPathOptions,
+    queue: &mut VecDeque<CardKey>,
+    visited_excerpts: &mut BTreeSet<(String, String)>,
+    paths: &mut BTreeSet<String>,
+) {
+    let mut record_spool_mount = |mount: &str| {
+        paths.insert("spools.toml".to_string());
+        if opts.include_evidence {
+            paths.insert(format!(".evidence/_spools/{mount}.json"));
+        }
+    };
+    for raw_dep in &doc.frontmatter.deps {
+        if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw_dep) {
+            record_spool_mount(mount);
+            continue;
+        }
+        let (dt, dc) = parse_card_ref(t, raw_dep);
+        if !opts.only_existing_deps || ws.card(dt, dc).is_some() {
+            queue.push_back(CardKey::new(dt, dc));
+        }
+    }
+
+    let mut cited_sids: BTreeSet<String> = BTreeSet::new();
+    let skip_ae = if opts.skip_audited_excerpt {
+        doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
+            let (ae_sid, ae_ex) = crate::library::parse_source_ref(ae);
+            cited_sids.insert(ae_sid.to_string());
+            ae_ex.map(|ae_slug| (ae_sid, ae_slug))
+        })
+    } else {
+        None
+    };
+    let mut ex_seeds: Vec<(String, String)> = Vec::new();
+    for raw_src in &doc.frontmatter.sources {
+        if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw_src) {
+            record_spool_mount(mount);
+            continue;
+        }
+        let (src_id, ex_opt) = crate::library::parse_source_ref(raw_src);
+        cited_sids.insert(src_id.to_string());
+        if let Some(ex_slug) = ex_opt {
+            ex_seeds.push((src_id.to_string(), ex_slug.to_string()));
+        }
+    }
+    for v in ws.library.walk_excerpt_bfs(ex_seeds, skip_ae) {
+        cited_sids.insert(v.source_id.clone());
+        if visited_excerpts.insert((v.source_id.clone(), v.excerpt_slug.clone())) {
+            paths.insert(format!(
+                "library/excerpts/{}/{}.md",
+                v.source_id, v.excerpt_slug
+            ));
+            if opts.include_evidence {
+                paths.insert(format!(
+                    ".evidence/_excerpts/{}/{}.json",
+                    v.source_id, v.excerpt_slug
+                ));
+            }
+        }
+    }
+    if opts.include_transcripts {
+        for sid in cited_sids {
+            let default_rel = format!("transcripts/{sid}.md");
+            let tr_rel = ws
+                .library
+                .index
+                .sources
+                .get(&sid)
+                .and_then(|s| s.transcript.as_deref())
+                .unwrap_or(&default_rel);
+            let tr_norm = tr_rel.trim().trim_start_matches("./");
+            if !tr_norm.is_empty() && !tr_norm.contains("..") {
+                let rel_path = format!("library/{tr_norm}");
+                if ws.root.join(&rel_path).is_file()
+                    || ws
+                        .library
+                        .index
+                        .sources
+                        .get(&sid)
+                        .is_some_and(|s| s.transcript.is_some())
+                {
+                    paths.insert(rel_path);
+                }
+            }
+        }
+    }
 }
 
 /// Returns `Some(HEAD_sha)` when `threads/<thread>/cards/<card_id>.md` is tracked in `HEAD`
@@ -276,5 +310,41 @@ pub fn git_head_if_card_prereqs_clean(
         Some(head)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{create_card, init_workspace};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn collect_card_prereq_paths_tracks_spool_refs_without_bogus_threads() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "sp-prereq", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Main", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Main\"\ndeps = [\"@stacks/01V8\"]\nsources = [\"@nlab/sheaf\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let res = collect_card_prereq_paths(
+            &ws,
+            [CardKey::new("t1", "c1")],
+            PrereqPathOptions {
+                include_global_configs: true,
+                include_evidence: true,
+                ..Default::default()
+            },
+        );
+        assert!(res.paths.contains("spools.toml"));
+        assert!(res.paths.contains(".evidence/_spools/stacks.json"));
+        assert!(res.paths.contains(".evidence/_spools/nlab.json"));
+        assert!(!res.paths.iter().any(|p| p.contains("@stacks")));
+        assert!(!res.threads.contains("@stacks"));
     }
 }

@@ -175,6 +175,7 @@ struct SwarmCardRuntime {
     card: String,
     title: String,
     phase: SwarmCardPhase,
+    pre_conflict_phase: Option<SwarmCardPhase>,
     step: usize,
     max_steps: usize,
     branch: Option<String>,
@@ -983,6 +984,7 @@ impl SwarmManager {
                             c.open_upstream_deps = up.clone();
                         }
                         c.phase = SwarmCardPhase::Landed;
+                        c.pre_conflict_phase = None;
                         c.branch = None;
                         c.worktree = None;
                         c.summary = if c.open_upstream_deps.is_empty() {
@@ -998,6 +1000,9 @@ impl SwarmManager {
                 }
                 Ok(LandResult::Conflict(reason)) => {
                     self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                        if c.phase != SwarmCardPhase::Conflict {
+                            c.pre_conflict_phase = Some(c.phase);
+                        }
                         c.phase = SwarmCardPhase::Conflict;
                         c.summary = reason.clone();
                         c.push_log(format!(
@@ -1007,6 +1012,9 @@ impl SwarmManager {
                 }
                 Err(e) => {
                     self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                        if c.phase != SwarmCardPhase::Conflict {
+                            c.pre_conflict_phase = Some(c.phase);
+                        }
                         c.phase = SwarmCardPhase::Conflict;
                         c.summary = format!("Land error: {e}");
                         c.push_log(format!("[cook] land error: {e:#}"));
@@ -1312,6 +1320,7 @@ impl SwarmManager {
                         card: t.card.clone(),
                         title: t.title.clone(),
                         phase: SwarmCardPhase::Queued,
+                        pre_conflict_phase: None,
                         step: 0,
                         max_steps,
                         branch: None,
@@ -1657,7 +1666,7 @@ impl SwarmManager {
         thread: &str,
         card: &str,
     ) -> Result<SwarmRunSnapshot> {
-        let (branch, worktree, cached_fidelity, prev_phase) = {
+        let (branch, worktree, cached_fidelity, prev_phase, pre_conflict_phase) = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
             if run.id != run_id {
@@ -1685,6 +1694,7 @@ impl SwarmManager {
                 c.worktree.clone(),
                 c.fidelity_result.clone(),
                 c.phase,
+                c.pre_conflict_phase,
             )
         };
         let op_guard = CardOpGuard::new(self, run_id, thread, card, false);
@@ -1731,17 +1741,21 @@ impl SwarmManager {
                     let ev = evaluate_workspace(&w);
                     compute_open_upstream_deps(&w, &ev, thread, card)
                 });
+                let effective_prev = if prev_phase == SwarmCardPhase::Conflict {
+                    pre_conflict_phase.unwrap_or(prev_phase)
+                } else {
+                    prev_phase
+                };
                 let passed_like = matches!(
-                    prev_phase,
-                    SwarmCardPhase::Passed
-                        | SwarmCardPhase::ReviewRequired
-                        | SwarmCardPhase::Conflict
+                    effective_prev,
+                    SwarmCardPhase::Passed | SwarmCardPhase::ReviewRequired
                 );
                 self.update_card(run_id, thread, card, |c| {
                     if let Some(ref up) = post_open_up {
                         c.open_upstream_deps = up.clone();
                     }
                     c.phase = SwarmCardPhase::Landed;
+                    c.pre_conflict_phase = None;
                     c.branch = None;
                     c.worktree = None;
                     c.summary = if passed_like && !c.open_upstream_deps.is_empty() {
@@ -1829,6 +1843,9 @@ impl SwarmManager {
             }
             LandResult::Conflict(reason) => {
                 self.update_card(run_id, thread, card, |c| {
+                    if c.phase != SwarmCardPhase::Conflict {
+                        c.pre_conflict_phase = Some(c.phase);
+                    }
                     c.phase = SwarmCardPhase::Conflict;
                     c.summary = reason.clone();
                     c.push_log(format!("[cook] cannot land yet: {reason}"));

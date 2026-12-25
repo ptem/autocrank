@@ -289,7 +289,6 @@ impl SpoolScope {
         crate::conventions::EffectiveAmbientScope {
             standing_assumptions: (!sa.is_empty()).then(|| sa.to_string()),
             defaults: self.defaults.clone(),
-            shadowed_defaults: BTreeMap::new(),
         }
     }
 }

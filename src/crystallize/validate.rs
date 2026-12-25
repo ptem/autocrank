@@ -260,34 +260,32 @@ pub(super) fn validate_card_sources(
     }
 }
 
-pub(super) fn collect_thread_audited_excerpt_cycles(
+pub(super) fn collect_workspace_audited_excerpt_cycles(
     ws: &Workspace,
-    thread: &str,
-) -> BTreeSet<(String, String)> {
+) -> BTreeSet<(String, String, String)> {
     let mut out = BTreeSet::new();
-    let Some(td) = ws.threads.get(thread) else {
-        return out;
-    };
-    for (slug, doc) in &td.claims {
-        let Some(ref audited) = doc.frontmatter.audited_excerpt else {
-            continue;
-        };
-        let (asid, Some(aeslug)) = crate::library::parse_source_ref(audited) else {
-            continue;
-        };
-        let mut seeds = Vec::new();
-        for raw_src in &doc.frontmatter.sources {
-            if let (sid, Some(eslug)) = crate::library::parse_source_ref(raw_src) {
-                seeds.push((sid.to_string(), eslug.to_string()));
+    for (thread, td) in &ws.threads {
+        for (slug, doc) in &td.claims {
+            let Some(ref audited) = doc.frontmatter.audited_excerpt else {
+                continue;
+            };
+            let (asid, Some(aeslug)) = crate::library::parse_source_ref(audited) else {
+                continue;
+            };
+            let mut seeds = Vec::new();
+            for raw_src in &doc.frontmatter.sources {
+                if let (sid, Some(eslug)) = crate::library::parse_source_ref(raw_src) {
+                    seeds.push((sid.to_string(), eslug.to_string()));
+                }
             }
-        }
-        collect_upstream_excerpt_seeds(ws, thread, slug, &doc.frontmatter.deps, &mut seeds);
-        let visited = ws.library.walk_excerpt_bfs(seeds, None);
-        if visited
-            .iter()
-            .any(|v| v.source_id == asid && v.excerpt_slug == aeslug)
-        {
-            out.insert((slug.clone(), audited.clone()));
+            collect_upstream_excerpt_seeds(ws, thread, slug, &doc.frontmatter.deps, &mut seeds);
+            let visited = ws.library.walk_excerpt_bfs(seeds, None);
+            if visited
+                .iter()
+                .any(|v| v.source_id == asid && v.excerpt_slug == aeslug)
+            {
+                out.insert((thread.clone(), slug.clone(), audited.clone()));
+            }
         }
     }
     out
@@ -438,7 +436,9 @@ pub(super) fn replace_or_insert_proof_section(
             if !replaced && match_h2_keyword(no_nl, &["proof", "obstruction"]).is_some() {
                 in_proof = true;
                 replaced = true;
-                lines_out.push(format!("## {heading}\n\n{clean}\n\n"));
+                if !inserted_before_notes {
+                    lines_out.push(format!("## {heading}\n\n{clean}\n\n"));
+                }
                 continue;
             }
             if in_proof && match_h2_keyword(no_nl, &["notes"]).is_some() {

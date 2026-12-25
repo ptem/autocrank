@@ -72,7 +72,7 @@ pub enum CardEditError {
 }
 
 impl CardEditError {
-    pub(super) fn into_anyhow(self) -> anyhow::Error {
+    pub(crate) fn into_anyhow(self) -> anyhow::Error {
         match self {
             CardEditError::Conflict { .. } => anyhow::anyhow!("concurrent card edit conflict"),
             CardEditError::StatementLocked(m)
@@ -366,7 +366,7 @@ fn card_kind_on_disk(root: &Path, thread: &str, card: &str) -> Option<CardKind> 
     Some(fm.kind)
 }
 
-pub(super) fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), CardEditError> {
+pub(crate) fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), CardEditError> {
     let tc_path = root.join("threads").join(thread).join("thread.toml");
     if !tc_path.is_file() {
         return Ok(());

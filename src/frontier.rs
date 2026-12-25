@@ -217,7 +217,6 @@ pub fn compute_next_frontier(
 /// upward across threads from active downstream `Claim` dependents; `Low` stays direct).
 pub fn compute_effective_priorities(
     ws: &Workspace,
-    prereqs: Option<&BTreeSet<CardKey>>,
 ) -> BTreeMap<CardKey, crate::model::CardPriority> {
     let mut inherited_high: BTreeSet<CardKey> = BTreeSet::new();
     let mut queue: VecDeque<CardKey> = VecDeque::new();
@@ -231,9 +230,6 @@ pub fn compute_effective_priorities(
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
-            if prereqs.is_some_and(|c| !c.contains(&key)) {
-                continue;
-            }
             if inherited_high.insert(key.clone()) {
                 queue.push_back(key);
             }
@@ -487,11 +483,6 @@ fn classify_passed_claim_followup(
             && t.kind != TaintKind::AbstainSignoffNoteRequired
     }) {
         let reason = match direct_struct.kind {
-            TaintKind::BrokenProofFile
-            | TaintKind::BrokenReference
-            | TaintKind::DeadDep
-            | TaintKind::CorruptEvidence
-            | TaintKind::DuplicateCheckId => FrontierReason::Broken,
             TaintKind::OpenRefereeGap => FrontierReason::RefereeGap,
             _ => FrontierReason::Stale,
         };

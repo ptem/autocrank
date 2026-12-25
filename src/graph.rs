@@ -34,46 +34,11 @@ pub struct CardStatusGlyph {
 }
 
 fn flagged_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
-    if st.has_direct_corrupt_evidence() {
-        CardStatusGlyph {
-            tone: "err",
-            quiet_code: "ERR",
-            header_code: "ERR",
-            human_verified: false,
-        }
-    } else if st.has_direct_unwaived_gap() {
-        CardStatusGlyph {
-            tone: "err",
-            quiet_code: "GAP",
-            header_code: "GAP",
-            human_verified: false,
-        }
-    } else if st.has_direct_broken_ref() {
-        CardStatusGlyph {
-            tone: "err",
-            quiet_code: "LINK",
-            header_code: "LINK",
-            human_verified: false,
-        }
-    } else if st.has_direct_abstain_note_taint() {
-        CardStatusGlyph {
-            tone: "warn",
-            quiet_code: "ABST",
-            header_code: "ABST",
-            human_verified: false,
-        }
-    } else if st.has_direct_missing_formal() {
+    if st.has_direct_missing_formal() {
         CardStatusGlyph {
             tone: "warn",
             quiet_code: "LEAN?",
             header_code: "LEAN?",
-            human_verified: false,
-        }
-    } else if st.has_direct_modified_formal() {
-        CardStatusGlyph {
-            tone: "warn",
-            quiet_code: "STALE",
-            header_code: "STALE",
             human_verified: false,
         }
     } else if st.has_upstream_structural_taint() || st.has_structural_taint() {
@@ -605,7 +570,6 @@ pub struct ThreadLane {
     pub progress_label: String,
     pub unsettled_upstreams: Vec<String>,
     pub card_count: usize,
-    pub clean_count: usize,
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -691,10 +655,6 @@ fn bezier_path(from: &GraphNode, to: &GraphNode, is_cycle: bool) -> String {
     }
 }
 
-/// Build a deterministic, crossing-minimized layered topological DAG layout for the Crank Board.
-/// Pure Rust, zero external JS layout dependencies; identical layout in live server & static exports.
-/// Canonical list of active blocker messages for a card, shared by Crank Board,
-/// Workbench left rail, and Workbench header so blocker counts never diverge.
 #[cfg(test)]
 pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<String> {
     card_blockers_bounded(st, ev, usize::MAX).0
@@ -1398,7 +1358,7 @@ fn classify_source_node(
     }
 }
 
-/// Collect cited sources and excerpts into the left source column (`x = SRC_X`), centered near their
+/// Collect cited sources and excerpts keyed by `(local_thread, canonical_ref)` to citing cards.
 fn collect_source_citers(
     ws: &Workspace,
     all_cards: &BTreeSet<CardKey>,
@@ -1489,6 +1449,7 @@ fn spool_node_display_info(
     (g, pg, cls.title.clone())
 }
 
+/// Place cited sources and excerpts into the left source column (`x = SRC_X`), centered near their
 /// citing cards without vertical overlap.
 fn append_source_nodes(
     ws: &Workspace,
@@ -1842,7 +1803,7 @@ pub fn build_dag_layout_with_opts(
     let ranks = CardRankingContext {
         frontier_map,
         signoff_map,
-        eff_prio_map: compute_effective_priorities(ws, None),
+        eff_prio_map: compute_effective_priorities(ws),
         direct_uses: precompute_direct_uses(ws),
     };
 

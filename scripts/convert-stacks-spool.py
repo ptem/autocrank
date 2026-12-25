@@ -31,7 +31,6 @@ ENV_NAMES = (
     "situation",
     "exercise",
 )
-ENV_SET = set(ENV_NAMES)
 
 # Curated KaTeX-safe preamble macros extracted from Stacks Project preamble.tex.
 # Includes \etale and \proetale so math-mode subscripts like S_\etale render cleanly in KaTeX.
@@ -75,7 +74,6 @@ BLOCK_START_RE = re.compile(
 )
 LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
 REF_RE = re.compile(r"\\(?:eq)?ref\{([^}]+)\}")
-HYPERREF_RE = re.compile(r"\\hyperref\[([^\]]+)\]\{([^}]*)\}")
 STRIP_ENV_RE = re.compile(
     r"\\begin\{(reference|history|slogan)\}(.*?)\\end\{\1\}", re.DOTALL
 )
@@ -323,6 +321,7 @@ def sanitize_math_inner(
     inner: str,
     chapter: str,
     label_to_tag: dict[str, str],
+    item_tags: set[str],
     refs_out: list[tuple[str, str]],
 ) -> str:
     """Keep math-mode TeX intact while resolving rare \\ref inside math and bracing non-ASCII scripts."""
@@ -330,7 +329,8 @@ def sanitize_math_inner(
         lbl = m.group(1)
         tag = resolve_label(chapter, lbl, label_to_tag)
         if tag:
-            refs_out.append((tag, f"Tag {tag}"))
+            if tag in item_tags:
+                refs_out.append((tag, f"Tag {tag}"))
             return rf"\text{{Tag {tag}}}"
         return rf"\text{{{lbl}}}"
 
@@ -506,7 +506,7 @@ def convert_mixed_body(
                 end_idx = src.find(end_tok, m_env.end())
                 if end_idx != -1:
                     flush_prose()
-                    inner = sanitize_math_inner(src[m_env.end() : end_idx], chapter, label_to_tag, refs_out).strip()
+                    inner = sanitize_math_inner(src[m_env.end() : end_idx], chapter, label_to_tag, item_tags, refs_out).strip()
                     if env_base == "equation":
                         out.append(f"\n$$\n{inner}\n$$\n")
                     else:
@@ -520,7 +520,7 @@ def convert_mixed_body(
             end_idx = src.find(r"\]", i + 2)
             if end_idx != -1:
                 flush_prose()
-                inner = sanitize_math_inner(src[i + 2 : end_idx], chapter, label_to_tag, refs_out).strip()
+                inner = sanitize_math_inner(src[i + 2 : end_idx], chapter, label_to_tag, item_tags, refs_out).strip()
                 out.append(f"\n$$\n{inner}\n$$\n")
                 i = end_idx + 2
                 continue
@@ -530,7 +530,7 @@ def convert_mixed_body(
             end_idx = src.find(r"\)", i + 2)
             if end_idx != -1:
                 flush_prose()
-                inner = sanitize_math_inner(src[i + 2 : end_idx], chapter, label_to_tag, refs_out).strip()
+                inner = sanitize_math_inner(src[i + 2 : end_idx], chapter, label_to_tag, item_tags, refs_out).strip()
                 out.append(f"${inner}$")
                 i = end_idx + 2
                 continue
@@ -549,7 +549,7 @@ def convert_mixed_body(
                 j += 1
             if found != -1:
                 flush_prose()
-                inner = sanitize_math_inner(src[i + 2 : found], chapter, label_to_tag, refs_out).strip()
+                inner = sanitize_math_inner(src[i + 2 : found], chapter, label_to_tag, item_tags, refs_out).strip()
                 out.append(f"\n$$\n{inner}\n$$\n")
                 i = found + 2
                 continue
@@ -568,7 +568,7 @@ def convert_mixed_body(
                 j += 1
             if found != -1:
                 flush_prose()
-                inner = sanitize_math_inner(src[i + 1 : found], chapter, label_to_tag, refs_out).strip()
+                inner = sanitize_math_inner(src[i + 1 : found], chapter, label_to_tag, item_tags, refs_out).strip()
                 out.append(f"${inner}$")
                 i = found + 1
                 continue
@@ -638,13 +638,15 @@ def clean_diagram_tex(
     diag: str,
     chapter: str,
     label_to_tag: dict[str, str],
+    item_tags: set[str],
     refs_out: list[tuple[str, str]],
 ) -> str:
     def repl_ref(m: re.Match[str]) -> str:
         lbl = m.group(1)
         tag = resolve_label(chapter, lbl, label_to_tag)
         if tag:
-            refs_out.append((tag, f"Tag {tag}"))
+            if tag in item_tags:
+                refs_out.append((tag, f"Tag {tag}"))
             return rf"\text{{Tag {tag}}}"
         return rf"\text{{{lbl}}}"
 
@@ -656,13 +658,14 @@ def restore_diagrams_outside_math(
     diagrams: list[str],
     chapter: str,
     label_to_tag: dict[str, str],
+    item_tags: set[str],
     refs_out: list[tuple[str, str]],
 ) -> str:
     """Restore extracted \\xymatrix sentinels as ```xymatrix blocks strictly outside $$...$$."""
     if not diagrams:
         return text
 
-    cleaned = [clean_diagram_tex(d, chapter, label_to_tag, refs_out) for d in diagrams]
+    cleaned = [clean_diagram_tex(d, chapter, label_to_tag, item_tags, refs_out) for d in diagrams]
     xy_tok_re = re.compile(r"\x00XY(\d+)\x00")
     pure_spacing_re = re.compile(
         r"^(?:\s|\\quad|\\qquad|\\,|\\;|\\:|\\!|\\ |~|[.,;:])*$"
@@ -726,7 +729,7 @@ def tex_to_markdown(
         fn_lines = [f"[^{i}]: {body}" for i, body in enumerate(footnotes, start=1)]
         s = s.rstrip() + "\n\n" + "\n\n".join(fn_lines)
 
-    s = restore_diagrams_outside_math(s, diagrams, chapter, label_to_tag, refs_out)
+    s = restore_diagrams_outside_math(s, diagrams, chapter, label_to_tag, item_tags, refs_out)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
 

@@ -99,6 +99,7 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
     for top in [
         "project.toml",
         "conventions.toml",
+        "spools.toml",
         "library/index.toml",
         "lakefile.toml",
         "lakefile.lean",
@@ -2105,6 +2106,7 @@ mod tests {
         fs::write(root.join("formal/.lake/ignored.lean"), conflict).unwrap();
         fs::write(root.join("threads/main/notes/refs.bib"), conflict).unwrap();
         fs::write(root.join("lakefile.toml"), conflict).unwrap();
+        fs::write(root.join("spools.toml"), conflict).unwrap();
         fs::write(root.join("flake.nix"), conflict).unwrap();
         fs::write(root.join("lean-toolchain"), conflict).unwrap();
 
@@ -2115,6 +2117,7 @@ mod tests {
             "{hits:?}"
         );
         assert!(hits.contains(&"lakefile.toml".to_string()), "{hits:?}");
+        assert!(hits.contains(&"spools.toml".to_string()), "{hits:?}");
         assert!(hits.contains(&"flake.nix".to_string()), "{hits:?}");
         assert!(hits.contains(&"lean-toolchain".to_string()), "{hits:?}");
         assert!(

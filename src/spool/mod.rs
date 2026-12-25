@@ -556,47 +556,6 @@ where
 }
 
 /// Search across one or all mounted hydrated spools using per-spool read-only connections and
-/// merging top-K hits in Rust with pagination, optional kind/chapter filters, and Reciprocal
-/// Rank Fusion across multiple mounts.
-pub fn search_mounted_spools_filtered(
-    state: &SpoolWorkspaceState,
-    mount_filter: Option<&str>,
-    query: &str,
-    filters: &SpoolSearchFilters,
-    offset: usize,
-    limit: usize,
-) -> SpoolSearchPage {
-    search_spools_with(
-        state,
-        mount_filter,
-        query,
-        filters,
-        offset,
-        limit,
-        open_reader_direct,
-    )
-}
-
-/// Search across one or all mounted hydrated spools using per-spool read-only connections and
-/// merging top-K hits in Rust with pagination and fair cross-mount interleaving.
-pub fn search_mounted_spools_paged(
-    state: &SpoolWorkspaceState,
-    mount_filter: Option<&str>,
-    query: &str,
-    offset: usize,
-    limit: usize,
-) -> SpoolSearchPage {
-    search_mounted_spools_filtered(
-        state,
-        mount_filter,
-        query,
-        &SpoolSearchFilters::default(),
-        offset,
-        limit,
-    )
-}
-
-/// Search across one or all mounted hydrated spools using per-spool read-only connections and
 /// merging top-K FTS5 hits in Rust.
 pub fn search_mounted_spools(
     state: &SpoolWorkspaceState,
@@ -604,7 +563,16 @@ pub fn search_mounted_spools(
     query: &str,
     limit: usize,
 ) -> Vec<SpoolSearchHit> {
-    search_mounted_spools_paged(state, mount_filter, query, 0, limit).hits
+    search_spools_with(
+        state,
+        mount_filter,
+        query,
+        &SpoolSearchFilters::default(),
+        0,
+        limit,
+        open_reader_direct,
+    )
+    .hits
 }
 
 #[cfg(test)]
@@ -1076,6 +1044,23 @@ mod tests {
         store::clear_mem_digest_cache_for_test();
         let cached_sha = store::hash_file_sha256_cached_in(Some(&store_dir), &dest).unwrap();
         assert_eq!(cached_sha, sha);
+
+        let dry_upper = store::prune_cached_spools_in(
+            &store_dir,
+            &SpoolPruneTarget::Explicit(vec![format!("SHA256:{}", sha.to_ascii_uppercase())]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dry_upper.matched.len(), 1);
+        assert!(
+            store::prune_cached_spools_in(
+                &store_dir,
+                &SpoolPruneTarget::Explicit(vec![format!("sha256:sha256:{sha}")]),
+                false,
+            )
+            .is_err(),
+            "repeated sha256: prefix must be rejected"
+        );
 
         let pruned = store::prune_cached_spools_in(
             &store_dir,

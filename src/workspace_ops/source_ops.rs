@@ -251,48 +251,7 @@ pub fn remove_source_or_excerpt(
     {
         let _ = fs::remove_dir_all(&rec_dir);
     }
-    if let Some(ref blob_rel) = src.pdf_blob
-        && let Ok(sub) = validate_library_subpath(blob_rel, "blobs")
-        && let Ok(blobs_base) = verify_anchored_dir_chain(root, "library/blobs")
-    {
-        // Note: leaf blob itself may be a `--symlink` external PDF; unlink only the confined entry.
-        let candidate = blobs_base.join(&sub);
-        if candidate.parent().is_some_and(|p| p == blobs_base)
-            && candidate.symlink_metadata().is_ok()
-        {
-            let _ = fs::remove_file(&candidate);
-        } else if let Ok(p) = safe_join_strict_child_anchored(root, "library/blobs", &sub)
-            && p.symlink_metadata().is_ok()
-        {
-            let _ = fs::remove_file(&p);
-        }
-    }
-    if let Some(ref tex_rel) = src.tex_dir
-        && let Ok((root_name, sub)) = validate_library_tex_dir(tex_rel)
-        && let Ok(p) = safe_join_strict_child_anchored(root, &format!("library/{root_name}"), &sub)
-        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-    {
-        let _ = fs::remove_dir_all(&p);
-    }
-    if let Some(ref tc_rel) = src.text_cache
-        && let Ok(sub) = validate_library_subpath(tc_rel, "cache")
-        && let Ok(p) = safe_join_strict_child_anchored(root, "library/cache", &sub)
-        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-    {
-        let _ = fs::remove_file(&p);
-    }
-    if let Some(ref tr_rel) = src.transcript
-        && let Ok(sub) = validate_library_subpath(tr_rel, "transcripts")
-        && let Ok(p) = safe_join_strict_child_anchored(root, "library/transcripts", &sub)
-        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-    {
-        let _ = fs::remove_file(&p);
-    }
-    if let Ok(pages_dir) = safe_join_strict_child_anchored(root, "library/cache/pages", source_id)
-        && fs::symlink_metadata(&pages_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-    {
-        let _ = fs::remove_dir_all(&pages_dir);
-    }
+    cleanup_redundant_source_files(root, source_id, &src, None);
     Ok(impact)
 }
 
@@ -444,10 +403,19 @@ fn cleanup_redundant_source_files(
     if let Some(ref rel) = src.pdf_blob
         && keep_dst.and_then(|d| d.pdf_blob.as_deref()) != Some(rel.as_str())
         && let Ok(sub) = validate_library_subpath(rel, "blobs")
-        && let Ok(p) = safe_join_strict_child_anchored(root, "library/blobs", &sub)
-        && p.symlink_metadata().is_ok()
+        && let Ok(blobs_base) = verify_anchored_dir_chain(root, "library/blobs")
     {
-        let _ = fs::remove_file(&p);
+        // Leaf blob may be a `--symlink` external PDF; unlink only the confined entry.
+        let candidate = blobs_base.join(&sub);
+        if candidate.parent().is_some_and(|p| p == blobs_base)
+            && candidate.symlink_metadata().is_ok()
+        {
+            let _ = fs::remove_file(&candidate);
+        } else if let Ok(p) = safe_join_strict_child_anchored(root, "library/blobs", &sub)
+            && p.symlink_metadata().is_ok()
+        {
+            let _ = fs::remove_file(&p);
+        }
     }
     if let Some(ref tex_rel) = src.tex_dir
         && keep_dst.and_then(|d| d.tex_dir.as_deref()) != Some(tex_rel.as_str())

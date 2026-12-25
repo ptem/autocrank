@@ -107,8 +107,6 @@ pub const CORE_DEFAULT_AXES: &[CoreDefaultAxis] = &[
 pub struct EffectiveAmbientScope {
     pub standing_assumptions: Option<String>,
     pub defaults: BTreeMap<String, String>,
-    /// Keys in `defaults` that explicitly shadow a root/parent value.
-    pub shadowed_defaults: BTreeMap<String, String>,
 }
 
 impl EffectiveAmbientScope {
@@ -174,19 +172,15 @@ pub fn resolve_thread_ambient_scope(
     };
 
     let mut defaults = normalize_defaults_map(&root.defaults);
-    let mut shadowed_defaults = BTreeMap::new();
     if let Some(t) = thread {
         for (k, v) in normalize_defaults_map(&t.defaults) {
-            if let Some(prev) = defaults.insert(k.clone(), v) {
-                shadowed_defaults.insert(k, prev);
-            }
+            defaults.insert(k, v);
         }
     }
 
     EffectiveAmbientScope {
         standing_assumptions,
         defaults,
-        shadowed_defaults,
     }
 }
 
@@ -195,7 +189,6 @@ pub fn resolve_source_ambient_scope(source: &LibrarySource) -> EffectiveAmbientS
     EffectiveAmbientScope {
         standing_assumptions: clean_opt_text(source.standing_assumptions.as_deref()),
         defaults: normalize_defaults_map(&source.defaults),
-        shadowed_defaults: BTreeMap::new(),
     }
 }
 
@@ -214,16 +207,12 @@ pub fn resolve_excerpt_ambient_scope(
         (None, None) => None,
     };
     let mut defaults = base.defaults;
-    let mut shadowed_defaults = BTreeMap::new();
     for (k, v) in normalize_defaults_map(&excerpt.defaults) {
-        if let Some(prev) = defaults.insert(k.clone(), v) {
-            shadowed_defaults.insert(k, prev);
-        }
+        defaults.insert(k, v);
     }
     EffectiveAmbientScope {
         standing_assumptions,
         defaults,
-        shadowed_defaults,
     }
 }
 
@@ -759,7 +748,6 @@ mod tests {
             Some("All rings are commutative.\n\nk is algebraically closed.")
         );
         assert_eq!(eff.defaults["frobenius"], "arithmetic");
-        assert_eq!(eff.shadowed_defaults["frobenius"], "geometric");
 
         let mut thread_replace = thread.clone();
         thread_replace.replace_root_assumptions = true;
@@ -778,7 +766,6 @@ mod tests {
                 ("frobenius".into(), "geometric".into()),
                 ("derived_functors".into(), "implicit".into()),
             ]),
-            shadowed_defaults: BTreeMap::new(),
         };
         let cited_a = EffectiveAmbientScope {
             standing_assumptions: None,
@@ -786,12 +773,10 @@ mod tests {
                 ("frobenius".into(), "arithmetic".into()),
                 ("compact".into(), "quasi_compact".into()),
             ]),
-            shadowed_defaults: BTreeMap::new(),
         };
         let cited_b = EffectiveAmbientScope {
             standing_assumptions: None,
             defaults: BTreeMap::from([("compact".into(), "quasi_compact_hausdorff".into())]),
-            shadowed_defaults: BTreeMap::new(),
         };
         let conflicts = detect_scope_default_conflicts(
             "thread `shtukas`",

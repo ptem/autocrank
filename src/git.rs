@@ -145,17 +145,13 @@ pub(crate) fn detect_in_progress_git_op(git_dir: &Path) -> Option<String> {
     None
 }
 
-/// Resolve the repository's shared `info/exclude` path (works in standard repos, linked worktrees,
-/// and workspace subdirectories without spawning `git`).
-pub(crate) fn resolve_git_info_exclude(ws_root: &Path) -> Option<PathBuf> {
-    resolve_git_dirs(ws_root).map(|d| d.common_dir.join("info").join("exclude"))
-}
-
 /// Append `pattern` to the repository's local `info/exclude` file (supporting linked worktrees
 /// and concurrent in-process writers via an append-only mutex-serialized write instead of `O_TRUNC`).
 pub(crate) fn ensure_git_info_exclude_entry(ws_root: &Path, pattern: &str) {
     static EXCLUDE_LOCK: Mutex<()> = Mutex::new(());
-    let Some(exclude) = resolve_git_info_exclude(ws_root) else {
+    let Some(exclude) =
+        resolve_git_dirs(ws_root).map(|d| d.common_dir.join("info").join("exclude"))
+    else {
         return;
     };
     let _guard = EXCLUDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

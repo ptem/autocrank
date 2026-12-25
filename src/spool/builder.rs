@@ -374,14 +374,27 @@ pub(crate) fn extract_locator_chapter(locator: &str) -> String {
     String::new()
 }
 
-/// Write a deterministic `.spool` SQLite file atomically to `dest_path`.
-pub fn build_spool_file(dest_path: &Path, spec: &SpoolBuildSpec) -> Result<BuiltSpoolSummary> {
+/// Validate pack-level manifest fields enforced when building a `.spool` file (shared with
+/// `import_spool_from_jsonl` so `--dry-run` rejects the exact same invalid packs).
+pub(crate) fn validate_spool_build_spec(spec: &SpoolBuildSpec) -> Result<()> {
     if !crate::identifiers::is_valid_spool_mount(&spec.name) {
         bail!("invalid spool pack name `{}`", spec.name);
     }
     if spec.kind.trim().is_empty() {
         bail!("spool kind cannot be empty");
     }
+    if let Some(ref ck) = spec.cite_key
+        && !ck.trim().is_empty()
+        && !crate::identifiers::is_valid_spool_cite_key(ck)
+    {
+        bail!("invalid spool cite_key `{ck}`");
+    }
+    Ok(())
+}
+
+/// Write a deterministic `.spool` SQLite file atomically to `dest_path`.
+pub fn build_spool_file(dest_path: &Path, spec: &SpoolBuildSpec) -> Result<BuiltSpoolSummary> {
+    validate_spool_build_spec(spec)?;
     let parent = dest_path
         .parent()
         .ok_or_else(|| anyhow!("output spool path has no parent directory"))?;

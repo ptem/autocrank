@@ -1,10 +1,10 @@
 use super::{
     ConflictSide, SyncConflict, SyncState, clear_sync_state, detect_default_branch,
-    disk_state_fingerprint, format_conflict_bytes_for_display, git_show_bytes_opt, head_sha,
+    disk_state_fingerprint, format_conflict_bytes_for_display, head_sha,
     is_evidence_structured_kind, is_git_dir_path, is_valid_structured_json, load_sync_state,
     run_git_ok, save_sync_state, unmerged_paths_with_stages,
 };
-use crate::git::run_git_raw;
+use crate::git::{git_show_bytes_opt, run_git_raw};
 use crate::merge::{StructuredFileKind, classify_structured_path_in_repo, has_conflict_markers};
 use crate::workspace::{atomic_write_bytes, safe_join};
 use anyhow::{Result, bail};

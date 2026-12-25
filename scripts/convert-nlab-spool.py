@@ -237,12 +237,6 @@ def slugify_title(title: str, fallback_num: str) -> str:
     return s
 
 
-def norm_lookup_key(name: str) -> str:
-    s = html.unescape(name).strip()
-    s = re.sub(r"\s+", " ", s)
-    return s.lower()
-
-
 def clean_topic_label(raw: str) -> str:
     s = html.unescape(raw)
     s = re.sub(r"\[\[([^|\]]+\|)?([^\]]+)\]\]", r"\2", s)
@@ -1175,8 +1169,6 @@ def clean_prose_segment(
         s,
         flags=re.I,
     )
-    # Strip malformed/unclosed `<a href=...` fragments from broken wiki HTML
-    s = re.sub(r"<a\b[^\n>]*", "", s, flags=re.I)
 
     # Convert <img src="..."> into concise upstream image links so captions never dangle
     def repl_img(m: re.Match[str]) -> str:
@@ -1205,6 +1197,8 @@ def clean_prose_segment(
         s,
         flags=re.I,
     )
+    # Strip remaining malformed/unclosed `<a href=...` fragments from broken wiki HTML
+    s = re.sub(r"<a\b[^\n>]*", "", s, flags=re.I)
 
     # Avoid `[[text](url)]` wiki-link collision when &lbrack; wraps a Markdown link
     s = s.replace("&lbrack;[", "([").replace("]&rbrack;", "])")

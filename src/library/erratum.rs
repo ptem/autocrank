@@ -19,8 +19,7 @@ fn validate_superseded_by(raw: &str) -> Result<String> {
     Ok(format!("{thread}/{card}"))
 }
 
-/// Record or clear a confirmed erratum on a library `SRC` excerpt while asserting
-/// `verbatim_body` SHA-256 invariance fail-closed before writing.
+/// Record or clear a confirmed erratum on a library `SRC` excerpt.
 ///
 /// Recording an erratum automatically clears `suspect = false` (promoting raw suspicion into
 /// a confirmed erratum). Clearing (`note == None`) removes both `erratum` and `superseded_by`

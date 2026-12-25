@@ -675,10 +675,8 @@ pub fn prune_cached_spools_in(
         SpoolPruneTarget::Explicit(raw_list) => {
             let mut seen = std::collections::BTreeSet::new();
             for raw in raw_list {
-                let norm = raw
-                    .trim()
-                    .trim_start_matches("sha256:")
-                    .to_ascii_lowercase();
+                let lower = raw.trim().to_ascii_lowercase();
+                let norm = lower.strip_prefix("sha256:").unwrap_or(&lower);
                 if norm.len() < 8 || !norm.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                     bail!(
                         "invalid spool sha256 selector `{raw}` (pass at least 8 lowercase hex chars)"
@@ -686,7 +684,7 @@ pub fn prune_cached_spools_in(
                 }
                 let hits: Vec<&CachedSpoolEntry> = all
                     .iter()
-                    .filter(|e| e.file_sha256.starts_with(&norm))
+                    .filter(|e| e.file_sha256.starts_with(norm))
                     .collect();
                 if hits.is_empty() {
                     missing_targets.push(raw.clone());

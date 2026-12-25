@@ -1,14 +1,11 @@
 use super::{
     SaveExcerptError, SaveExcerptOutcome, extract_tex_env_by_selector, load_library,
-    save_excerpt_raw, split_excerpt_body, split_excerpt_frontmatter,
+    split_excerpt_body,
 };
-use crate::fsutil::{
-    is_valid_slug, safe_join, serialize_toml_frontmatter, sha256_bytes, validate_no_control_bytes,
-};
+use crate::fsutil::{is_valid_slug, validate_no_control_bytes};
 use crate::model::{ExcerptStatus, SourceProvenance};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Default, Deserialize)]
@@ -69,10 +66,10 @@ pub(super) fn build_and_verify_body(
     Ok(body)
 }
 
-/// Apply structured Hash-Boundary Editor edits to an existing excerpt via `save_excerpt_raw`,
-/// enforcing optimistic concurrency (`expected_sha256`), round-trip boundary isolation between
-/// hashed `verbatim_body` and unhashed `## Notes`, `OpenedTexExact` preservation on notes-only
-/// edits, and the `fm.suspect` signing block.
+/// Apply structured Hash-Boundary Editor edits to an existing excerpt, enforcing optimistic
+/// concurrency (`expected_sha256`), round-trip boundary isolation between hashed `verbatim_body`
+/// and unhashed `## Notes`, `OpenedTexExact` preservation on notes-only edits, and the
+/// `fm.suspect` signing block.
 pub fn edit_excerpt_structured(
     root: &Path,
     source_id: &str,
@@ -81,34 +78,16 @@ pub fn edit_excerpt_structured(
     fields: &StructuredExcerptEdit,
     want_verify: bool,
 ) -> std::result::Result<SaveExcerptOutcome, SaveExcerptError> {
-    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
-        return Err(SaveExcerptError::BadInput(
-            "Invalid source or excerpt slug".into(),
-        ));
-    }
-    let path = safe_join(
-        &root.join("library").join("excerpts"),
-        &format!("{source_id}/{excerpt_slug}.md"),
-    )
-    .map_err(|e| SaveExcerptError::BadInput(e.to_string()))?;
-    if !path.is_file() {
-        return Err(SaveExcerptError::NotFound(format!(
-            "Excerpt `{source_id}#{excerpt_slug}` not found."
-        )));
-    }
-    let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
-    let cur_sha = sha256_bytes(&existing_bytes);
-    if cur_sha != expected_sha256 {
-        return Err(SaveExcerptError::Conflict(
-            "Excerpt changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering."
-                .into(),
-        ));
-    }
-    let raw_existing = String::from_utf8(existing_bytes)
-        .map_err(|e| SaveExcerptError::Internal(anyhow::anyhow!("invalid UTF-8: {e}")))?;
-    let (mut fm, old_body) = split_excerpt_frontmatter(&raw_existing)
-        .map_err(|e| SaveExcerptError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
-    let (_, old_notes) = split_excerpt_body(&old_body);
+    let loaded = super::load_excerpt_for_edit(
+        root,
+        source_id,
+        excerpt_slug,
+        expected_sha256,
+        super::EXCERPT_CONFLICT_MSG,
+    )?;
+    let path = loaded.path;
+    let mut fm = loaded.fm;
+    let (_, old_notes) = split_excerpt_body(&loaded.body);
 
     if want_verify && fm.suspect {
         return Err(SaveExcerptError::BadInput(
@@ -174,14 +153,17 @@ pub fn edit_excerpt_structured(
 
     let effective_notes = fields.notes.as_deref().unwrap_or(&old_notes);
     let body = build_and_verify_body(&fields.verbatim, effective_notes)?;
-    let serialized = serialize_toml_frontmatter(&fm, &body).map_err(SaveExcerptError::Internal)?;
-    save_excerpt_raw(
+    super::commit_excerpt_checked(
         root,
         source_id,
         excerpt_slug,
-        &serialized,
-        expected_sha256,
-        want_verify,
+        super::ExcerptCommit {
+            path: &path,
+            fm,
+            body,
+            raw_if_unmodified: None,
+            want_verify,
+        },
     )
 }
 
@@ -283,27 +265,15 @@ pub fn accept_tex_match_for_excerpt(
             src.provenance.label()
         )));
     }
-    let path = safe_join(
-        &root.join("library").join("excerpts"),
-        &format!("{source_id}/{excerpt_slug}.md"),
-    )
-    .map_err(|e| SaveExcerptError::BadInput(e.to_string()))?;
-    if !path.is_file() {
-        return Err(SaveExcerptError::NotFound(format!(
-            "Excerpt `{source_id}#{excerpt_slug}` not found."
-        )));
-    }
-    let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
-    let cur_sha = sha256_bytes(&existing_bytes);
-    if cur_sha != expected_sha256 {
-        return Err(SaveExcerptError::Conflict(
-            "Excerpt changed on disk since you opened it. Reload before accepting TeX.".into(),
-        ));
-    }
-    let raw_existing = String::from_utf8(existing_bytes)
-        .map_err(|e| SaveExcerptError::Internal(anyhow::anyhow!("invalid UTF-8: {e}")))?;
-    let (mut fm, old_body) = split_excerpt_frontmatter(&raw_existing)
-        .map_err(|e| SaveExcerptError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
+    let loaded = super::load_excerpt_for_edit(
+        root,
+        source_id,
+        excerpt_slug,
+        expected_sha256,
+        "Excerpt changed on disk since you opened it. Reload before accepting TeX.",
+    )?;
+    let path = loaded.path;
+    let mut fm = loaded.fm;
     if fm.suspect {
         return Err(SaveExcerptError::BadInput(
             "Cannot accept TeX and verify a suspect excerpt; clear suspect flag first.".into(),
@@ -311,17 +281,20 @@ pub fn accept_tex_match_for_excerpt(
     }
     let env = extract_tex_env_by_selector(root, source_id, sel)
         .map_err(|e| SaveExcerptError::BadInput(e.to_string()))?;
-    let (_, old_notes) = split_excerpt_body(&old_body);
+    let (_, old_notes) = split_excerpt_body(&loaded.body);
     let body = build_and_verify_body(&env.full_block, &old_notes)?;
     fm.status = ExcerptStatus::Draft;
-    let serialized = serialize_toml_frontmatter(&fm, &body).map_err(SaveExcerptError::Internal)?;
-    save_excerpt_raw(
+    super::commit_excerpt_checked(
         root,
         source_id,
         excerpt_slug,
-        &serialized,
-        expected_sha256,
-        false,
+        super::ExcerptCommit {
+            path: &path,
+            fm,
+            body,
+            raw_if_unmodified: None,
+            want_verify: false,
+        },
     )
 }
 

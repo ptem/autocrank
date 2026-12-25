@@ -552,6 +552,10 @@ pub fn set_card_kind(
     if new_kind != CardKind::Claim {
         fm.priority = crate::model::CardPriority::Normal;
     }
+    if new_kind != CardKind::DeadEnd {
+        fm.targets.clear();
+        fm.revisit_when = None;
+    }
     let new_body = rewrite_body_for_kind_change(&body, old_kind, new_kind, strip_starter_proof);
     let updated = serialize_toml_frontmatter(&fm, &new_body)?;
     atomic_write_bytes(&path, updated.as_bytes())?;

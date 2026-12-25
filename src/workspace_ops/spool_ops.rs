@@ -1210,25 +1210,20 @@ pub fn adopt_spool_item_into_thread(
             .trim()
             .replace("[[@self/", &format!("[[@{mount}/"));
         if !prose.is_empty() {
-            let demoted: String = prose
-                .lines()
-                .map(|l| {
-                    if let Some(rest) = l.strip_prefix("## ") {
-                        format!("### {rest}")
-                    } else {
-                        l.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let clipped = if demoted.len() > 24_000 {
+            let truncated = prose.len() > 24_000;
+            let slice = if truncated {
                 let mut end = 24_000;
-                while end > 0 && !demoted.is_char_boundary(end) {
+                while end > 0 && !prose.is_char_boundary(end) {
                     end -= 1;
                 }
+                &prose[..end]
+            } else {
+                prose.as_str()
+            };
+            let demoted = crate::workspace::demote_h2_outside_fences(slice);
+            let clipped = if truncated {
                 format!(
-                    "{}\n\n[Truncated after 24 KB; inspect `@{mount}/{canonical_id}` for full body.]",
-                    &demoted[..end]
+                    "{demoted}\n\n[Truncated after 24 KB; inspect `@{mount}/{canonical_id}` for full body.]"
                 )
             } else {
                 demoted

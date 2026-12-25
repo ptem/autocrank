@@ -1,8 +1,5 @@
 pub(super) fn canonicalize_whitespace(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(super) use crate::tex_scan::strip_tex_comments;

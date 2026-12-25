@@ -2289,14 +2289,6 @@ impl DerivedClaimState {
         })
     }
 
-    pub fn has_direct_modified_formal(&self) -> bool {
-        self.taint_entries.iter().any(|t| {
-            t.category == TaintCategory::Structural
-                && t.direct
-                && t.kind == TaintKind::FormalCheckModified
-        })
-    }
-
     pub fn has_direct_abstain_note_taint(&self) -> bool {
         self.taint_entries.iter().any(|t| {
             t.category == TaintCategory::Structural

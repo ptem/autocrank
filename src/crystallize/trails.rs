@@ -56,7 +56,6 @@ pub struct TrailMeta {
     pub title: String,
     pub status: TrailStatus,
     pub hunch: Option<String>,
-    pub has_frontmatter: bool,
 }
 
 /// Parse optional 3-field `+++` frontmatter on a trail note, falling back cleanly to the first
@@ -81,14 +80,12 @@ pub fn parse_trail_meta(filename: &str, raw_text: &str) -> TrailMeta {
                 .hunch
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
-            has_frontmatter: true,
         };
     }
     TrailMeta {
         title: fallback_trail_title(filename, &norm),
         status: TrailStatus::Active,
         hunch: None,
-        has_frontmatter: false,
     }
 }
 
@@ -188,24 +185,6 @@ pub fn update_trail_meta_in_raw(
     } else {
         Ok(format!("{header}\n{body}"))
     }
-}
-
-/// Update `status` inside a trail's `+++` frontmatter, or prepend a clean 3-line `+++` header
-/// when flipping status on a headerless Vim-created trail.
-#[cfg(test)]
-pub fn set_trail_status_in_raw(
-    filename: &str,
-    raw_text: &str,
-    new_status: TrailStatus,
-) -> Result<String> {
-    update_trail_meta_in_raw(
-        filename,
-        raw_text,
-        TrailMetaPatch {
-            status: Some(new_status),
-            ..TrailMetaPatch::default()
-        },
-    )
 }
 
 pub struct SpawnTrailArgs<'a> {

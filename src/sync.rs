@@ -220,10 +220,6 @@ async fn run_git_ok(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> Re
     Ok(out.stdout)
 }
 
-async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8>> {
-    crate::git::git_show_bytes_opt(root, spec).await
-}
-
 async fn git_show_opt(root: &Path, spec: &str) -> Option<String> {
     let out = run_git_raw(root, &["show", spec], None).await.ok()?;
     if out.success() {

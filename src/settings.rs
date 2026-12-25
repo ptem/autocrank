@@ -747,9 +747,6 @@ pub fn load_repo_settings(ws_root: &Path) -> LocalSettingsFile {
     let Some(path) = repo_settings_path(ws_root) else {
         return LocalSettingsFile::default();
     };
-    if !path.is_file() {
-        return LocalSettingsFile::default();
-    }
     load_local_settings_file(&path)
 }
 
@@ -917,13 +914,6 @@ pub fn load_effective_settings(ws: &Workspace) -> EffectiveSettings {
     let global = load_global_settings();
     let repo = load_repo_settings(&ws.root);
     resolve_effective_settings(&ws.config, &global, &repo)
-}
-
-/// Ensures `.autocrank/` is listed in `.git/info/exclude` (local-only ignore, including linked
-/// worktrees).
-#[cfg(test)]
-pub fn ensure_local_git_exclude(ws_root: &Path) {
-    crate::git::ensure_git_info_exclude_entry(ws_root, ".autocrank/");
 }
 
 pub fn save_local_settings(
@@ -1431,7 +1421,6 @@ mod tests {
     fn unattended_worker_consent_is_local_only_and_preserves_other_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        fs::create_dir_all(root.join(".git/info")).unwrap();
 
         // Default is false; global=true can be revoked per-repo with repo=false.
         let def = resolve_effective_settings(
@@ -1462,7 +1451,7 @@ mod tests {
                 .allow_unattended_workers
         );
 
-        // Saving repo consent preserves existing local overrides and git-excludes `.autocrank/`.
+        // Saving repo consent preserves existing local overrides outside the workspace tree.
         save_local_settings(
             root,
             SettingsScope::Repo,

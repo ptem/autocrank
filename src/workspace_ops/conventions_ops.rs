@@ -248,18 +248,18 @@ pub fn apply_ambient_scope_edit(
             crate::fsutil::atomic_write_bytes(&path, rendered.as_bytes())?;
         }
         AmbientScopeTarget::Source(sid) => {
-            let mut idx = ws.library.index.clone();
-            let src = idx
-                .sources
-                .get_mut(sid)
-                .ok_or_else(|| anyhow!("unknown library source `{sid}`"))?;
-            apply_patch_to_fields(
-                &mut src.standing_assumptions,
-                None,
-                &mut src.defaults,
-                patch,
-            )?;
-            crate::library::save_library_index(root, &idx)?;
+            crate::library::mutate_library_index(root, |idx| {
+                let src = idx
+                    .sources
+                    .get_mut(sid)
+                    .ok_or_else(|| anyhow!("unknown library source `{sid}`"))?;
+                apply_patch_to_fields(
+                    &mut src.standing_assumptions,
+                    None,
+                    &mut src.defaults,
+                    patch,
+                )
+            })?;
         }
     }
     Ok(impact)

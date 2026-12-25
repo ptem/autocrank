@@ -397,55 +397,65 @@ pub fn attach_transcript_append(
     if !src_path.is_file() {
         bail!("transcript file not found: {}", src_path.display());
     }
+    let src_len = fs::metadata(src_path)?.len();
+    if src_len > MAX_TRANSCRIPT_BYTES as u64 {
+        bail!(
+            "transcript slice `{}` exceeds max {} MB limit",
+            src_path.display(),
+            MAX_TRANSCRIPT_BYTES / (1024 * 1024)
+        );
+    }
     let slice_bytes = fs::read(src_path)?;
     let slice_text = String::from_utf8(slice_bytes)
         .with_context(|| format!("transcript `{}` must be valid UTF-8", src_path.display()))?
         .replace("\r\n", "\n");
 
-    let tr_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/transcripts")?;
-    fs::create_dir_all(&tr_dir)?;
     let tr_rel = format!("transcripts/{source_id}.md");
-    let dest = crate::fsutil::safe_join_strict_child_anchored(
-        root,
-        "library/transcripts",
-        &format!("{source_id}.md"),
-    )?;
-
-    let mut combined = if dest.is_file() {
-        fs::read_to_string(&dest)?.replace("\r\n", "\n")
-    } else {
-        String::new()
-    };
-    if !combined.is_empty() && !combined.ends_with('\n') {
-        combined.push('\n');
-    }
-    if let Some(lbl) = pages_label.map(str::trim).filter(|s| !s.is_empty())
-        && !slice_text.contains("=== PAGE ")
-    {
-        combined.push_str(&format!("\n=== PAGE {lbl} ===\n\n"));
-    } else if !combined.is_empty() {
-        combined.push('\n');
-    }
-    combined.push_str(slice_text.trim_start_matches('\n'));
-    if !combined.ends_with('\n') {
-        combined.push('\n');
-    }
-    if combined.len() > MAX_TRANSCRIPT_BYTES {
-        bail!(
-            "combined transcript for `{source_id}` exceeds max {} MB limit",
-            MAX_TRANSCRIPT_BYTES / (1024 * 1024)
-        );
-    }
-    atomic_write_bytes(&dest, combined.as_bytes())?;
+    let mut dest_out: Option<PathBuf> = None;
     mutate_library_index(root, |idx| {
         let Some(saved) = idx.sources.get_mut(source_id) else {
             bail!("unknown library source `{source_id}`");
         };
+        let tr_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/transcripts")?;
+        fs::create_dir_all(&tr_dir)?;
+        let dest = crate::fsutil::safe_join_strict_child_anchored(
+            root,
+            "library/transcripts",
+            &format!("{source_id}.md"),
+        )?;
+
+        let mut combined = if dest.is_file() {
+            fs::read_to_string(&dest)?.replace("\r\n", "\n")
+        } else {
+            String::new()
+        };
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        if let Some(lbl) = pages_label.map(str::trim).filter(|s| !s.is_empty())
+            && !slice_text.contains("=== PAGE ")
+        {
+            combined.push_str(&format!("\n=== PAGE {lbl} ===\n\n"));
+        } else if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(slice_text.trim_start_matches('\n'));
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        if combined.len() > MAX_TRANSCRIPT_BYTES {
+            bail!(
+                "combined transcript for `{source_id}` exceeds max {} MB limit",
+                MAX_TRANSCRIPT_BYTES / (1024 * 1024)
+            );
+        }
+        atomic_write_bytes(&dest, combined.as_bytes())?;
         saved.transcript = Some(tr_rel.clone());
         saved.scan_flags = scan_source_artifacts_sync_preserving_pdf(root, source_id, saved);
+        dest_out = Some(dest);
         Ok(())
     })?;
-    Ok(dest)
+    dest_out.ok_or_else(|| anyhow!("unknown library source `{source_id}`"))
 }
 
 /// Format a clean, macro-expanded BibTeX entry for a library source (for `source list --format bibtex`).

@@ -1497,7 +1497,7 @@ mod tests {
             };
             threads.push(std::thread::spawn(move || {
                 ensure_ledger_git_exclude(&p);
-                crate::settings::ensure_local_git_exclude(&p);
+                crate::git::ensure_git_info_exclude_entry(&p, ".autocrank/");
             }));
         }
         for t in threads {

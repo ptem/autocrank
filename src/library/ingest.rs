@@ -748,40 +748,13 @@ pub async fn add_local_pdf(
     .await
 }
 
-pub async fn add_local_pdf_with_options(
-    root: &Path,
-    pdf_src: &Path,
-    opts: &PdfAddOptions<'_>,
-) -> Result<(String, LibrarySource)> {
-    if !pdf_src.is_file() {
-        bail!("PDF file not found: {}", pdf_src.display());
-    }
-    let bytes = fs::read(pdf_src)?;
-    if !has_pdf_magic(&bytes) {
-        return Err(non_pdf_guidance_error(pdf_src));
-    }
-    let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
-    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
-    let excerpts_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/excerpts")?;
-    fs::create_dir_all(&blobs_dir)?;
-    fs::create_dir_all(&excerpts_dir)?;
-
-    let stem = pdf_src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("source");
-    let index = load_library_index_strict(root)?;
-    let sha = sha256_bytes(&bytes);
-    if let Some((existing_slug, _)) = index
-        .sources
-        .iter()
-        .find(|(_, src)| src.sha256.as_deref() == Some(sha.as_str()))
-    {
-        bail!(
-            "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
-        );
-    }
-    let slug = match opts.explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+fn resolve_pdf_source_slug(
+    index: &LibraryIndex,
+    blobs_dir: &Path,
+    stem: &str,
+    explicit_id: Option<&str>,
+) -> Result<String> {
+    match explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             let cand = if is_valid_slug(s) {
                 s.to_string()
@@ -793,34 +766,85 @@ pub async fn add_local_pdf_with_options(
                     "source `{cand}` already exists; use `autocrank source edit {cand}` to update metadata or choose another `--id`"
                 );
             }
-            cand
+            Ok(cand)
         }
         None => {
             let base = slugify(stem);
-            next_unique_pdf_source_slug(&index.sources, &blobs_dir, &base)
+            Ok(next_unique_pdf_source_slug(
+                &index.sources,
+                blobs_dir,
+                &base,
+            ))
         }
-    };
-
-    let pdf_rel = format!("blobs/{slug}.pdf");
-    let blobs_c = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
-    let dest = blobs_c.join(format!("{slug}.pdf"));
-    if dest.symlink_metadata().is_ok() {
-        fs::remove_file(&dest)?;
     }
-    if opts.use_symlink {
+}
+
+fn attach_transcript_and_reload(
+    root: &Path,
+    slug: &str,
+    transcript: Option<&Path>,
+    mut entry: LibrarySource,
+) -> Result<LibrarySource> {
+    if let Some(tr_path) = transcript {
+        let _ = attach_transcript(root, slug, tr_path)?;
+        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(slug).cloned() {
+            entry = refreshed;
+        }
+    }
+    Ok(entry)
+}
+
+struct PdfSourceRegistration<'a> {
+    slug: &'a str,
+    stem: &'a str,
+    bytes: &'a [u8],
+    pdf_url: Option<&'a str>,
+    symlink_src: Option<&'a Path>,
+    opts: &'a PdfAddOptions<'a>,
+}
+
+async fn register_pdf_source(
+    root: &Path,
+    index: &LibraryIndex,
+    reg: PdfSourceRegistration<'_>,
+) -> Result<LibrarySource> {
+    if !is_valid_slug(reg.slug) {
+        bail!("invalid source slug `{}`", reg.slug);
+    }
+    let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
+    let blobs_c = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
+    fs::create_dir_all(&blobs_c)?;
+    let sha = sha256_bytes(reg.bytes);
+    if let Some((existing_slug, _)) = index
+        .sources
+        .iter()
+        .find(|(_, src)| src.sha256.as_deref() == Some(sha.as_str()))
+    {
+        bail!(
+            "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
+        );
+    }
+
+    let pdf_rel = format!("blobs/{}.pdf", reg.slug);
+    let dest = blobs_c.join(format!("{}.pdf", reg.slug));
+    if let Some(pdf_src) = reg.symlink_src {
+        if dest.symlink_metadata().is_ok() {
+            fs::remove_file(&dest)?;
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(pdf_src.canonicalize()?, &dest)?;
         #[cfg(not(unix))]
-        fs::write(&dest, &bytes)?;
+        atomic_write_bytes(&dest, reg.bytes)?;
     } else {
-        fs::write(&dest, &bytes)?;
+        atomic_write_bytes(&dest, reg.bytes)?;
     }
 
+    let opts = reg.opts;
     let text_cache = if opts.scanned {
-        remove_local_text_cache(&lib_dir, &slug);
+        remove_local_text_cache(&lib_dir, reg.slug);
         None
     } else {
-        try_extract_pdf_pages(&lib_dir, &slug, &dest).await
+        try_extract_pdf_pages(&lib_dir, reg.slug, &dest).await
     };
     let provenance = if opts.unrefereed {
         SourceProvenance::UnrefereedPreprint
@@ -829,30 +853,35 @@ pub async fn add_local_pdf_with_options(
     } else {
         SourceProvenance::LocalPdf
     };
+    let default_note = if reg.pdf_url.is_some() {
+        if opts.scanned {
+            "Direct PDF downloaded (`--scanned`); inspect visually via `source render-page` or attach a transcript."
+        } else if text_cache.is_some() {
+            "Direct PDF downloaded & indexed by page; visually verify dense math pages via `source render-page`."
+        } else {
+            "Direct PDF downloaded (unindexed/scanned); transcribe excerpts visually via `source render-page`."
+        }
+    } else if opts.scanned {
+        "Scanned/handwritten PDF (`--scanned`); inspect visually via `source render-page` or attach a transcript."
+    } else if text_cache.is_some() {
+        "Local PDF indexed by page; create verified excerpts for load-bearing theorems."
+    } else {
+        "Scanned/unindexed PDF; transcribe specific theorems into excerpts and verify side-by-side."
+    };
 
-    let clean_doi = opts.doi.and_then(normalize_doi);
     let clean_url = opts
         .url
         .map(str::trim)
         .filter(|u| crate::model::is_safe_http_url(u))
         .map(str::to_string);
-    let default_note = if opts.scanned {
-        "Scanned/handwritten PDF (`--scanned`); inspect visually via `source render-page` or attach a transcript.".to_string()
-    } else if text_cache.is_some() {
-        "Local PDF indexed by page; create verified excerpts for load-bearing theorems.".to_string()
-    } else {
-        "Scanned/unindexed PDF; transcribe specific theorems into excerpts and verify side-by-side."
-            .to_string()
-    };
-
     let mut entry = LibrarySource {
-        citation: opts.citation.unwrap_or(stem).to_string(),
+        citation: opts.citation.unwrap_or(reg.stem).to_string(),
         provenance,
         kind: Some(opts.kind.unwrap_or(SourceKind::Pdf)),
         arxiv_id: None,
-        doi: clean_doi,
+        doi: opts.doi.and_then(normalize_doi),
         url: clean_url,
-        pdf_url: None,
+        pdf_url: reg.pdf_url.map(str::to_string),
         identifier: opts
             .identifier
             .map(str::trim)
@@ -864,7 +893,7 @@ pub async fn add_local_pdf_with_options(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or(default_note),
+            .unwrap_or_else(|| default_note.to_string()),
         pdf_blob: Some(pdf_rel),
         tex_dir: None,
         text_cache,
@@ -874,13 +903,15 @@ pub async fn add_local_pdf_with_options(
         standing_assumptions: None,
         defaults: BTreeMap::new(),
     };
-    entry.scan_flags = scan_source_artifacts(root, &slug, &entry, Some(&bytes)).await;
+    entry.scan_flags = scan_source_artifacts(root, reg.slug, &entry, Some(reg.bytes)).await;
 
     let sha_check = entry.sha256.clone();
     if let Err(e) = mutate_library_index(root, |idx| {
-        if idx.sources.contains_key(&slug) {
+        if idx.sources.contains_key(reg.slug) {
             bail!(
-                "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
+                "source `{}` already exists; use `autocrank source edit {}` to update metadata or choose another `--id`",
+                reg.slug,
+                reg.slug
             );
         }
         if let Some(ref s) = sha_check
@@ -893,19 +924,52 @@ pub async fn add_local_pdf_with_options(
                 "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
             );
         }
-        idx.sources.insert(slug.clone(), entry.clone());
+        idx.sources.insert(reg.slug.to_string(), entry.clone());
         Ok(())
     }) {
         let _ = fs::remove_file(&dest);
-        remove_local_text_cache(&lib_dir, &slug);
+        remove_local_text_cache(&lib_dir, reg.slug);
         return Err(e);
     }
-    if let Some(tr_path) = opts.transcript {
-        let _ = attach_transcript(root, &slug, tr_path)?;
-        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(&slug).cloned() {
-            entry = refreshed;
-        }
+    attach_transcript_and_reload(root, reg.slug, opts.transcript, entry)
+}
+
+pub async fn add_local_pdf_with_options(
+    root: &Path,
+    pdf_src: &Path,
+    opts: &PdfAddOptions<'_>,
+) -> Result<(String, LibrarySource)> {
+    if !pdf_src.is_file() {
+        bail!("PDF file not found: {}", pdf_src.display());
     }
+    let bytes = fs::read(pdf_src)?;
+    if !has_pdf_magic(&bytes) {
+        return Err(non_pdf_guidance_error(pdf_src));
+    }
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
+    let excerpts_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/excerpts")?;
+    fs::create_dir_all(&blobs_dir)?;
+    fs::create_dir_all(&excerpts_dir)?;
+
+    let stem = pdf_src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("source");
+    let index = load_library_index_strict(root)?;
+    let slug = resolve_pdf_source_slug(&index, &blobs_dir, stem, opts.explicit_id)?;
+    let entry = register_pdf_source(
+        root,
+        &index,
+        PdfSourceRegistration {
+            slug: &slug,
+            stem,
+            bytes: &bytes,
+            pdf_url: None,
+            symlink_src: opts.use_symlink.then_some(pdf_src),
+            opts,
+        },
+    )
+    .await?;
     Ok((slug, entry))
 }
 
@@ -943,25 +1007,7 @@ pub async fn add_url_pdf_with_options(
     let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
     let mut index = load_library_index_strict(root)?;
-    let slug = match opts.explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => {
-            let cand = if is_valid_slug(s) {
-                s.to_string()
-            } else {
-                slugify(s)
-            };
-            if index.sources.contains_key(&cand) {
-                bail!(
-                    "source `{cand}` already exists; use `autocrank source edit {cand}` to update metadata or choose another `--id`"
-                );
-            }
-            cand
-        }
-        None => {
-            let base = slugify(stem);
-            next_unique_pdf_source_slug(&index.sources, &blobs_dir, &base)
-        }
-    };
+    let slug = resolve_pdf_source_slug(&index, &blobs_dir, stem, opts.explicit_id)?;
 
     let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
     let resp = client
@@ -986,122 +1032,26 @@ pub async fn add_url_pdf_with_options(
 
 pub(super) async fn persist_url_pdf_bytes(
     root: &Path,
-    _index: &mut LibraryIndex,
+    index: &mut LibraryIndex,
     slug: &str,
     stem: &str,
     pdf_url: &str,
     bytes: &[u8],
     opts: &PdfAddOptions<'_>,
 ) -> Result<LibrarySource> {
-    let lib_dir = root.join("library");
-    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
-    fs::create_dir_all(&blobs_dir)?;
-    let sha = sha256_bytes(bytes);
-    if let Some((existing_slug, _)) = _index
-        .sources
-        .iter()
-        .find(|(_, src)| src.sha256.as_deref() == Some(sha.as_str()))
-    {
-        bail!(
-            "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
-        );
-    }
-    let pdf_rel = format!("blobs/{slug}.pdf");
-    let dest = crate::fsutil::safe_join_strict_child_anchored(
+    register_pdf_source(
         root,
-        "library/blobs",
-        &format!("{slug}.pdf"),
-    )?;
-    atomic_write_bytes(&dest, bytes)?;
-
-    let text_cache = if opts.scanned {
-        remove_local_text_cache(&lib_dir, slug);
-        None
-    } else {
-        try_extract_pdf_pages(&lib_dir, slug, &dest).await
-    };
-    let provenance = if opts.unrefereed {
-        SourceProvenance::UnrefereedPreprint
-    } else if opts.scanned || text_cache.is_none() {
-        SourceProvenance::ScannedPdf
-    } else {
-        SourceProvenance::LocalPdf
-    };
-    let default_note = if opts.scanned {
-        "Direct PDF downloaded (`--scanned`); inspect visually via `source render-page` or attach a transcript.".to_string()
-    } else if text_cache.is_some() {
-        "Direct PDF downloaded & indexed by page; visually verify dense math pages via `source render-page`.".to_string()
-    } else {
-        "Direct PDF downloaded (unindexed/scanned); transcribe excerpts visually via `source render-page`.".to_string()
-    };
-
-    let clean_url = opts
-        .url
-        .map(str::trim)
-        .filter(|u| crate::model::is_safe_http_url(u))
-        .map(str::to_string);
-    let mut entry = LibrarySource {
-        citation: opts.citation.unwrap_or(stem).to_string(),
-        provenance,
-        kind: Some(opts.kind.unwrap_or(SourceKind::Pdf)),
-        arxiv_id: None,
-        doi: opts.doi.and_then(normalize_doi),
-        url: clean_url,
-        pdf_url: Some(pdf_url.to_string()),
-        identifier: opts
-            .identifier
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        bibtex: None,
-        ref_note: opts
-            .ref_note
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(default_note),
-        pdf_blob: Some(pdf_rel),
-        tex_dir: None,
-        text_cache,
-        transcript: None,
-        sha256: Some(sha),
-        scan_flags: Vec::new(),
-        standing_assumptions: None,
-        defaults: BTreeMap::new(),
-    };
-    entry.scan_flags = scan_source_artifacts(root, slug, &entry, Some(bytes)).await;
-
-    let sha_check = entry.sha256.clone();
-    if let Err(e) = mutate_library_index(root, |idx| {
-        if idx.sources.contains_key(slug) {
-            bail!(
-                "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
-            );
-        }
-        if let Some(ref s) = sha_check
-            && let Some((existing_slug, _)) = idx
-                .sources
-                .iter()
-                .find(|(_, src)| src.sha256.as_deref() == Some(s.as_str()))
-        {
-            bail!(
-                "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
-            );
-        }
-        idx.sources.insert(slug.to_string(), entry.clone());
-        Ok(())
-    }) {
-        let _ = fs::remove_file(&dest);
-        remove_local_text_cache(&lib_dir, slug);
-        return Err(e);
-    }
-    if let Some(tr_path) = opts.transcript {
-        let _ = attach_transcript(root, slug, tr_path)?;
-        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(slug).cloned() {
-            entry = refreshed;
-        }
-    }
-    Ok(entry)
+        index,
+        PdfSourceRegistration {
+            slug,
+            stem,
+            bytes,
+            pdf_url: Some(pdf_url),
+            symlink_src: None,
+            opts,
+        },
+    )
+    .await
 }
 
 /// Collect `.pdf` files from a mix of files and directories in deterministic sorted order.
@@ -1271,10 +1221,25 @@ pub async fn attach_local_pdf(
             updated.text_cache = text_cache;
         }
         updated.scan_flags = scan_source_artifacts(root, source_id, &updated, Some(&bytes)).await;
+        let new_pdf_blob = updated.pdf_blob.clone();
+        let new_sha256 = updated.sha256.clone();
+        let new_prov = updated.provenance;
+        let new_text_cache = updated.text_cache.clone();
+        let new_scan_flags = updated.scan_flags.clone();
+        let mut final_src = updated;
         mutate_library_index(root, |idx| {
-            idx.sources.insert(source_id.to_string(), updated.clone());
+            let entry = idx.sources.get_mut(source_id).ok_or_else(|| {
+                anyhow::anyhow!("library source `{source_id}` was removed while attaching PDF")
+            })?;
+            entry.pdf_blob = new_pdf_blob.clone();
+            entry.sha256 = new_sha256.clone();
+            entry.provenance = new_prov;
+            entry.text_cache = new_text_cache.clone();
+            entry.scan_flags = new_scan_flags.clone();
+            final_src = entry.clone();
             Ok(())
         })?;
+        return Ok((final_src, hash_matched));
     }
     Ok((updated, hash_matched))
 }
@@ -1341,79 +1306,79 @@ pub fn edit_library_source(
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
-    let index = load_library_index_strict(root)?;
-    let Some(mut src) = index.sources.get(source_id).cloned() else {
-        bail!("unknown library source `{source_id}`");
-    };
-
-    let was_stacks = source_id == "stacks-project" || is_stacks_source(&src);
-    let was_kerodon = source_id == "kerodon" || is_kerodon_source(&src);
-    let was_mathlib = source_id == "mathlib4" || is_mathlib_source(&src);
-
-    // Preserve legacy URL-downloaded PDF hydration before changing kind/doi/url.
-    if (opts.kind.is_some() || opts.doi.is_some() || opts.url.is_some())
-        && src.pdf_url.is_none()
-        && let Some(legacy_pdf) = src.downloadable_pdf_url()
-    {
-        src.pdf_url = Some(legacy_pdf.to_string());
-    }
-
+    let mut updated_src: Option<LibrarySource> = None;
     let mut citation_changed = false;
-    if let Some(raw_cit) = opts.citation {
-        let cit = raw_cit.trim();
-        if cit.is_empty() {
-            bail!("citation cannot be empty");
+    mutate_library_index(root, |idx| {
+        let Some(src) = idx.sources.get_mut(source_id) else {
+            bail!("unknown library source `{source_id}`");
+        };
+
+        let was_stacks = source_id == "stacks-project" || is_stacks_source(src);
+        let was_kerodon = source_id == "kerodon" || is_kerodon_source(src);
+        let was_mathlib = source_id == "mathlib4" || is_mathlib_source(src);
+
+        // Preserve legacy URL-downloaded PDF hydration before changing kind/doi/url.
+        if (opts.kind.is_some() || opts.doi.is_some() || opts.url.is_some())
+            && src.pdf_url.is_none()
+            && let Some(legacy_pdf) = src.downloadable_pdf_url()
+        {
+            src.pdf_url = Some(legacy_pdf.to_string());
         }
-        if canonicalize_text(&src.citation) != canonicalize_text(cit) {
-            citation_changed = true;
+
+        if let Some(raw_cit) = opts.citation {
+            let cit = raw_cit.trim();
+            if cit.is_empty() {
+                bail!("citation cannot be empty");
+            }
+            if canonicalize_text(&src.citation) != canonicalize_text(cit) {
+                citation_changed = true;
+            }
+            src.citation = cit.to_string();
         }
-        src.citation = cit.to_string();
-    }
-    if let Some(k) = opts.kind {
-        src.kind = Some(k);
-    }
-    if let Some(raw_doi) = opts.doi {
-        let t = raw_doi.trim();
-        src.doi =
-            if t.is_empty() {
+        if let Some(k) = opts.kind {
+            src.kind = Some(k);
+        }
+        if let Some(raw_doi) = opts.doi {
+            let t = raw_doi.trim();
+            src.doi = if t.is_empty() {
                 None
             } else {
                 Some(normalize_doi(t).ok_or_else(|| {
                     anyhow!("invalid DOI `{t}` (expected `10.<prefix>/<suffix>`)")
                 })?)
             };
-    }
-    if let Some(raw_url) = opts.url {
-        let next_url = validate_opt_http_url(Some(raw_url))?;
-        if was_stacks && !next_url.as_deref().is_some_and(is_stacks_url) {
-            bail!(
-                "Stacks Project source URL must retain host `stacks.math.columbia.edu` so tag links and locators stay intact"
-            );
         }
-        if was_kerodon && !next_url.as_deref().is_some_and(is_kerodon_url) {
-            bail!(
-                "Kerodon source URL must retain host `kerodon.net` so tag links and locators stay intact"
-            );
+        if let Some(raw_url) = opts.url {
+            let next_url = validate_opt_http_url(Some(raw_url))?;
+            if was_stacks && !next_url.as_deref().is_some_and(is_stacks_url) {
+                bail!(
+                    "Stacks Project source URL must retain host `stacks.math.columbia.edu` so tag links and locators stay intact"
+                );
+            }
+            if was_kerodon && !next_url.as_deref().is_some_and(is_kerodon_url) {
+                bail!(
+                    "Kerodon source URL must retain host `kerodon.net` so tag links and locators stay intact"
+                );
+            }
+            if was_mathlib && !next_url.as_deref().is_some_and(is_mathlib_docs_url) {
+                bail!(
+                    "Mathlib source URL must retain `https://leanprover-community.github.io/mathlib4_docs/...` so declaration links stay intact"
+                );
+            }
+            src.url = next_url;
         }
-        if was_mathlib && !next_url.as_deref().is_some_and(is_mathlib_docs_url) {
-            bail!(
-                "Mathlib source URL must retain `https://leanprover-community.github.io/mathlib4_docs/...` so declaration links stay intact"
-            );
+        if let Some(raw_id) = opts.identifier {
+            let t = raw_id.trim();
+            src.identifier = (!t.is_empty()).then(|| t.to_string());
         }
-        src.url = next_url;
-    }
-    if let Some(raw_id) = opts.identifier {
-        let t = raw_id.trim();
-        src.identifier = (!t.is_empty()).then(|| t.to_string());
-    }
-    if let Some(raw_note) = opts.ref_note {
-        src.ref_note = raw_note.trim().to_string();
-    }
+        if let Some(raw_note) = opts.ref_note {
+            src.ref_note = raw_note.trim().to_string();
+        }
 
-    mutate_library_index(root, |idx| {
-        idx.sources.insert(source_id.to_string(), src.clone());
+        updated_src = Some(src.clone());
         Ok(())
     })?;
+    let src = updated_src.ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
     Ok((src, citation_changed))
 }
 
@@ -1458,7 +1423,7 @@ pub fn add_reference_source(
         clean_url.or_else(|| clean_doi.as_ref().map(|d| format!("https://doi.org/{d}")));
     let default_note = "Reference entry (no local PDF attached); pin exact theorem statements in excerpts and verify against the source.".to_string();
 
-    let mut entry = LibrarySource {
+    let entry = LibrarySource {
         citation: cit.to_string(),
         provenance,
         kind: Some(opts.kind),
@@ -1500,12 +1465,7 @@ pub fn add_reference_source(
         idx.sources.insert(slug.clone(), entry.clone());
         Ok(())
     })?;
-    if let Some(tr_path) = opts.transcript {
-        let _ = attach_transcript(root, &slug, tr_path)?;
-        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(&slug).cloned() {
-            entry = refreshed;
-        }
-    }
+    let entry = attach_transcript_and_reload(root, &slug, opts.transcript, entry)?;
     Ok((slug, entry))
 }
 

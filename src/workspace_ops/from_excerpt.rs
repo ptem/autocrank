@@ -277,16 +277,12 @@ pub fn create_card_from_excerpt(
         bail!("unknown library excerpt `{source_id}#{ex_slug}`");
     };
 
-    let verbatim = ex_doc.verbatim_body.trim();
-    if verbatim.is_empty()
-        || verbatim
-            .to_ascii_lowercase()
-            .contains("transcribe the exact theorem statement")
-    {
+    if crate::library::is_stub_excerpt(ex_doc) {
         bail!(
             "excerpt `{source_id}#{ex_slug}` is empty or still contains the untranscribed starter stub; transcribe the statement before creating an audit card"
         );
     }
+    let verbatim = ex_doc.verbatim_body.trim();
 
     let canonical_ae = format!("{source_id}#{ex_slug}");
 

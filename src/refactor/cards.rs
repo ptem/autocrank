@@ -1,6 +1,6 @@
 use super::refactor_rewrite::{
-    WikilinkRewriteCtx, rewrite_card_notes_section, rewrite_manuscript_card_refs, rewrite_ref_list,
-    rewrite_unhashed_wikilinks,
+    WikilinkRewriteCtx, normalize_card_ref_for_move, rewrite_card_notes_section,
+    rewrite_manuscript_card_refs, rewrite_ref_list, rewrite_unhashed_wikilinks,
 };
 use super::thread_ops::{promote_convention, write_thread_config};
 use crate::library::parse_source_ref;
@@ -151,10 +151,6 @@ fn expand_in_thread_upstream(
     out
 }
 
-fn conventions_match(a: &crate::model::Convention, b: &crate::model::Convention) -> bool {
-    a.hashed_fields_match(b)
-}
-
 fn check_moved_files(
     src_td: &ThreadData,
     dst_td: Option<&ThreadData>,
@@ -274,7 +270,7 @@ fn plan_conventions_and_sources(
             if let Some(dtd) = dst_td
                 && let Some(dst_cv) = dtd.conventions.symbols.get(&ck)
             {
-                if conventions_match(src_cv, dst_cv) {
+                if src_cv.hashed_fields_match(dst_cv) {
                     continue;
                 }
                 bail!(
@@ -282,7 +278,7 @@ fn plan_conventions_and_sources(
                 );
             }
             if let Some(root_cv) = ws.conventions.symbols.get(&ck) {
-                if conventions_match(src_cv, root_cv) {
+                if src_cv.hashed_fields_match(root_cv) {
                     continue;
                 }
                 bail!(
@@ -293,7 +289,7 @@ fn plan_conventions_and_sources(
         } else if let Some(root_cv) = ws.conventions.symbols.get(&ck)
             && let Some(dtd) = dst_td
             && let Some(dst_cv) = dtd.conventions.symbols.get(&ck)
-            && !conventions_match(root_cv, dst_cv)
+            && !root_cv.hashed_fields_match(dst_cv)
         {
             // Destination thread shadows workspace-root convention with a different definition!
             bail!(
@@ -459,8 +455,10 @@ pub fn plan_move_cards(
                 remaining_src_cards: &remaining_src_cards,
             };
             let sup_ch = doc.frontmatter.superseded_by.as_deref().is_some_and(|raw| {
-                let (st, sc) = parse_card_ref(t_slug, raw);
-                st == src_thread && moved_set.contains(sc)
+                !raw.trim().is_empty()
+                    && normalize_card_ref_for_move(
+                        raw, t_slug, post_t, src_thread, dst_thread, &moved_set,
+                    ) != raw
             });
             let notes_ch = rewrite_card_notes_section(&doc.body, &wctx).is_some();
             if deps_ch || tgts_ch || sup_ch {
@@ -567,17 +565,21 @@ fn rewrite_card_file_for_move(
     );
     let mut sup_ch = false;
     let next_sup = fm.superseded_by.as_deref().map(|raw| {
-        let (st, sc) = parse_card_ref(owner_pre_thread, raw);
-        if st == wctx.src_thread && wctx.moved_cards.contains(sc) {
-            sup_ch = true;
-            if owner_post_thread == wctx.dst_thread {
-                sc.to_string()
-            } else {
-                format!("{}/{sc}", wctx.dst_thread)
-            }
-        } else {
-            raw.to_string()
+        if raw.trim().is_empty() {
+            return raw.to_string();
         }
+        let rewritten = normalize_card_ref_for_move(
+            raw,
+            owner_pre_thread,
+            owner_post_thread,
+            wctx.src_thread,
+            wctx.dst_thread,
+            wctx.moved_cards,
+        );
+        if rewritten != raw {
+            sup_ch = true;
+        }
+        rewritten
     });
     let new_body_opt = rewrite_card_notes_section(&body, wctx);
     if always_write || deps_ch || tgts_ch || sup_ch || new_body_opt.is_some() {

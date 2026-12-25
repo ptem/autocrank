@@ -1426,7 +1426,7 @@ impl SpoolReader {
         self.populate_hit_snippets(hits, &q_tokens)
     }
 
-    fn tally_bounded_fts_facets(
+    fn tally_bounded_fts_facets_v2(
         &self,
         fts_q: &str,
         kind_f: Option<&str>,
@@ -1434,15 +1434,14 @@ impl SpoolReader {
     ) -> Result<SpoolFacets> {
         let mut kind_map: BTreeMap<String, usize> = BTreeMap::new();
         let mut chap_map: BTreeMap<String, usize> = BTreeMap::new();
-        if self.shared.fts_contentless_v2 {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.kind, COALESCE(r.chapter, '') \
+             FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
+             WHERE i.seq = ?1 AND i.exported = 1",
+        )?;
+        if kind_f.is_none() && chap_f.is_none() {
             let expr = compose_v2_fts_expr(fts_q, None, None);
-            let top_rows = self.fts_top_rowids_v2(&expr, FTS_BOUNDED_FACET_SAMPLE)?;
-            let mut stmt = self.conn.prepare(
-                "SELECT i.kind, COALESCE(r.chapter, '') \
-                 FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
-                 WHERE i.seq = ?1 AND i.exported = 1",
-            )?;
-            for &(seq, _) in &top_rows {
+            for &(seq, _) in &self.fts_top_rowids_v2(&expr, FTS_BOUNDED_FACET_SAMPLE)? {
                 let Some((kind, chapter)) = stmt
                     .query_row(params![seq], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1451,37 +1450,116 @@ impl SpoolReader {
                 else {
                     continue;
                 };
-                if chap_f.is_none_or(|c| c == chapter.as_str()) {
-                    *kind_map.entry(kind.clone()).or_insert(0) += 1;
-                }
-                if !chapter.is_empty() && kind_f.is_none_or(|k| kind.eq_ignore_ascii_case(k)) {
+                *kind_map.entry(kind).or_insert(0) += 1;
+                if !chapter.is_empty() {
                     *chap_map.entry(chapter).or_insert(0) += 1;
                 }
             }
         } else {
-            let top_ids = self.fts_top_ids(fts_q, FTS_BOUNDED_FACET_SAMPLE)?;
-            let sql = if self.shared.has_item_rank {
-                "SELECT i.kind, COALESCE(r.chapter, '') \
-                 FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
-                 WHERE i.id = ?1 AND i.exported = 1"
+            let kind_expr = compose_v2_fts_expr(fts_q, None, chap_f);
+            let kinds = if self.count_fts_matches(&kind_expr)? <= FTS_EXACT_FACET_CAP {
+                self.query_exact_fts_kinds_v2(&kind_expr)?
             } else {
-                "SELECT kind, '' FROM items WHERE id = ?1 AND exported = 1"
-            };
-            let mut stmt = self.conn.prepare(sql)?;
-            for (item_id, _) in &top_ids {
-                let Some((kind, chapter)) = stmt
-                    .query_row(params![item_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .optional()?
-                else {
-                    continue;
-                };
-                if chap_f.is_none_or(|c| c == chapter.as_str()) {
-                    *kind_map.entry(kind.clone()).or_insert(0) += 1;
+                for &(seq, _) in &self.fts_top_rowids_v2(&kind_expr, FTS_BOUNDED_FACET_SAMPLE)? {
+                    if let Some((kind, chapter)) = stmt
+                        .query_row(params![seq], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .optional()?
+                        && chap_f.is_none_or(|c| c == chapter.as_str())
+                    {
+                        *kind_map.entry(kind).or_insert(0) += 1;
+                    }
                 }
-                if !chapter.is_empty() && kind_f.is_none_or(|k| kind.eq_ignore_ascii_case(k)) {
-                    *chap_map.entry(chapter).or_insert(0) += 1;
+                let mut v: Vec<(String, usize)> = kind_map.into_iter().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                v
+            };
+            let chap_expr = compose_v2_fts_expr(fts_q, kind_f, None);
+            let chapters = if self.count_fts_matches(&chap_expr)? <= FTS_EXACT_FACET_CAP {
+                self.query_exact_fts_chapters_v2(&chap_expr)?
+            } else {
+                for &(seq, _) in &self.fts_top_rowids_v2(&chap_expr, FTS_BOUNDED_FACET_SAMPLE)? {
+                    if let Some((kind, chapter)) = stmt
+                        .query_row(params![seq], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .optional()?
+                        && !chapter.is_empty()
+                        && kind_f.is_none_or(|k| kind.eq_ignore_ascii_case(k))
+                    {
+                        *chap_map.entry(chapter).or_insert(0) += 1;
+                    }
+                }
+                let mut v: Vec<(String, usize)> = chap_map.into_iter().collect();
+                v.truncate(500);
+                v
+            };
+            return Ok(SpoolFacets { kinds, chapters });
+        }
+        let mut kinds: Vec<(String, usize)> = kind_map.into_iter().collect();
+        kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut chapters: Vec<(String, usize)> = chap_map.into_iter().collect();
+        chapters.truncate(500);
+        Ok(SpoolFacets { kinds, chapters })
+    }
+
+    fn tally_bounded_fts_facets_v1(
+        &self,
+        fts_q: &str,
+        kind_f: Option<&str>,
+        chap_f: Option<&str>,
+    ) -> Result<SpoolFacets> {
+        if !self.shared.has_item_rank && chap_f.is_some() {
+            return Ok(SpoolFacets::default());
+        }
+        let mut kind_map: BTreeMap<String, usize> = BTreeMap::new();
+        let mut chap_map: BTreeMap<String, usize> = BTreeMap::new();
+        let limit = FTS_BOUNDED_FACET_SAMPLE as i64;
+        if let Some(ch) = chap_f.filter(|_| self.shared.has_item_rank) {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.kind \
+                 FROM fts JOIN items i ON i.id = fts.item_id \
+                 LEFT JOIN item_rank r ON r.item_id = i.id \
+                 WHERE fts MATCH ?1 AND i.exported = 1 AND r.chapter = ?2 \
+                 ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0) LIMIT ?3",
+            )?;
+            for row in stmt.query_map(params![fts_q, ch, limit], |r| r.get::<_, String>(0))? {
+                *kind_map.entry(row?).or_insert(0) += 1;
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.kind \
+                 FROM fts JOIN items i ON i.id = fts.item_id \
+                 WHERE fts MATCH ?1 AND i.exported = 1 \
+                 ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0) LIMIT ?2",
+            )?;
+            for row in stmt.query_map(params![fts_q, limit], |r| r.get::<_, String>(0))? {
+                *kind_map.entry(row?).or_insert(0) += 1;
+            }
+        }
+        if self.shared.has_item_rank {
+            if let Some(k) = kind_f {
+                let mut stmt = self.conn.prepare(
+                    "SELECT r.chapter \
+                     FROM fts JOIN items i ON i.id = fts.item_id \
+                     JOIN item_rank r ON r.item_id = i.id \
+                     WHERE fts MATCH ?1 AND i.exported = 1 AND LOWER(i.kind) = LOWER(?2) AND r.chapter != '' \
+                     ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0) LIMIT ?3",
+                )?;
+                for row in stmt.query_map(params![fts_q, k, limit], |r| r.get::<_, String>(0))? {
+                    *chap_map.entry(row?).or_insert(0) += 1;
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT r.chapter \
+                     FROM fts JOIN items i ON i.id = fts.item_id \
+                     JOIN item_rank r ON r.item_id = i.id \
+                     WHERE fts MATCH ?1 AND i.exported = 1 AND r.chapter != '' \
+                     ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0) LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![fts_q, limit], |r| r.get::<_, String>(0))? {
+                    *chap_map.entry(row?).or_insert(0) += 1;
                 }
             }
         }
@@ -1490,6 +1568,19 @@ impl SpoolReader {
         let mut chapters: Vec<(String, usize)> = chap_map.into_iter().collect();
         chapters.truncate(500);
         Ok(SpoolFacets { kinds, chapters })
+    }
+
+    fn tally_bounded_fts_facets(
+        &self,
+        fts_q: &str,
+        kind_f: Option<&str>,
+        chap_f: Option<&str>,
+    ) -> Result<SpoolFacets> {
+        if self.shared.fts_contentless_v2 {
+            self.tally_bounded_fts_facets_v2(fts_q, kind_f, chap_f)
+        } else {
+            self.tally_bounded_fts_facets_v1(fts_q, kind_f, chap_f)
+        }
     }
 
     fn resolve_search_fts_query(&self, raw_q: &str) -> Result<Option<String>> {
@@ -1508,10 +1599,7 @@ impl SpoolReader {
         if self.has_fts_match(&test_expr)? {
             return Ok(Some(smart_q));
         }
-        if let Some(p3_q) = p3 {
-            return Ok(Some(p3_q));
-        }
-        Ok(Some(smart_q))
+        Ok(p3.or(Some(smart_q)))
     }
 
     fn query_facets_filtered(
@@ -1520,6 +1608,12 @@ impl SpoolReader {
         kind_f: Option<&str>,
         chap_f: Option<&str>,
     ) -> Result<SpoolFacets> {
+        if !self.shared.has_item_rank
+            && chap_f.is_some()
+            && (!self.shared.fts_contentless_v2 || trimmed_q.is_none())
+        {
+            return Ok(SpoolFacets::default());
+        }
         let q_fts = match trimmed_q {
             Some(q) => self.resolve_search_fts_query(q)?,
             None => None,
@@ -1558,7 +1652,7 @@ impl SpoolReader {
                 } else {
                     "SELECT i.kind, COUNT(*) \
                      FROM fts JOIN items i ON i.id = fts.item_id \
-                     WHERE fts MATCH ?1 AND i.exported = 1 AND (?2 IS NULL OR 1 = 1) \
+                     WHERE fts MATCH ?1 AND i.exported = 1 AND (?2 IS NULL OR 0 = 1) \
                      GROUP BY i.kind ORDER BY COUNT(*) DESC, i.kind ASC"
                 };
                 let mut stmt = self.conn.prepare(sql)?;
@@ -1655,44 +1749,51 @@ impl SpoolReader {
         Ok(SpoolFacets { kinds, chapters })
     }
 
+    fn query_exact_fts_kinds_v2(&self, expr: &str) -> Result<Vec<(String, usize)>> {
+        let mut kinds = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT i.kind, COUNT(*) \
+             FROM fts CROSS JOIN items i ON i.seq = fts.rowid \
+             WHERE fts MATCH ?1 AND i.exported = 1 \
+             GROUP BY i.kind ORDER BY COUNT(*) DESC, i.kind ASC",
+        )?;
+        for row in stmt.query_map(params![expr], |r| {
+            let k: String = r.get(0)?;
+            let c: i64 = r.get(1)?;
+            Ok((k, usize::try_from(c.max(0)).unwrap_or(0)))
+        })? {
+            kinds.push(row?);
+        }
+        Ok(kinds)
+    }
+
+    fn query_exact_fts_chapters_v2(&self, expr: &str) -> Result<Vec<(String, usize)>> {
+        let mut chapters = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT r.chapter, COUNT(*) \
+             FROM fts CROSS JOIN items i ON i.seq = fts.rowid \
+             CROSS JOIN item_rank r ON r.item_id = i.id \
+             WHERE fts MATCH ?1 AND i.exported = 1 AND r.chapter != '' \
+             GROUP BY r.chapter ORDER BY r.chapter ASC LIMIT 500",
+        )?;
+        for row in stmt.query_map(params![expr], |r| {
+            let k: String = r.get(0)?;
+            let c: i64 = r.get(1)?;
+            Ok((k, usize::try_from(c.max(0)).unwrap_or(0)))
+        })? {
+            chapters.push(row?);
+        }
+        Ok(chapters)
+    }
+
     fn query_exact_fts_facets_v2(
         &self,
         fq: &str,
         kind_f: Option<&str>,
         chap_f: Option<&str>,
     ) -> Result<SpoolFacets> {
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, usize)> {
-            let k: String = r.get(0)?;
-            let c: i64 = r.get(1)?;
-            Ok((k, usize::try_from(c.max(0)).unwrap_or(0)))
-        };
-        let mut kinds = Vec::new();
-        {
-            let expr = compose_v2_fts_expr(fq, None, chap_f);
-            let mut stmt = self.conn.prepare(
-                "SELECT i.kind, COUNT(*) \
-                 FROM fts CROSS JOIN items i ON i.seq = fts.rowid \
-                 WHERE fts MATCH ?1 AND i.exported = 1 \
-                 GROUP BY i.kind ORDER BY COUNT(*) DESC, i.kind ASC",
-            )?;
-            for row in stmt.query_map(params![expr], map_row)? {
-                kinds.push(row?);
-            }
-        }
-        let mut chapters = Vec::new();
-        {
-            let expr = compose_v2_fts_expr(fq, kind_f, None);
-            let mut stmt = self.conn.prepare(
-                "SELECT r.chapter, COUNT(*) \
-                 FROM fts CROSS JOIN items i ON i.seq = fts.rowid \
-                 CROSS JOIN item_rank r ON r.item_id = i.id \
-                 WHERE fts MATCH ?1 AND i.exported = 1 AND r.chapter != '' \
-                 GROUP BY r.chapter ORDER BY r.chapter ASC LIMIT 500",
-            )?;
-            for row in stmt.query_map(params![expr], map_row)? {
-                chapters.push(row?);
-            }
-        }
+        let kinds = self.query_exact_fts_kinds_v2(&compose_v2_fts_expr(fq, None, chap_f))?;
+        let chapters = self.query_exact_fts_chapters_v2(&compose_v2_fts_expr(fq, kind_f, None))?;
         Ok(SpoolFacets { kinds, chapters })
     }
 
@@ -1740,6 +1841,9 @@ impl SpoolReader {
     ) -> Result<Vec<InspectRow>> {
         let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
         let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
+        if !self.shared.has_item_rank && chap_f.is_some() {
+            return Ok(Vec::new());
+        }
         let diag_flag: i64 = i64::from(has_diagram);
         let sql = if self.shared.has_item_rank {
             "SELECT i.id, i.kind, i.title, i.locator, i.scope_id, i.aliases_text, \
@@ -1761,7 +1865,7 @@ impl SpoolReader {
              FROM items i LEFT JOIN bodies b ON b.item_id = i.id \
              WHERE i.exported = 1 \
                AND (?1 IS NULL OR lower(i.kind) = lower(?1)) \
-               AND (?2 IS NULL OR 1 = 1) \
+               AND (?2 IS NULL OR 0 = 1) \
                AND (?3 = 0 OR i.statement LIKE '%```xymatrix%' OR i.statement LIKE '%```tikzcd%' \
                     OR COALESCE(b.proof_or_prose, '') LIKE '%```xymatrix%' \
                     OR COALESCE(b.proof_or_prose, '') LIKE '%```tikzcd%') \
@@ -1848,17 +1952,9 @@ impl SpoolReader {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SpoolSearchHit>> {
-        Ok(self.search_fts_paged(mount, query, 0, limit)?.hits)
-    }
-
-    pub fn search_fts_paged(
-        &self,
-        mount: &str,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<SpoolSearchPage> {
-        self.search_fts_filtered(mount, query, &SpoolSearchFilters::default(), offset, limit)
+        Ok(self
+            .search_fts_filtered(mount, query, &SpoolSearchFilters::default(), 0, limit)?
+            .hits)
     }
 
     fn map_ranked_browse_row(
@@ -2081,6 +2177,9 @@ impl SpoolReader {
         lim: usize,
     ) -> Result<SpoolSearchPage> {
         const UNFILTERED_CACHE_CAP: usize = 500;
+        if !self.shared.has_item_rank && chapter_filter.is_some() {
+            return Ok(SpoolSearchPage::default());
+        }
         if self.shared.has_item_rank && kind_filter.is_none() && chapter_filter.is_none() {
             if offset.saturating_add(lim) <= UNFILTERED_CACHE_CAP {
                 let (total, cached) = if let Some(pair) = self.shared.unfiltered_browse.get() {
@@ -2358,6 +2457,8 @@ impl SpoolReader {
                 };
                 let hydrated = self.hydrate_fts_hits_v2(&hctx, &top_rows)?;
                 (cnt, ex_hit, hydrated)
+            } else if !self.shared.has_item_rank && chapter_filter.is_some() {
+                (0, false, Vec::new())
             } else {
                 let unfiltered = kind_filter.is_none() && chapter_filter.is_none();
                 let cnt = if unfiltered {
@@ -2373,7 +2474,7 @@ impl SpoolReader {
                         "SELECT COUNT(*) FROM fts JOIN items i ON i.id = fts.item_id \
                          WHERE fts MATCH ?1 AND i.exported = 1 \
                            AND (?2 IS NULL OR lower(i.kind) = lower(?2)) \
-                           AND (?3 IS NULL OR 1 = 1)"
+                           AND (?3 IS NULL OR 0 = 1)"
                     };
                     let n: i64 = self.conn.query_row(
                         count_sql,
@@ -2448,6 +2549,9 @@ impl SpoolReader {
         kind_filter: Option<&str>,
         chapter_filter: Option<&str>,
     ) -> Result<Vec<SpoolSearchHit>> {
+        if !self.shared.has_item_rank && chapter_filter.is_some() {
+            return Ok(Vec::new());
+        }
         let pool_n = i64::try_from(FTS_RERANK_POOL).unwrap_or(600);
         let query_sql = if self.shared.has_item_rank {
             "SELECT i.id, i.kind, i.title, i.locator, i.state, \
@@ -2465,7 +2569,7 @@ impl SpoolReader {
              FROM fts JOIN items i ON i.id = fts.item_id \
              WHERE fts MATCH ?1 AND i.exported = 1 \
                AND (?2 IS NULL OR lower(i.kind) = lower(?2)) \
-               AND (?3 IS NULL OR 1 = 1) \
+               AND (?3 IS NULL OR 0 = 1) \
              ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0), i.id LIMIT ?4"
         };
         let mut stmt = self.conn.prepare(query_sql)?;

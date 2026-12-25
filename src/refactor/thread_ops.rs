@@ -395,6 +395,8 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
     if !is_valid_slug(thread) || !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
+    crate::workspace::check_thread_not_settled(root, thread)
+        .map_err(crate::workspace::CardEditError::into_anyhow)?;
     let tpath = root.join("threads").join(thread).join("conventions.toml");
     if !tpath.is_file() {
         bail!("thread convention `{key}` not found in `{thread}`");
@@ -405,8 +407,9 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
         .symbols
         .remove(key)
         .ok_or_else(|| anyhow!("thread convention `{key}` not found in `{thread}`"))?;
-    crate::workspace::upsert_convention_file_entry(
-        &root.join("conventions.toml"),
+    crate::workspace::upsert_convention_entry(
+        root,
+        None,
         key,
         crate::workspace::ConventionEntryInput {
             symbol: &cv.symbol,

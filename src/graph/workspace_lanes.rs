@@ -198,15 +198,6 @@ pub(super) fn layout_workspace_lanes(
             Vec::new()
         };
 
-        let clean_count = t_cards
-            .iter()
-            .filter(|k| {
-                ctx.ws_eval
-                    .card(&k.thread, &k.card)
-                    .is_some_and(|st| st.is_clean_green)
-            })
-            .count();
-
         let lane_h = if collapsed && t_cards.is_empty() {
             38.0
         } else if collapsed && td.config.status == ThreadStatus::Settled {
@@ -261,7 +252,6 @@ pub(super) fn layout_workspace_lanes(
             progress_label,
             unsettled_upstreams,
             card_count: t_cards.len(),
-            clean_count,
             x: -LANE_PAD_X,
             y: lane_y,
             w: lane_w,

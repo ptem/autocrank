@@ -252,6 +252,10 @@ fn apply_scope_record(
     else {
         return Ok(());
     };
+    let scope_id = scope_id.trim().to_string();
+    if scope_id.is_empty() {
+        bail!("line {line_no}: scope record has empty scope_id");
+    }
     let mut sym_map = BTreeMap::new();
     for s in symbols {
         if !crate::fsutil::is_valid_convention_key(&s.stem) {
@@ -299,6 +303,11 @@ fn apply_scope_patch(
     symbols: Vec<SymbolInput>,
     overridden_scopes: &mut usize,
 ) -> Result<()> {
+    let scope_id = scope_id.trim().to_string();
+    if scope_id.is_empty() {
+        bail!("line {line_no}: `scope_patch` requires a non-empty `scope_id`");
+    }
+    let existed = spec.scopes.contains_key(&scope_id);
     let entry = spec
         .scopes
         .entry(scope_id.clone())
@@ -329,7 +338,9 @@ fn apply_scope_patch(
             },
         );
     }
-    *overridden_scopes += 1;
+    if existed {
+        *overridden_scopes += 1;
+    }
     Ok(())
 }
 
@@ -368,8 +379,8 @@ fn apply_item_patch(
     if let Some(s) = statement {
         item.statement = s;
     }
-    if let Some(sc) = scope_id.filter(|s| !s.trim().is_empty()) {
-        item.scope_id = sc;
+    if let Some(sc) = scope_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        item.scope_id = sc.to_string();
     }
     if let Some(loc) = locator {
         item.locator = loc;
@@ -518,17 +529,29 @@ fn build_spec_from_reader<R: BufRead>(
                 standing_assumptions,
                 defaults,
                 symbols,
-            } => apply_scope_patch(
-                &mut spec,
-                line_no,
-                scope_id,
-                standing_assumptions,
-                defaults,
-                symbols,
-                &mut overridden_scopes,
-            )?,
+            } => {
+                if !opts.allow_overrides {
+                    bail!(
+                        "line {line_no}: `scope_patch` record requires `--allow-overrides` to overlay"
+                    );
+                }
+                apply_scope_patch(
+                    &mut spec,
+                    line_no,
+                    scope_id,
+                    standing_assumptions,
+                    defaults,
+                    symbols,
+                    &mut overridden_scopes,
+                )?;
+            }
             rec @ ImportRecord::ItemPatch { .. } => {
-                apply_item_patch(&mut spec, line_no, rec, &mut overridden_items)?
+                if !opts.allow_overrides {
+                    bail!(
+                        "line {line_no}: `item_patch` record requires `--allow-overrides` to overlay"
+                    );
+                }
+                apply_item_patch(&mut spec, line_no, rec, &mut overridden_items)?;
             }
             ImportRecord::Item {
                 id,
@@ -773,6 +796,7 @@ pub fn import_spool_from_jsonl<R: BufRead>(
 ) -> Result<SpoolImportReport> {
     let parsed = build_spec_from_reader(reader, opts)?;
     let spec = parsed.spec;
+    super::builder::validate_spool_build_spec(&spec)?;
     let scopes = spec.scopes.len();
     let deps = spec.deps.len();
     let links = spec.links.len();
@@ -861,5 +885,62 @@ mod tests {
             .search_fts("stacks", "smooth base change", 10)
             .unwrap();
         assert!(hits.iter().any(|h| h.id == "01W6"));
+    }
+
+    #[test]
+    fn jsonl_import_patch_overrides_and_dry_run_manifest_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("patch-test.spool");
+        // Dry-run rejects invalid pack name just like real import.
+        let bad_name = r#"{"record":"manifest","name":"Bad Name!","kind":"corpus"}
+{"record":"item","id":"a1","kind":"lemma","title":"T","statement":"S"}"#;
+        assert!(
+            import_spool_from_jsonl(
+                Cursor::new(bad_name),
+                &out,
+                &SpoolImportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let bad_scope = r#"{"record":"manifest","name":"demo","kind":"corpus"}
+{"record":"scope","scope_id":"   "}
+{"record":"item","id":"a1","kind":"lemma","title":"T","statement":"S"}"#;
+        assert!(
+            import_spool_from_jsonl(Cursor::new(bad_scope), &out, &SpoolImportOptions::default())
+                .is_err(),
+            "scope record with empty/whitespace scope_id must be rejected"
+        );
+        // Patch records require `--allow-overrides`.
+        let with_patch = r#"{"record":"manifest","name":"demo","kind":"corpus"}
+{"record":"item","id":"a1","kind":"lemma","title":"T","statement":"S"}
+{"record":"scope_patch","scope_id":"root","standing_assumptions":"R is a ring."}
+{"record":"item_patch","id":"a1","scope_id":"  root  ","title":"Updated"}"#;
+        assert!(
+            import_spool_from_jsonl(
+                Cursor::new(with_patch),
+                &out,
+                &SpoolImportOptions::default()
+            )
+            .is_err()
+        );
+        // With `--allow-overrides`, new `scope_patch` does not miscount `overridden_scopes`, and `scope_id` is trimmed.
+        let rep = import_spool_from_jsonl(
+            Cursor::new(with_patch),
+            &out,
+            &SpoolImportOptions {
+                allow_overrides: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.overridden_scopes, 0);
+        assert_eq!(rep.overridden_items, 1);
+        let reader = SpoolReader::open(&out).unwrap();
+        let item = reader.get_item("a1").unwrap().unwrap();
+        assert_eq!(item.scope_id, "root");
+        assert_eq!(item.title, "Updated");
     }
 }

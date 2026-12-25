@@ -1389,7 +1389,7 @@ fn from_excerpt_rewire_and_uncited_excerpt_doubts_preserve_invariants() {
 }
 
 #[test]
-fn safe_join_blocks_dangling_and_escaping_symlinks_and_validates_git_oids() {
+fn safe_join_blocks_dangling_and_escaping_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let ws = dir.path().join("ws");
@@ -1884,7 +1884,6 @@ fn notes_subheading_warning_and_plus_only_note_frontmatter() {
     );
     let meta = crate::crystallize::parse_trail_meta("scratch.md", hr_note);
     assert_eq!(meta.title, "Real Heading");
-    assert!(!meta.has_frontmatter);
 
     let plus_note =
         "+++\ntitle = \"Trail Title\"\nstatus = \"active\"\n+++\n\nBody $x$ and $$y + 1\n";
@@ -1897,4 +1896,234 @@ fn notes_subheading_warning_and_plus_only_note_frontmatter() {
     let warns = crate::markdown::lint_note_markdown_file(plus_note);
     assert_eq!(warns.len(), 1);
     assert_eq!(warns[0].line, 6);
+}
+
+#[test]
+fn convention_override_revert_and_promote_enforce_settled_and_transitive_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "conv-lock", "t1", VerificationMode::Informal).unwrap();
+    create_thread_with_imports(root, "t2", "T2", "Q2", VerificationMode::Informal, vec![]).unwrap();
+
+    // Shared `G` plus thread `t1` override with different definition.
+    upsert_convention_entry(
+        root,
+        None,
+        "G",
+        ConventionEntryInput {
+            symbol: "G",
+            definition: "shared group",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_convention_entry(
+        root,
+        Some("t1"),
+        "G",
+        ConventionEntryInput {
+            symbol: "G",
+            definition: "override finite group",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Build 2-hop transitive chain: `claim-top` (LOCKED) -> `def-mid` -> `def-base` (uses `G`).
+    create_card(root, "t1", "def-base", "Base Def", CardKind::Definition).unwrap();
+    update_claim_link(
+        root,
+        "t1",
+        "def-base",
+        CardLinkField::Conventions,
+        "G",
+        true,
+    )
+    .unwrap();
+    create_card(root, "t1", "def-mid", "Mid Def", CardKind::Definition).unwrap();
+    update_claim_link(root, "t1", "def-mid", CardLinkField::Deps, "def-base", true).unwrap();
+    create_card(root, "t1", "claim-top", "Top Claim", CardKind::Claim).unwrap();
+    update_claim_link(
+        root,
+        "t1",
+        "claim-top",
+        CardLinkField::Deps,
+        "def-mid",
+        true,
+    )
+    .unwrap();
+    let ws = Workspace::load(root).unwrap();
+    lock_card_statement(&ws, "t1", "claim-top", false).unwrap();
+
+    // 1. Reverting a differing thread override must fail while 2-hop locked `claim-top` depends on it.
+    let err = remove_convention(root, "t1", "G")
+        .expect_err("reverting override must fail when 2-hop locked card depends on it")
+        .to_string();
+    assert!(
+        err.contains("t1/claim-top"),
+        "error should name transitive locked card t1/claim-top, got: {err}"
+    );
+
+    // 2. Also lock a card in `t2` depending on shared `G`: `promote_convention` from `t1` must fail.
+    create_card(root, "t2", "c-t2", "Other Thread Claim", CardKind::Claim).unwrap();
+    update_claim_link(root, "t2", "c-t2", CardLinkField::Conventions, "G", true).unwrap();
+    let ws2 = Workspace::load(root).unwrap();
+    lock_card_statement(&ws2, "t2", "c-t2", false).unwrap();
+    let prom_err = crate::refactor::promote_convention(root, "t1", "G")
+        .expect_err("promote_convention must refuse overwriting shared conv used by locked t2/c-t2")
+        .to_string();
+    assert!(
+        prom_err.contains("t2/c-t2"),
+        "promote error should cite locked t2/c-t2, got: {prom_err}"
+    );
+
+    // 3. Unlock `t1/claim-top` while keeping unrelated `t2/c-t2` LOCKED on shared `G`:
+    //    reverting `t1`'s override must NOT be blocked by `t2/c-t2`, while settling `t1` still blocks both.
+    let ws3 = Workspace::load(root).unwrap();
+    lock_card_statement(&ws3, "t1", "claim-top", true).unwrap();
+    let tc_path = root.join("threads/t1/thread.toml");
+    let tc_raw = fs::read_to_string(&tc_path).unwrap();
+    let settled = if tc_raw.contains("status =") {
+        tc_raw.replace("active", "settled")
+    } else {
+        format!("{tc_raw}\nstatus = \"settled\"\n")
+    };
+    fs::write(&tc_path, settled).unwrap();
+    assert!(remove_convention(root, "t1", "G").is_err());
+    assert!(crate::refactor::promote_convention(root, "t1", "G").is_err());
+
+    // 4. Reopen `t1` (active) while `t2/c-t2` is STILL locked: reverting `t1`'s override succeeds
+    //    because `t2/c-t2` uses shared `G` and does not depend on `t1`.
+    fs::write(&tc_path, tc_raw).unwrap();
+    let out = remove_convention(root, "t1", "G").unwrap();
+    assert!(out.reverted_override);
+
+    // 5. Promoting a thread-local convention `H` that has a macro while `t1/claim-top` is locked
+    //    on `H` must SUCCEED when no other thread has locked cards affected by adding shared `H`.
+    upsert_convention_entry(
+        root,
+        Some("t1"),
+        "H",
+        ConventionEntryInput {
+            symbol: "H",
+            definition: "local subgroup",
+            tex: Some("H_0".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    update_claim_link(
+        root,
+        "t1",
+        "claim-top",
+        CardLinkField::Conventions,
+        "H",
+        true,
+    )
+    .unwrap();
+    let ws4 = Workspace::load(root).unwrap();
+    lock_card_statement(&ws4, "t1", "claim-top", false).unwrap();
+    crate::refactor::promote_convention(root, "t1", "H").expect(
+        "promote_convention must succeed when only the promoting thread's own locked card uses H",
+    );
+
+    // 6. A manually statement-locked `dead_end` card still hashes its own conventions into its
+    //    interface hash, so editing a convention used exclusively by that locked dead_end must be blocked.
+    upsert_convention_entry(
+        root,
+        None,
+        "K",
+        ConventionEntryInput {
+            symbol: "K",
+            definition: "dead-end only constant",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    create_card(root, "t1", "dead-locked", "Dead Lock", CardKind::DeadEnd).unwrap();
+    update_claim_link(
+        root,
+        "t1",
+        "dead-locked",
+        CardLinkField::Conventions,
+        "K",
+        true,
+    )
+    .unwrap();
+    let ws5 = Workspace::load(root).unwrap();
+    lock_card_statement(&ws5, "t1", "dead-locked", false).unwrap();
+    let dead_err = upsert_convention_entry(
+        root,
+        None,
+        "K",
+        ConventionEntryInput {
+            symbol: "K",
+            definition: "mutated constant",
+            ..Default::default()
+        },
+    )
+    .expect_err("editing a convention referenced only by a locked dead_end card must be blocked");
+    assert!(
+        dead_err.to_string().contains("t1/dead-locked"),
+        "lock error must name t1/dead-locked: {dead_err}"
+    );
+
+    // 7. A locked Definition citing an excerpt whose transitive `context` excerpt uses root
+    //    convention `Q` must block edits to `Q`, matching `compute_interface_hash`.
+    upsert_convention_entry(
+        root,
+        None,
+        "Q",
+        ConventionEntryInput {
+            symbol: "Q",
+            definition: "excerpt context field",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("library/excerpts/ref1")).unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        "[[sources]]\nid = \"ref1\"\nkind = \"paper\"\ncitation = \"Ref 1\"\nprovenance = \"external_ref\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("library/excerpts/ref1/ex-base.md"),
+        "+++\ntitle = \"Base\"\nlocator = \"1.1\"\nstatus = \"draft\"\nconventions = [\"Q\"]\n+++\n\nBase body.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("library/excerpts/ref1/ex-top.md"),
+        "+++\ntitle = \"Top\"\nlocator = \"1.2\"\nstatus = \"draft\"\ncontext = [\"ex-base\"]\n+++\n\nTop body.\n",
+    )
+    .unwrap();
+    create_card(root, "t1", "def-ex-ctx", "Def Ex Ctx", CardKind::Definition).unwrap();
+    update_claim_link(
+        root,
+        "t1",
+        "def-ex-ctx",
+        CardLinkField::Sources,
+        "ref1#ex-top",
+        true,
+    )
+    .unwrap();
+    let ws6 = Workspace::load(root).unwrap();
+    lock_card_statement(&ws6, "t1", "def-ex-ctx", false).unwrap();
+    let ctx_err = upsert_convention_entry(
+        root,
+        None,
+        "Q",
+        ConventionEntryInput {
+            symbol: "Q",
+            definition: "mutated excerpt context field",
+            ..Default::default()
+        },
+    )
+    .expect_err(
+        "editing a convention used by a transitive excerpt context of a locked def must fail",
+    );
+    assert!(
+        ctx_err.to_string().contains("t1/def-ex-ctx"),
+        "lock error must name t1/def-ex-ctx: {ctx_err}"
+    );
 }
