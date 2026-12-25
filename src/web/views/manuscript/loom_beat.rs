@@ -558,14 +558,14 @@ fn render_conflict_strip(
             } else {
                 format!(
                     r#"<div class="ms-conflict-acts">
-  <button type="button" class="ms-txt-act" data-ms-toggle-diff="{slot_esc}" data-ms-card-ref="{card_ref_esc}" title="Compare local paper wording against upstream card">Diff</button>
-  <button type="button" class="ms-txt-act" data-ms-keep-local="{slot_esc}" title="Keep local paper wording and clear the upstream conflict banner">Keep local</button>
-  <button type="button" class="ms-txt-act err" data-ms-accept-slot="{slot_esc}" title="Overwrite local slot wording with the latest canonical card">Accept upstream</button>
+  <button type="button" class="ms-txt-act" data-ms-toggle-diff="{slot_esc}" data-ms-card-ref="{card_ref_esc}" title="Compare local paper wording against canonical card">Diff</button>
+  <button type="button" class="ms-txt-act" data-ms-keep-local="{slot_esc}" title="Keep local paper wording and clear the card sync conflict banner">Keep local</button>
+  <button type="button" class="ms-txt-act err" data-ms-accept-slot="{slot_esc}" title="Overwrite local slot wording with the latest canonical card">Accept card</button>
 </div>"#
                 )
             };
             format!(
-                r#"<div class="ms-inline-conflict is-err"><span class="t-err fw-500">Local wording + upstream card changed</span>{btns}</div>"#
+                r#"<div class="ms-inline-conflict is-err"><span class="t-err fw-500">Local wording + canonical card changed</span>{btns}</div>"#
             )
         }
         CardSyncState::CleanUpdate => {
@@ -575,12 +575,12 @@ fn render_conflict_strip(
                 format!(
                     r#"<div class="ms-conflict-acts">
   <button type="button" class="ms-txt-act" data-ms-toggle-diff="{slot_esc}" data-ms-card-ref="{card_ref_esc}" title="Compare paper wording against the updated canonical card">Diff</button>
-  <button type="button" class="ms-txt-act warn" data-ms-accept-slot="{slot_esc}" title="Fast-forward this slot to the latest canonical card wording">Accept upstream</button>
+  <button type="button" class="ms-txt-act warn" data-ms-accept-slot="{slot_esc}" title="Fast-forward this slot to the latest canonical card wording">Accept card</button>
 </div>"#
                 )
             };
             format!(
-                r#"<div class="ms-inline-conflict is-warn"><span class="t-warn fw-500">Upstream {} updated</span>{btns}</div>"#,
+                r#"<div class="ms-inline-conflict is-warn"><span class="t-warn fw-500">Canonical card {} updated</span>{btns}</div>"#,
                 escape_html(&slot.diff_scope)
             )
         }

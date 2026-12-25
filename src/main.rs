@@ -90,7 +90,7 @@ enum Commands {
         #[arg(long, default_value = "main")]
         thread: String,
         /// Verification mode for the initial thread
-        #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+        #[arg(long, value_enum, default_value_t = ModeArg::Informal)]
         mode: ModeArg,
         /// Optional UI theme: default | balmer
         #[arg(long)]
@@ -115,7 +115,7 @@ enum Commands {
         slug: Option<String>,
         #[arg(long, default_value = "State the thread research question.")]
         question: String,
-        #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+        #[arg(long, value_enum, default_value_t = ModeArg::Informal)]
         mode: ModeArg,
         /// Optional declared foundation thread(s) to import into context (repeatable)
         #[arg(long = "import", alias = "uses")]
@@ -130,8 +130,10 @@ enum Commands {
     #[command(alias = "new-claim")]
     NewCard(crate::cli::cards::NewCardCliArgs),
     /// Migrate legacy `threads/<slug>/routes.toml` files into `DEAD` cards and `notes/scratch.md`
+    #[command(hide = true)]
     MigrateRoutes,
     /// Re-stamp legacy `.evidence/` receipts and backfill `.evidence/_excerpts/` receipts
+    #[command(hide = true)]
     MigrateHashes,
     /// Lock (or --unlock) a card's canonical statement hash inside CLI-owned `.evidence/`
     LockStatement {
@@ -419,6 +421,7 @@ enum Commands {
         clear: bool,
     },
     /// Manage per-thread route board and dead-end log (`routes.toml`)
+    #[command(hide = true)]
     Route {
         #[command(subcommand)]
         action: RouteAction,

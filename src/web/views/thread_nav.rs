@@ -48,8 +48,8 @@ pub(super) fn render_new_thread_popover(
       </label>
       <label>Verification mode
         <select name="mode">
+          <option value="informal" selected>informal (computational + referee)</option>
           <option value="hybrid">hybrid (Python/Sage + optional Lean 4)</option>
-          <option value="informal">informal (computational + referee)</option>
           <option value="formal">formal (Lean 4 required)</option>
         </select>
       </label>

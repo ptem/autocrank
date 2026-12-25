@@ -683,7 +683,7 @@ pub async fn commit_workspace_changes_checked(
     };
 
     if let Some(wave_id) = active_swarm_wave_id {
-        bail!("Cannot commit workspace changes while swarm wave `{wave_id}` is running.");
+        bail!("Cannot commit workspace changes while Cook run `{wave_id}` is running.");
     }
 
     let Some(git_dirs) = crate::git::resolve_git_dirs(ws_root) else {

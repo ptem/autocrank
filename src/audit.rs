@@ -288,6 +288,16 @@ pub struct AuditChecksSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditCardHashItem {
+    pub card: String,
+    pub kind: String,
+    pub lifecycle: String,
+    pub interface_hash: String,
+    pub merkle_hash: String,
+    pub statement_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
     pub schema_version: u32,
     pub project: String,
@@ -307,6 +317,8 @@ pub struct AuditReport {
     pub bare_sources: Vec<BareSourceAuditRow>,
     pub referee_scrutiny: RefereeScrutinySummary,
     pub checks_summary: AuditChecksSummary,
+    #[serde(default)]
+    pub cards: Vec<AuditCardHashItem>,
 }
 
 fn sanitize_audit_text(ws: &Workspace, raw: &str) -> String {
@@ -1773,6 +1785,23 @@ pub fn build_audit_report(
         short_math_root,
     );
 
+    let cards: Vec<AuditCardHashItem> = prereq_cards
+        .iter()
+        .filter_map(|key| {
+            let td = ws.threads.get(&key.thread)?;
+            let doc = td.claims.get(&key.card)?;
+            let st = eval.card(&key.thread, &key.card)?;
+            Some(AuditCardHashItem {
+                card: key.to_string(),
+                kind: doc.frontmatter.kind.label().to_string(),
+                lifecycle: doc.frontmatter.lifecycle.to_string(),
+                interface_hash: st.interface_hash.clone(),
+                merkle_hash: st.merkle_hash.clone(),
+                statement_hash: st.statement_hash.clone(),
+            })
+        })
+        .collect();
+
     Ok(AuditReport {
         schema_version: AUDIT_SCHEMA_VERSION,
         project: ws.config.name.clone(),
@@ -1791,6 +1820,7 @@ pub fn build_audit_report(
         bare_sources,
         referee_scrutiny,
         checks_summary,
+        cards,
     })
 }
 

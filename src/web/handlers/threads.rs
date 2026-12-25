@@ -338,7 +338,7 @@ pub async fn new_thread_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let mode = VerificationMode::parse(&form.mode).unwrap_or(VerificationMode::Hybrid);
+    let mode = VerificationMode::parse(&form.mode).unwrap_or(VerificationMode::Informal);
     let threads_dir = state.root.join("threads");
     let _ = fs::create_dir_all(&threads_dir);
     let slug = unique_slug_in(&threads_dir, &slugify(form.title.trim()), "");

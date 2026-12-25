@@ -455,7 +455,7 @@ pub async fn swarm_stream_handler(
     }
     let Some((history, rx_opt, is_done)) = state.swarm.subscribe_card_logs(&run_id, &thread, &card)
     else {
-        return (StatusCode::NOT_FOUND, "Swarm card stream not found").into_response();
+        return (StatusCode::NOT_FOUND, "Cook card stream not found").into_response();
     };
     super::jobs::stream_broadcast_logs(history, rx_opt, is_done, state.shutdown_rx())
 }

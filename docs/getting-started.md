@@ -73,8 +73,8 @@ You never need to re-run `autocrank init` on an existing workspace after upgradi
 
 Pass `--mode` to `init` or `new-thread` to set what a thread expects before calling a claim clean:
 
-- `informal`: computational checks (`python`, `sage`, `gp`, `sh`) plus blind referee review.
-- `hybrid` (default): informal proofs plus optional Lean 4 formal checks where they pay off.
+- `informal` (default): computational checks (`python`, `sage`, `gp`, `sh`) plus blind referee review.
+- `hybrid`: informal proofs plus optional Lean 4 formal checks where they pay off.
 - `formal`: Lean 4 formal proofs required.
 
 Workspace layout:
@@ -89,7 +89,8 @@ CLAUDE.md                            # pointer + slash-skill index for Claude Co
 .agents/skills/autocrank-*/SKILL.md  # identical skills for Antigravity and OpenAI Codex
 .agents/hooks.json                   # PostToolUse check + .evidence guard for Antigravity
 project.toml                         # runners, PDF compiler, default drivers/effort, optional theme
-conventions.toml                     # optional workspace-wide shared notation inherited by all threads
+conventions.toml                     # optional workspace-wide standing setup, [defaults], and shared notation (`expanded_tex` / `expanded_typst`)
+spools.toml                          # optional mounted read-only SQLite `.spool` reference packs
 .ledger/runs/                        # gitignored local token & run stats (`autocrank stats`)
 library/
   index.toml                         # papers, books, DOIs, and formal references catalog
@@ -100,18 +101,18 @@ library/
 manuscripts/<slug>/
   paper.toml                         # cross-thread manuscript outline, sections, slots, formatting
   paper.tex | paper.typ              # hash-fenced manuscript source
-  references.bib                     # auto-generated bibliography from cited Library sources
+  references.bib                     # auto-generated bibliography from cited Library sources and spools
   stash.toml                         # shelved card placements
   paper.pdf                          # local compiled PDF output
 threads/<thread>/
   thread.toml                        # title, research question, mode, status, exports/imports
-  conventions.toml                   # thread symbols/overrides, source_notation, KaTeX macros
+  conventions.toml                   # thread standing setup, [defaults], symbols/overrides, macros, expanded notation
   sources.toml                       # optional thread-local source overrides
   cards/                             # atomic cards (kind = claim | definition | example | dead_end)
   checks/                            # Python / Sage / Lean 4 scripts bound to cards
   formal/                            # optional Lean 4 files (hybrid and formal modes)
   notes/                             # Lab: scratch.md, explore-*.md trails, figures/, scripts/
-.evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
+.evidence/                           # CLI-owned JSON receipts, statement locks, and `_spools/` pin receipts (never edit by hand)
 ```
 
 `.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts, **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`. Per-repo machine overrides (`local.toml`, `drivers.toml`, and trusted command approvals) live outside the repository under `~/.config/autocrank/repos/<repo-key>/`.

@@ -493,7 +493,8 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     assert!(next_out.status.success());
     let next_json: serde_json::Value =
         serde_json::from_slice(&next_out.stdout).expect("valid next JSON");
-    let arr = next_json.as_array().unwrap();
+    assert!(next_json["signoff"].is_array());
+    let arr = next_json["frontier"].as_array().unwrap();
     assert_eq!(
         arr.len(),
         1,
@@ -526,7 +527,7 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
 
     let next_broken = run_ac(root, &["next", "--json"]);
     let arr2: serde_json::Value = serde_json::from_slice(&next_broken.stdout).unwrap();
-    assert_eq!(arr2[0]["reason"], "broken");
+    assert_eq!(arr2["frontier"][0]["reason"], "broken");
 
     // Non-TTY / agent shells must NOT be able to unlock or silently re-lock a broken statement lock
     let unlock_denied = run_ac(root, &["lock-statement", "t1", "base-lemma", "--unlock"]);
@@ -1236,11 +1237,23 @@ fn e2e_next_for_prereqs_priority_and_source_edit_cli() {
         String::from_utf8_lossy(&nxt.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&nxt.stdout).unwrap();
-    let arr = parsed.as_array().unwrap();
+    assert!(parsed["signoff"].is_array());
+    let arr = parsed["frontier"].as_array().unwrap();
     assert_eq!(arr.len(), 1, "expected only main/leaf in prereqs: {parsed}");
     assert_eq!(arr[0]["thread"], "main");
     assert_eq!(arr[0]["card"], "leaf");
     assert_eq!(arr[0]["priority"], "high");
+
+    let aud = run_ac(root, &["audit", "--json"]);
+    assert!(aud.status.success());
+    let aud_json: serde_json::Value = serde_json::from_slice(&aud.stdout).unwrap();
+    let aud_cards = aud_json["cards"].as_array().unwrap();
+    assert!(
+        aud_cards.iter().any(|c| {
+            c["card"] == "main/leaf" && c["interface_hash"].as_str().is_some_and(|h| h.len() == 64)
+        }),
+        "audit --json must expose per-card interface_hash: {aud_cards:?}"
+    );
 
     // 3. Record a referee receipt on `main/leaf`, then test `source edit` dependent-card guard
     let rc = run_ac(

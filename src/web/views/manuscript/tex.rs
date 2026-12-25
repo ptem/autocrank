@@ -115,7 +115,7 @@ pub(super) fn render_diff_fragment(
         } else {
             format!("In paper ({})", escape_html(&slot.paper_hash))
         };
-        let right_hd = format!("Upstream card ({})", escape_html(&slot.upstream_hash));
+        let right_hd = format!("Canonical card ({})", escape_html(&slot.upstream_hash));
         split_html.push_str(&format!(
             r#"<div class="ms-diff-hunk-lbl">## {sec_esc}</div><div class="ms-diff-split"><div class="ms-diff-col"><div class="ms-diff-col-hd">{left_hd}</div>{left_col}</div><div class="ms-diff-col"><div class="ms-diff-col-hd">{right_hd}</div>{right_col}</div></div>"#
         ));
@@ -128,7 +128,7 @@ pub(super) fn render_diff_fragment(
             "Local wording override in {src_file}. Card files under threads/ and Merkle hashes stay unchanged."
         )
     } else if slot.diff_scope.contains("Statement") {
-        "Statement changed upstream. Review adjacent prose after accepting.".to_string()
+        "Canonical card statement changed. Review adjacent prose after accepting.".to_string()
     } else {
         "Clean fast-forward inside fenced card block. Surrounding prose stays untouched."
             .to_string()
@@ -150,7 +150,7 @@ pub(super) fn render_diff_fragment(
             String::new()
         };
         format!(
-            r#"{merge_btn}<button type="button" class="btn ms-xs" data-ms-keep-local="{slot_esc}" title="Keep local paper wording and clear the upstream conflict">Keep local</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}" title="Overwrite local wording with the updated canonical card">Accept upstream</button>"#
+            r#"{merge_btn}<button type="button" class="btn ms-xs" data-ms-keep-local="{slot_esc}" title="Keep local paper wording and clear the card sync conflict">Keep local</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}" title="Overwrite local wording with the updated canonical card">Accept card</button>"#
         )
     };
 

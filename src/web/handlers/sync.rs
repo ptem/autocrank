@@ -233,7 +233,7 @@ pub async fn sync_run_handler(
     if state.swarm.snapshot().is_some_and(|s| s.active) {
         return (
             StatusCode::CONFLICT,
-            "Cannot run Sync while a Swarm wave is active; wait for it to finish or cancel it first.",
+            "Cannot run Sync while a Cook run is active; wait for it to finish or cancel it first.",
         )
             .into_response();
     }
@@ -486,7 +486,7 @@ pub async fn sync_resolve_handler(
     if state.swarm.snapshot().is_some_and(|s| s.active) {
         return (
             StatusCode::CONFLICT,
-            "Cannot resolve Sync conflicts while a Swarm wave is active; wait for it to finish or cancel it first.",
+            "Cannot resolve Sync conflicts while a Cook run is active; wait for it to finish or cancel it first.",
         )
             .into_response();
     }
@@ -539,7 +539,7 @@ pub async fn sync_abort_handler(
     if state.swarm.snapshot().is_some_and(|s| s.active) {
         return (
             StatusCode::CONFLICT,
-            "Cannot abort Sync while a Swarm wave is active; wait for it to finish or cancel it first.",
+            "Cannot abort Sync while a Cook run is active; wait for it to finish or cancel it first.",
         )
             .into_response();
     }

@@ -266,7 +266,7 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
         .get_ok("/manuscript/spectral-bounds/diff/t1/base-lemma?slot=t1%2Fbase-lemma%3Afull")
         .await;
     assert!(diff_html.contains("diff-view"));
-    assert!(diff_html.contains("Accept upstream"));
+    assert!(diff_html.contains("Accept card"));
 
     let r_sync_clean = app
         .post_json(

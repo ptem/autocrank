@@ -133,7 +133,7 @@ fn render_checks_pane(
         )
     };
     checks_html.push_str(&format!(
-        r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Upstream card sync</span>{accept_all_btn}</div>"#
+        r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Canonical card sync</span>{accept_all_btn}</div>"#
     ));
 
     let has_sync_or_order = !conflict_slots.is_empty()

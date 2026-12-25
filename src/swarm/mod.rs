@@ -410,10 +410,10 @@ impl SwarmManager {
             if c.phase == SwarmCardPhase::Queued {
                 c.phase = SwarmCardPhase::Cancelled;
                 c.summary = "Cancelled by server shutdown".into();
-                c.push_log("[swarm] cancelled by server shutdown.".into());
+                c.push_log("[cook] cancelled by server shutdown.".into());
                 c.close_log_stream_if_done();
             } else if c.phase.is_active() {
-                c.push_log("[swarm] server shutting down; halting worker...".into());
+                c.push_log("[cook] server shutting down; halting worker...".into());
             }
         }
     }
@@ -550,12 +550,12 @@ impl SwarmManager {
                 c.phase = SwarmCardPhase::Cancelled;
                 c.summary = format!("Halted: {short_reason}");
                 c.push_log(format!(
-                    "[swarm] wave halted after provider error: {short_reason}"
+                    "[cook] run halted after provider error: {short_reason}"
                 ));
                 c.close_log_stream_if_done();
             } else if c.phase.is_active() {
                 c.push_log(format!(
-                    "[swarm] halting wave after provider error: {short_reason}"
+                    "[cook] halting run after provider error: {short_reason}"
                 ));
             }
         }
@@ -570,10 +570,10 @@ impl SwarmManager {
         let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref run) = *guard {
             if run.active {
-                bail!("Cannot dismiss an active swarm wave; cancel it first.");
+                bail!("Cannot dismiss an active Cook run; cancel it first.");
             }
             if run.any_op_in_progress() {
-                bail!("Cannot dismiss swarm wave while a card action is in progress.");
+                bail!("Cannot dismiss Cook run while a card action is in progress.");
             }
         }
         *guard = None;
@@ -605,9 +605,9 @@ impl SwarmManager {
         let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
         let run = guard
             .as_mut()
-            .ok_or_else(|| anyhow!("No active swarm run"))?;
+            .ok_or_else(|| anyhow!("No active Cook run"))?;
         if run.id != run_id {
-            bail!("Swarm run `{run_id}` is not the current wave");
+            bail!("Cook run `{run_id}` is not the current run");
         }
         run.cancelled = true;
         let _ = run.cancel_tx.send(true);
@@ -615,11 +615,11 @@ impl SwarmManager {
             if c.phase == SwarmCardPhase::Queued {
                 c.phase = SwarmCardPhase::Cancelled;
                 c.summary = "Cancelled before start".into();
-                c.push_log("[swarm] cancelled before start.".into());
+                c.push_log("[cook] cancelled before start.".into());
                 c.close_log_stream_if_done();
             } else if c.phase.is_active() {
                 c.push_log(
-                    "[swarm] cancellation requested; halting at next safe boundary...".into(),
+                    "[cook] cancellation requested; halting at next safe boundary...".into(),
                 );
             }
         }
@@ -903,7 +903,7 @@ impl SwarmManager {
                 c.phase = SwarmCardPhase::Failed;
                 c.summary = format!("Unauthorized .evidence/ tampering: {reason_summary}");
                 c.push_log(
-                    "[swarm] HALT: unauthorized `.evidence/` tampering detected; landing refused:"
+                    "[cook] HALT: unauthorized `.evidence/` tampering detected; landing refused:"
                         .into(),
                 );
                 for r in &tamper_findings {
@@ -931,14 +931,14 @@ impl SwarmManager {
                 c.review_diff = drift.diff.clone();
                 c.summary = format!("Review required: {reason_summary}");
                 c.push_log(
-                    "[swarm] card passed referee, but auto-land was blocked for human review:"
+                    "[cook] card passed referee, but auto-land was blocked for human review:"
                         .into(),
                 );
                 for r in &drift.reasons {
                     c.push_log(format!("  - {r}"));
                 }
                 c.push_log(format!(
-                    "[swarm] inspect diff and click Land or Discard on branch `{}`.",
+                    "[cook] inspect diff and click Land or Discard on branch `{}`.",
                     outcome.branch
                 ));
             });
@@ -949,7 +949,7 @@ impl SwarmManager {
             c.phase = SwarmCardPhase::Passed;
             if c.open_upstream_deps.is_empty() {
                 c.summary = outcome.summary.clone();
-                c.push_log("[swarm] card passed referee.".into());
+                c.push_log("[cook] card passed referee.".into());
             } else {
                 let up_list = c.open_upstream_deps.join(", ");
                 c.summary = format!(
@@ -957,7 +957,7 @@ impl SwarmManager {
                     outcome.summary
                 );
                 c.push_log(format!(
-                    "[swarm] card passed referee (remains DEPS until upstream settles: {up_list})."
+                    "[cook] card passed referee (remains DEPS until upstream settles: {up_list})."
                 ));
             }
         });
@@ -993,7 +993,7 @@ impl SwarmManager {
                                 c.open_upstream_deps.join(", ")
                             )
                         };
-                        c.push_log(format!("[swarm] landed cleanly: {}", c.summary));
+                        c.push_log(format!("[cook] landed cleanly: {}", c.summary));
                     });
                 }
                 Ok(LandResult::Conflict(reason)) => {
@@ -1001,7 +1001,7 @@ impl SwarmManager {
                         c.phase = SwarmCardPhase::Conflict;
                         c.summary = reason.clone();
                         c.push_log(format!(
-                            "[swarm] auto-land skipped (branch preserved): {reason}"
+                            "[cook] auto-land skipped (branch preserved): {reason}"
                         ));
                     });
                 }
@@ -1009,7 +1009,7 @@ impl SwarmManager {
                     self.update_card(&task.run_id, &task.thread, &task.card, |c| {
                         c.phase = SwarmCardPhase::Conflict;
                         c.summary = format!("Land error: {e}");
-                        c.push_log(format!("[swarm] land error: {e:#}"));
+                        c.push_log(format!("[cook] land error: {e:#}"));
                     });
                 }
             }
@@ -1025,7 +1025,7 @@ impl SwarmManager {
                 if c.phase == SwarmCardPhase::Queued {
                     c.phase = SwarmCardPhase::Cancelled;
                     c.summary = "Cancelled".into();
-                    c.push_log("[swarm] cancelled before launch.".into());
+                    c.push_log("[cook] cancelled before launch.".into());
                 }
             });
             return;
@@ -1047,7 +1047,7 @@ impl SwarmManager {
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         mgr_log.update_card(&rid_log, &th_log, &cd_log, |c| {
-                            c.push_log(format!("[swarm] ... skipped {skipped} log line(s) ..."));
+                            c.push_log(format!("[cook] ... skipped {skipped} log line(s) ..."));
                         });
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -1145,7 +1145,7 @@ impl SwarmManager {
                             c.worktree = None;
                         }
                         c.summary = "Cancelled".into();
-                        c.push_log("[swarm] cancelled.".into());
+                        c.push_log("[cook] cancelled.".into());
                     });
                 } else if outcome.final_phase == CookPhase::Passed {
                     self.handle_passed_wave_card(&task, &outcome, cancelled_now)
@@ -1155,7 +1155,7 @@ impl SwarmManager {
                         c.phase = SwarmCardPhase::Falsified;
                         c.summary = outcome.summary.clone();
                         c.push_log(format!(
-                            "[swarm] falsified (branch `{}` preserved): {}",
+                            "[cook] falsified (branch `{}` preserved): {}",
                             outcome.branch, outcome.summary
                         ));
                     });
@@ -1168,7 +1168,7 @@ impl SwarmManager {
                             outcome.summary.clone()
                         };
                         c.push_log(format!(
-                            "[swarm] referee abstained (branch `{}` preserved; click Land to pull edits for human review): {}",
+                            "[cook] referee abstained (branch `{}` preserved; click Land to pull edits for human review): {}",
                             outcome.branch, c.summary
                         ));
                     });
@@ -1181,7 +1181,7 @@ impl SwarmManager {
                             outcome.summary.clone()
                         };
                         c.push_log(format!(
-                            "[swarm] stopped before referee completed (branch `{}` preserved): {}",
+                            "[cook] stopped before referee completed (branch `{}` preserved): {}",
                             outcome.branch, c.summary
                         ));
                     });
@@ -1194,7 +1194,7 @@ impl SwarmManager {
                             outcome.summary.clone()
                         };
                         c.push_log(format!(
-                            "[swarm] stopped with gap (branch `{}` preserved): {}",
+                            "[cook] stopped with gap (branch `{}` preserved): {}",
                             outcome.branch, c.summary
                         ));
                     });
@@ -1222,7 +1222,7 @@ impl SwarmManager {
                             c.worktree = None;
                         }
                         c.summary = classified.short_line.clone();
-                        c.push_log(format!("[swarm] [error] {err_raw}"));
+                        c.push_log(format!("[cook] [error] {err_raw}"));
                     });
                     if classified.kind.is_provider_wide() {
                         self.record_provider_cooldown(
@@ -1250,7 +1250,7 @@ impl SwarmManager {
                             c.worktree = None;
                         }
                         c.summary = concise;
-                        c.push_log(format!("[swarm] [error] {err_raw}"));
+                        c.push_log(format!("[cook] [error] {err_raw}"));
                     });
                 }
             }
@@ -1284,15 +1284,15 @@ impl SwarmManager {
         let initial_snap = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             if *self.shutdown_rx.borrow() {
-                bail!("Server is shutting down; cannot start a new swarm wave.");
+                bail!("Server is shutting down; cannot start a new Cook run.");
             }
             if let Some(ref existing) = *guard {
                 if existing.active {
-                    bail!("A swarm wave (`{}`) is already running.", existing.id);
+                    bail!("A Cook run (`{}`) is already running.", existing.id);
                 }
                 if existing.any_op_in_progress() {
                     bail!(
-                        "A card action is still running on swarm wave `{}`.",
+                        "A card action is still running on Cook run `{}`.",
                         existing.id
                     );
                 }
@@ -1325,7 +1325,7 @@ impl SwarmManager {
                         review_diff: None,
                         open_upstream_deps: t.open_upstream_deps.clone(),
                         logs: vec![format!(
-                            "[swarm] queued `{}/{}` in wave `{run_id}`",
+                            "[cook] queued `{}/{}` in run `{run_id}`",
                             t.thread, t.card
                         )],
                         log_tx: Some(log_tx),
@@ -1390,7 +1390,7 @@ impl SwarmManager {
                     mgr.update_card(&run_id_bg, &thread, &card, |c| {
                         c.phase = SwarmCardPhase::Failed;
                         c.summary = "Worker task panicked".into();
-                        c.push_log(format!("[swarm] [error] {panic_msg}"));
+                        c.push_log(format!("[cook] [error] {panic_msg}"));
                     });
                 }
             }
@@ -1441,18 +1441,16 @@ impl SwarmManager {
         } = overrides;
         let (branch, worktree, base_sha, wave_drv, wave_model, wave_eff) = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            let run = guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("No swarm wave found"))?;
+            let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
             if run.id != run_id {
-                bail!("Swarm wave `{run_id}` not found");
+                bail!("Cook run `{run_id}` not found");
             }
             let wave_drv = run.referee_driver.clone();
             let wave_model = run.referee_model.clone();
             let wave_eff = run.referee_effort;
             let c = run
                 .find_card_mut(thread, card)
-                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
+                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in Cook run"))?;
             if c.phase != SwarmCardPhase::ReviewRequired {
                 bail!(
                     "Card `{thread}/{card}` is not paused in ReviewRequired (phase={:?})",
@@ -1496,7 +1494,7 @@ impl SwarmManager {
         .await?;
         if !head_out.success() {
             bail!(
-                "held swarm branch `{branch}` no longer exists: {}",
+                "held Cook branch `{branch}` no longer exists: {}",
                 head_out.stderr.trim()
             );
         }
@@ -1647,7 +1645,7 @@ impl SwarmManager {
         drop(_reset_guard);
 
         self.snapshot()
-            .ok_or_else(|| anyhow!("Swarm wave disappeared"))
+            .ok_or_else(|| anyhow!("Cook run disappeared"))
     }
 
     pub async fn land_card(
@@ -1661,15 +1659,13 @@ impl SwarmManager {
     ) -> Result<SwarmRunSnapshot> {
         let (branch, worktree, cached_fidelity, prev_phase) = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            let run = guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("No swarm wave found"))?;
+            let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
             if run.id != run_id {
-                bail!("Swarm wave `{run_id}` not found");
+                bail!("Cook run `{run_id}` not found");
             }
             let c = run
                 .find_card_mut(thread, card)
-                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
+                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in Cook run"))?;
             if c.phase.is_active() {
                 bail!("Card `{thread}/{card}` is still running");
             }
@@ -1756,7 +1752,7 @@ impl SwarmManager {
                     } else {
                         msg.clone()
                     };
-                    c.push_log(format!("[swarm] landed: {}", c.summary));
+                    c.push_log(format!("[cook] landed: {}", c.summary));
                 });
 
                 if let Ok(ws_post) = Workspace::load(ws_root)
@@ -1780,7 +1776,7 @@ impl SwarmManager {
                             pre_sh,
                             post_sh,
                             StatementAction::AcceptedRevision,
-                            format!("Swarm branch `{branch}` landed after review"),
+                            format!("Cook branch `{branch}` landed after review"),
                             fid_for_accept,
                             format!("Record accepted statement revision for {thread}/{card}"),
                         ))
@@ -1794,7 +1790,7 @@ impl SwarmManager {
                                 post_sh,
                                 StatementAction::FidelityCheck,
                                 format!(
-                                    "[swarm branch `{branch}` via {}] {}",
+                                    "[cook branch `{branch}` via {}] {}",
                                     fid.driver, fid.summary
                                 ),
                                 Some(fid.verdict.clone()),
@@ -1822,7 +1818,7 @@ impl SwarmManager {
                     {
                         self.update_card(run_id, thread, card, |c| {
                             c.push_log(format!(
-                                "[swarm] [warn] branch landed on main, but recording statement history failed: {e}"
+                                "[cook] [warn] branch landed on main, but recording statement history failed: {e}"
                             ));
                         });
                         bail!(
@@ -1835,14 +1831,14 @@ impl SwarmManager {
                 self.update_card(run_id, thread, card, |c| {
                     c.phase = SwarmCardPhase::Conflict;
                     c.summary = reason.clone();
-                    c.push_log(format!("[swarm] cannot land yet: {reason}"));
+                    c.push_log(format!("[cook] cannot land yet: {reason}"));
                 });
                 bail!("{reason}");
             }
         }
         drop(op_guard);
         self.snapshot()
-            .ok_or_else(|| anyhow!("Swarm wave disappeared"))
+            .ok_or_else(|| anyhow!("Cook run disappeared"))
     }
 
     pub async fn discard_card(
@@ -1855,15 +1851,13 @@ impl SwarmManager {
     ) -> Result<SwarmRunSnapshot> {
         let (branch, worktree) = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            let run = guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("No swarm wave found"))?;
+            let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
             if run.id != run_id {
-                bail!("Swarm wave `{run_id}` not found");
+                bail!("Cook run `{run_id}` not found");
             }
             let c = run
                 .find_card_mut(thread, card)
-                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
+                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in Cook run"))?;
             if c.phase.is_active() {
                 bail!("Card `{thread}/{card}` is still running");
             }
@@ -1885,11 +1879,11 @@ impl SwarmManager {
             c.branch = None;
             c.worktree = None;
             c.summary = "Branch discarded".into();
-            c.push_log("[swarm] worktree and branch discarded.".into());
+            c.push_log("[cook] worktree and branch discarded.".into());
         });
         drop(op_guard);
         self.snapshot()
-            .ok_or_else(|| anyhow!("Swarm wave disappeared"))
+            .ok_or_else(|| anyhow!("Cook run disappeared"))
     }
 
     fn update_card<F: FnOnce(&mut SwarmCardRuntime)>(

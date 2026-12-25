@@ -17,9 +17,10 @@ Stay read-only during orientation unless the user asks for an edit.
 2. Run `autocrank check`, `autocrank context` (workspace-wide multi-thread map) or `autocrank thread list`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem and its prerequisites), and `autocrank status` from the repository root.
    `autocrank next` surfaces unblocked frontier cards ordered by urgency and effective priority (`autocrank card set-priority <thread> <card> high|normal|low`) as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
 3. For the active thread (or a specific card), run `autocrank context <thread> [card]` (or `autocrank context <thread>/<card>`)
-   instead of reading every card file by hand. When looking up prior literature notes, theorems, or mounted `.spool` packs,
-   use `autocrank search "<query>" [--spool <mount>]` (or `autocrank source search "<query>"` for unpacked `.tex`/PDF caches),
-   `autocrank spool list`, and `autocrank show @<mount>/<id> [--proof] [--deps]`.
+   instead of reading every card file by hand. Check ambient `standing_assumptions` and `[defaults]` via `autocrank convention list <thread>`.
+   When looking up prior literature notes, theorems, or mounted `.spool` packs, use `autocrank search "<query>" [--spool <mount>]`
+   (or `autocrank source search "<query>"` for unpacked `.tex`/PDF caches), `autocrank spool list`,
+   `autocrank show @<mount>/<id> [--proof] [--deps]`, and `autocrank neighbors @<mount>/<id>`.
 4. Check logged `dead_end` cards, `threads/<thread>/notes/charter.md` (if present), and any open `?` questions or exploration/triage notes under `threads/<thread>/notes/`.
 5. Report concisely:
    - Current verification state of active cards and any blockers or flags.
@@ -42,7 +43,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
 
 ## Choose the right depth first
 
-- **Mounted `.spool` packs:** If a reference corpus (such as the Stacks Project) or settled thread is already packaged as a `.spool` file, mount it via `autocrank spool add <file-or-url>` and cite `@<mount>/<id>` directly instead of duplicating individual statements into `library/excerpts/`. Use `autocrank spool import` + `autocrank spool lint --strict` when converting an entire external corpus.
+- **Mounted `.spool` packs:** If a reference corpus (such as the Stacks Project) or settled thread is already packaged as a `.spool` file, mount it via `autocrank spool add <file-or-url>` (inspect cached packs with `autocrank spool store list` and `autocrank spool inspect <file>`) and cite `@<mount>/<id>` directly instead of duplicating individual statements into `library/excerpts/`. Use `autocrank spool import` + `autocrank spool lint --strict` when converting an entire external corpus.
 - **Skim / triage only:** Register the source, capture a short relevance summary or reading map in `--note` or `threads/<thread>/notes/scratch.md` (and optionally attach a Markdown transcript), then stop. Do not create excerpts or cards for material nothing cites yet.
 - **Adopted reference (cited by active research):** Register the source, map shared symbols into root `conventions.toml`, and pin **only load-bearing theorems and standing assumptions** as `SRC` excerpts.
 
@@ -65,14 +66,16 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
    - For born-digital PDFs without arXiv `.tex`, render target pages with `autocrank source render-page <slug> <pages> --dpi 180` and read the PNGs visually.
    - For handwritten or dense scans, use a quick two-pass read: skim batches of 8 to 10 pages at `--dpi 140` to build a page outline and handwriting glossary in `notes/scratch.md`, then re-render target pages at `--dpi 250` to `300`. Never guess illegible symbols silently; mark every unclear glyph inline as `[? <slug> p. N: unclear whether X or Y]`.
 3. **Map shared notation & ambient setups:**
-   - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` mapping source symbols to workspace symbols:
-     `autocrank convention add --shared <key> --symbol '$...$' --def '...' --source-notation '<source symbol and section>'`
+   - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` mapping source symbols to workspace symbols, plus `--expanded-tex` / `--expanded-typst` when shorthand macros need a full semantic expansion:
+     `autocrank convention add --shared <key> --symbol '$...$' --def '...' --source-notation '<source symbol and section>' [--expanded-tex '<full TeX>'] [--expanded-typst '<full Typst>']`
+   - Capture source-wide standing hypotheses and convention defaults (inspect canonical keys via `autocrank convention vocab`):
+     `autocrank convention set-assumptions --source <slug> --text '...'` and `autocrank convention set-default --source <slug> <key>=<value>`
    - Only if the source introduces a multi-paragraph ambient construction needed across cards, create a `DEF` card:
      `autocrank new-card <thread> "<clean prose title>" --kind definition`
    - Keep formulas KaTeX-safe (`\begin{CD}...\end{CD}` or explicit arrow equations rather than raw `tikz-cd` inside cards/excerpts).
 4. **Capture selective verbatim `SRC` excerpts (`library/excerpts/<slug>/*.md`):**
    - Pin only standing assumptions and statements that cards will actually cite (do not mirror whole chapters into `SRC` excerpts).
-   - Always pass `--stdin` with a single-quoted heredoc so TeX backslashes are preserved, use `--locator` for non-page references (`"§II.5, p. 112"`, `"Tag 004Z"`, `"Slide 4"`, `"Prop. 4.1.2"`) or `--pages` for plain page ranges, and pass `--ocr` on scanned sources:
+   - Always pass `--stdin` with a single-quoted heredoc so TeX backslashes are preserved, use `--locator` for non-page references (`"§II.5, p. 112"`, `"Tag 004Z"`, `"Slide 4"`, `"Prop. 4.1.2"`) or `--pages` for plain page ranges, optionally attach excerpt-local `--standing-assumptions` / `--default <k=v>` (hashed into the verification receipt; keeps the excerpt `draft` until human sign-off), and pass `--ocr` on scanned sources:
      ```bash
      autocrank source add-excerpt <slug> "<Theorem/Prop title>" --locator "§II.5, p. 112" --context "<standing-notation-slug>" --conv "<shared-key>" --stdin <<'EOF'
      Exact verbatim statement from the source.
@@ -121,12 +124,14 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
    - Register via `autocrank source add` (arXiv, DOI, `.bib`, `--kind book|notes`, `stacks:`/`kerodon:`/`mathlib:`, or local PDF with `--scanned` for scans/handwriting).
    - For non-PDF material (slides, `.docx`, images, talks), convert to PDF (`autocrank source attach <slug> <file.pdf> [--scanned]`) or attach an anchored Markdown transcript (`autocrank source attach-transcript <slug> <transcript.md>`).
    - For PDFs without arXiv `.tex`, render pages to PNG (`autocrank source render-page <slug> <range> --dpi 180`, or `--dpi 140` coarse map followed by `--dpi 250` to `300` for handwritten/cramped math) and inspect visually. Never trust `pdftotext` alone, never guess illegible handwriting silently (`[? <slug> p. N: unclear whether X or Y]`), and never edit `provenance` in `library/index.toml`.
-2. **Build the shared notation map (`conventions.toml`):**
-   - Put cross-thread symbols in workspace-root `conventions.toml` (`autocrank convention add --shared ... --source-notation '...'`);
+2. **Build the shared notation map and ambient setup (`conventions.toml`):**
+   - Put cross-thread symbols in workspace-root `conventions.toml` (`autocrank convention add --shared ... --source-notation '...' [--expanded-tex '<full TeX>'] [--expanded-typst '<full Typst>']`);
      put audit-local notation in `threads/<audit-thread>/conventions.toml`.
+   - Record thread-wide or source-wide standing hypotheses and `[defaults]` (`autocrank convention vocab`, `set-assumptions`, `set-default`) instead of repeating boilerplate hypotheses across every card.
    - Keep definitions crisp and KaTeX-safe (avoid brace-less superscripts like `\,^{(x)}`; use `\,{}^{(x)}`, and use `\begin{CD}...\end{CD}` or explicit arrow equations rather than raw `tikz-cd` inside cards).
-3. **Capture selective verbatim `SRC` excerpts:**
-   - Pin standing assumptions, black-box results cited without proof, and audited statements verbatim via `--stdin` single-quoted heredoc with `--locator` (or `--pages`) and `--ocr` on scanned PDFs:
+3. **Capture selective verbatim `SRC` excerpts (or cite mounted `.spool` packs):**
+   - When the source or a cited dependency already lives in a mounted `.spool` pack, query it via `autocrank search "<q>" --spool <mount>`, `show @<mount>/<id>`, and `neighbors @<mount>/<id>`, cite `@<mount>/<id>` via `autocrank link --auto @<mount>/<id>` (or `link --sync-body`), or copy an item for local proof reconstruction with `autocrank card adopt <thread> @<mount>/<id> [--rewire]`.
+   - Pin standing assumptions, black-box results cited without proof, and audited statements verbatim via `--stdin` single-quoted heredoc with `--locator` (or `--pages`), optional `--standing-assumptions` / `--default <k=v>`, and `--ocr` on scanned PDFs:
      ```bash
      autocrank source add-excerpt <slug> "<Section & lemma title>" --locator "§3.2, pp. 77-83" --context "<prereq-slug>" --conv "<shared-key>" --stdin <<'EOF'
      ...
@@ -178,7 +183,7 @@ To audit an existing report, card set, or external draft directly, use `/autocra
 
 ## Steps
 
-0. **Shell check and orient:** Use `direnv exec .` or `nix develop --command` if `flake.nix` + `nix` are present and tools are not on `PATH` (otherwise run natively). Run `autocrank context <thread>`, inspect `library/` baselines and logged `DEAD` cards, and read `threads/<thread>/notes/charter.md` if present.
+0. **Shell check and orient:** Use `direnv exec .` or `nix develop --command` if `flake.nix` + `nix` are present and tools are not on `PATH` (otherwise run natively). Run `autocrank context <thread>` and `autocrank convention list <thread>` (checking ambient `standing_assumptions`, `[defaults]`, and `expanded_tex`), inspect `library/` baselines, mounted `.spool` packs (`autocrank search`, `show @<mount>/<id>`, `neighbors @<mount>/<id>`), and logged `DEAD` cards, and read `threads/<thread>/notes/charter.md` if present.
 1. **Optional charter calibration:**
    - Trigger ONLY if `threads/<thread>/notes/charter.md` does not exist (or the user asks to recalibrate) and the direction or taste bar is open. Skip immediately if the user gave a clear brief or says "just run it."
    - Use the harness's native interactive question tool if available (otherwise plain text Q&A) for 1 to 2 tight batches (3 to 5 questions total), proposing concrete defaults inferred from `library/` so the user can accept or override quickly:
@@ -274,7 +279,7 @@ When triaging existing `threads/<thread>/cards/` inside an `autocrank` repositor
      - *Headline inflation:* claims "Main Theorem" status for a small observation, numeric table, or short corollary lacking a genuine mechanism.
 3. **Stage 3: Invariant fingerprinting and multi-dialect prior-art fan-out (`S / A / B / C`, survivors only):**
    - **Compute language-independent fingerprints** via script (raw integer sequences, coefficient triangles, $q$-expansions, small-$n$ counts, canonical invariants, normalized algebraic skeletons with standard variable names, and boundary specializations).
-   - **Check invariant and formula databases first** as appropriate to the field: OEIS, LMFDB, FindStat, zbMATH / Approach0 formula search, arXiv TeX search, Stacks Project, Kerodon, Mathlib, or Graded Ring Database. Separate "the sequence/object exists in a database" from "this specific realization, bijection, or obstruction is known."
+   - **Check mounted `.spool` packs and invariant/formula databases first** as appropriate to the field: run `autocrank search "<q>" [--spool <mount>]`, `show @<mount>/<id>`, and `neighbors @<mount>/<id>` against mounted `.spool` corpora (such as Stacks or theorem-search), check workspace `standing_assumptions`/`[defaults]` and `expanded_tex` so hidden hypotheses are not missed, and query OEIS, LMFDB, FindStat, zbMATH / Approach0 formula search, arXiv TeX search, Stacks Project, Kerodon, Mathlib, or Graded Ring Database. Separate "the sequence/object exists in a database" from "this specific realization, bijection, or obstruction is known."
    - **Multi-dialect terminology fan-out:** List 3 to 5 neighboring subfields studying the same object under different names, translate surviving claims into each field's native vocabulary, and run **separate, single-dialect searches** (in parallel subagents clustered by topic when supported). Never rely on mixed-dialect queries.
    - **Anchor citation and monograph check:** On the 3 to 5 closest anchor papers, inspect bibliographies, "Note added in proof" remarks, forward citations (OpenAlex, Semantic Scholar, zbMATH, MathSciNet), and canonical monographs or textbook exercises.
 4. **Stage 4: Readable triage report, minimal visuals, and stopping line:**
@@ -312,12 +317,13 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
 2. Choose the strongest isolated execution path:
    - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a separate or cross-family
      driver is available (e.g. `claude-code`, `codex-cli`, `gemini-cli`), run
-     `autocrank referee run <thread> <claim> --driver <driver>` (this spawns a fresh zero-history subprocess).
+     `autocrank referee run <thread> <claim> --driver <driver> [--no-eval]` (spawns a fresh zero-history subprocess with optional sandboxed Python/Sage scratchpad evaluation via `autocrank-eval`).
    - **Harness-native (Claude Code / OpenAI Codex / Antigravity without separate CLI):**
      a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and uncited `dead_end` cards,
         tags every auditable line with section anchors `[S:N]`, `[P:N]`, `[PF:N]`, `[DEP:N]`,
-        `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`, and inlines bound check scripts plus cross-thread
-        upstream conventions and excerpt locators):
+        `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`, and inlines bound check scripts, ambient
+        `standing_assumptions` and `[defaults]`, `expanded_tex` definitions, cross-thread upstream
+        conventions, excerpt locators, and cited `@<mount>/<id>` spool statements/scopes):
         `autocrank prompt referee <thread> <card>`
      b. Spawn a **fresh, zero-history, read-only subagent** and paste the ENTIRE prompt packet inline
         into the subagent's initial prompt. Explicitly forbid tool calls: tell the subagent that all
@@ -368,9 +374,10 @@ Use this skill to structure, draft, refine, and audit a workspace manuscript und
    - Run `autocrank manuscript inspect <slug> [--json]` to read sections, prose IDs, slot IDs, sync states, `backing` helpers, per-slot fidelity/proof audit states, missing or out-of-order dependencies, and offline precheck findings.
 3. **Adapt prose and card slots surgically:**
    - Update paper title, authors, or fenced abstract via `autocrank manuscript meta <slug> [--title ...] [--author ...] [--abstract-stdin | --no-abstract]`.
-   - Write narrative or standing-assumption prose via `autocrank manuscript set-prose <slug> <prose-id> --stdin` (pass `--setup true` on standing-assumption blocks so downstream Statement Fidelity hashes include them while normal narrative edits never invalidate receipts).
+   - Write narrative or standing-assumption prose via `autocrank manuscript set-prose <slug> <prose-id> --stdin` (pass `--setup true` on standing-assumption blocks so downstream Statement Fidelity hashes include them alongside thread/source `standing_assumptions` and `[defaults]` while normal narrative edits never invalidate receipts).
+   - Cited `@<mount>/<id>` spool items auto-emit BibTeX entries into `references.bib`, and `expanded_tex` / `expanded_typst` conventions drive expanded notation mode when configured on the manuscript.
    - Adapt a card slot's presentation or local wording via `autocrank manuscript set-slot <slug> <slot> [--env ...] [--display-title ... | --hide-title] [--add-backing <t>/<c>] [--statement-file ...] [--proof-file ...]` (`backing` helpers stay reference-only by default; pass `--splice-backing` only when explicitly folding helper proofs inline).
-   - Reconcile upstream card edits via `autocrank manuscript sync <slug> [--accept-clean | --accept <slot> | --keep-local <slot> | --check]`.
+   - Reconcile canonical card edits via `autocrank manuscript sync <slug> [--accept-clean | --accept <slot> | --keep-local <slot> | --check]`.
 4. **Audit modified slots independently (blind context only):**
    - Verbatim `Synced` slots need zero slot audits.
    - For locally edited slots, run Statement Fidelity and Proof Audit independently:

@@ -58,8 +58,15 @@ pub(crate) fn run_next_command(
     };
     let ws_eval = evaluate_workspace(&ws);
     let frontier = compute_next_frontier_for(&ws, &ws_eval, thread.as_deref(), for_target.as_ref());
+    let signoff = compute_signoff_queue_for(&ws, &ws_eval, thread.as_deref(), for_target.as_ref());
     if json {
-        println!("{}", serde_json::to_string_pretty(&frontier)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "frontier": frontier,
+                "signoff": signoff,
+            }))?
+        );
         return Ok(());
     }
     if frontier.is_empty() {
@@ -105,7 +112,6 @@ pub(crate) fn run_next_command(
             println!("     -> {}", item.suggested_action);
         }
     }
-    let signoff = compute_signoff_queue_for(&ws, &ws_eval, thread.as_deref(), for_target.as_ref());
     if !signoff.is_empty() {
         println!(
             "\n== Human sign-off queue ({} root card(s)) ==",
