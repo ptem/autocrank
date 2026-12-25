@@ -53,6 +53,9 @@ pub(crate) enum RefereeAction {
         /// Disable sandboxed Python/Sage scratchpad execution for this referee run
         #[arg(long)]
         no_eval: bool,
+        /// Emit structured JSON output to stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Opt-in blind statement-fidelity check comparing current statement against git history or audited excerpt
     Fidelity {
@@ -73,6 +76,9 @@ pub(crate) enum RefereeAction {
         /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
         #[arg(long)]
         effort: Option<String>,
+        /// Emit structured JSON output to stdout (includes full unclipped notes)
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -206,6 +212,7 @@ pub(crate) async fn run_referee_command(
             effort,
             skip_prechecks,
             no_eval,
+            json,
         } => {
             run_referee_run_action(RefereeRunCliArgs {
                 cli_root,
@@ -216,6 +223,7 @@ pub(crate) async fn run_referee_command(
                 effort,
                 skip_prechecks,
                 no_eval,
+                json,
             })
             .await?;
         }
@@ -227,6 +235,7 @@ pub(crate) async fn run_referee_command(
             driver,
             model,
             effort,
+            json,
         } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
@@ -266,17 +275,40 @@ pub(crate) async fn run_referee_command(
             else {
                 bail!("fidelity check cancelled");
             };
-            for w in &out.invocation.warnings {
-                eprintln!("[warn] {w}");
+            if json {
+                let payload = serde_json::json!({
+                    "thread": thread,
+                    "card": claim,
+                    "baseline": out.baseline.label,
+                    "from_statement_hash": out.baseline.from_statement_hash,
+                    "to_statement_hash": out.baseline.to_statement_hash,
+                    "verdict": out.verdict.as_upper(),
+                    "summary": out.summary,
+                    "notes": out.notes,
+                    "driver": driver_name,
+                    "model": out.invocation.model,
+                    "effort": eff_level.as_str(),
+                    "harness": out.invocation.harness,
+                    "wall_ms": out.invocation.wall_ms,
+                    "requests": out.invocation.requests,
+                    "policy_flags": out.invocation.policy_flags,
+                    "warnings": out.invocation.warnings,
+                    "truncated_excerpts": out.baseline.truncated_excerpts,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                for w in &out.invocation.warnings {
+                    eprintln!("[warn] {w}");
+                }
+                let from_short = &out.baseline.from_statement_hash
+                    [..7.min(out.baseline.from_statement_hash.len())];
+                let to_short =
+                    &out.baseline.to_statement_hash[..7.min(out.baseline.to_statement_hash.len())];
+                println!(
+                    "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
+                    out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
+                );
             }
-            let from_short =
-                &out.baseline.from_statement_hash[..7.min(out.baseline.from_statement_hash.len())];
-            let to_short =
-                &out.baseline.to_statement_hash[..7.min(out.baseline.to_statement_hash.len())];
-            println!(
-                "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
-                out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
-            );
         }
     }
     Ok(())
@@ -291,6 +323,58 @@ struct RefereeRunCliArgs {
     effort: Option<String>,
     skip_prechecks: bool,
     no_eval: bool,
+    json: bool,
+}
+
+fn format_precheck_findings_json(
+    findings: &[crate::prechecks::PrecheckFinding],
+) -> Vec<serde_json::Value> {
+    findings
+        .iter()
+        .map(|f| serde_json::json!({ "code": f.code, "message": f.message }))
+        .collect()
+}
+
+fn print_referee_run_json(
+    thread: &str,
+    claim: &str,
+    driver_name: &str,
+    eff_level: crate::model::EffortLevel,
+    precheck: &crate::prechecks::PrecheckReport,
+    out: &crate::referee::RefereePassOutcome,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "blocked_by_precheck": false,
+        "thread": thread,
+        "claim": claim,
+        "claim_hash": out.snapshot.claim_hash,
+        "short_hash": out.snapshot.short_hash,
+        "verdict": out.verdict.to_string(),
+        "governing_verdict": out.governing_verdict.to_string(),
+        "pass_count": out.pass_count,
+        "reviewer": format!("driver:{driver_name}"),
+        "driver": driver_name,
+        "model": out.invocation.model,
+        "effort": eff_level.as_str(),
+        "harness": out.invocation.harness,
+        "wall_ms": out.invocation.wall_ms,
+        "notes": out.notes,
+        "unanchored_quote": out.unanchored_quote,
+        "proof_audit": out.proof_audit.map(|s| s.label()),
+        "check_audit": out.check_audit.map(|s| s.label()),
+        "excerpt_coverage": out.excerpt_coverage.map(|s| s.label()),
+        "eval_runtime_backend": out.eval_runtime_backend,
+        "eval_runs": out.eval_runs,
+        "truncated_items": out.truncated_items,
+        "precheck_warnings": format_precheck_findings_json(&precheck.warnings),
+        "policy_flags": out.invocation.policy_flags,
+        "warnings": out.invocation.warnings,
+        "requests": out.invocation.requests,
+        "changed_during_run": out.changed_during_run,
+        "skipped_clobber": out.skipped_clobber,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
 }
 
 async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
@@ -303,11 +387,21 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         effort,
         skip_prechecks,
         no_eval,
+        json,
     } = args;
     if is_cook_worker_env() {
-        println!(
-            "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
-        );
+        if json {
+            let payload = serde_json::json!({
+                "skipped_cook_worker": true,
+                "thread": thread,
+                "claim": claim,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
+            );
+        }
         return Ok(());
     }
     let root = resolve_root(cli_root)?;
@@ -319,20 +413,40 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
             snapshot,
             precheck,
             notes,
-            ..
+            recorded,
         } => {
-            for w in &precheck.warnings {
-                eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+            if json {
+                let payload = serde_json::json!({
+                    "blocked_by_precheck": true,
+                    "thread": thread,
+                    "claim": claim,
+                    "claim_hash": snapshot.claim_hash,
+                    "short_hash": snapshot.short_hash,
+                    "verdict": recorded.verdict.to_string(),
+                    "governing_verdict": recorded.governing_verdict.to_string(),
+                    "pass_count": recorded.pass_count,
+                    "reviewer": crate::model::PRECHECK_REVIEWER_ID,
+                    "notes": notes,
+                    "precheck_blockers": format_precheck_findings_json(&precheck.blockers),
+                    "precheck_warnings": format_precheck_findings_json(&precheck.warnings),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                for w in &precheck.warnings {
+                    eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                }
+                println!(
+                    "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
+                    snapshot.short_hash
+                );
             }
-            println!(
-                "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
-                snapshot.short_hash
-            );
             return Ok(());
         }
         RefereePrep::Ready(p) => {
-            for w in &p.precheck.warnings {
-                eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+            if !json {
+                for w in &p.precheck.warnings {
+                    eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                }
             }
             p
         }
@@ -367,6 +481,16 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
     else {
         unreachable!("CLI referee run has no cancellation channel");
     };
+    if json {
+        return print_referee_run_json(
+            &thread,
+            &claim,
+            &driver_name,
+            eff_level,
+            &prepared.precheck,
+            &out,
+        );
+    }
     for w in &out.invocation.warnings {
         eprintln!("[warn] {w}");
     }

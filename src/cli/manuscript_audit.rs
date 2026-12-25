@@ -32,6 +32,9 @@ pub(crate) struct ManuscriptSlotAuditRunArgs {
     /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
     #[arg(long)]
     pub effort: Option<String>,
+    /// Emit structured JSON output to stdout
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args)]
@@ -123,6 +126,20 @@ async fn run_manuscript_slot_audit_command(
     };
 
     if targets.is_empty() {
+        if args.json {
+            let kind_str = match kind {
+                SlotAuditKind::Fidelity => "fidelity",
+                SlotAuditKind::Proof => "proof",
+            };
+            let payload = serde_json::json!({
+                "slug": insp.slug,
+                "kind": kind_str,
+                "blocked": 0,
+                "results": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
         let what = match kind {
             SlotAuditKind::Fidelity => "statement fidelity checks",
             SlotAuditKind::Proof => "proof audits",
@@ -145,60 +162,133 @@ async fn run_manuscript_slot_audit_command(
         cancel_rx: None,
         evidence_lock: None,
     };
+    let kind_str = match kind {
+        SlotAuditKind::Fidelity => "fidelity",
+        SlotAuditKind::Proof => "proof",
+    };
     let mut blocked = 0usize;
+    let mut json_rows: Vec<serde_json::Value> = Vec::new();
     for slot_id in &targets {
-        let outcome = match kind {
+        let step_res = match kind {
             SlotAuditKind::Fidelity => {
-                match run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts)
-                    .await?
-                {
-                    SlotFidelityRunResult::Cancelled => None,
-                    SlotFidelityRunResult::Completed(out) => Some((
-                        out.slot_id,
-                        "statement fidelity",
-                        out.record.verdict.to_string(),
-                        out.record.meta_summary(),
-                        out.record.summary,
-                        out.record.verdict.is_blocking(),
-                        out.invocation.warnings,
-                    )),
-                }
+                run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts)
+                    .await
+                    .map(|r| match r {
+                        SlotFidelityRunResult::Cancelled => None,
+                        SlotFidelityRunResult::Completed(out) => {
+                            let row = serde_json::json!({
+                                "slot_id": out.slot_id,
+                                "verdict": out.record.verdict.to_string(),
+                                "is_blocking": out.record.verdict.is_blocking(),
+                                "summary": out.record.summary,
+                                "notes": out.record.notes,
+                                "driver": out.record.driver,
+                                "model": out.record.model,
+                                "effort": out.record.effort,
+                                "harness": out.invocation.harness,
+                                "wall_ms": out.invocation.wall_ms,
+                                "requests": out.invocation.requests,
+                                "policy_flags": out.invocation.policy_flags,
+                                "warnings": out.invocation.warnings,
+                            });
+                            Some((
+                                out.slot_id,
+                                "statement fidelity",
+                                out.record.verdict.to_string(),
+                                out.record.meta_summary(),
+                                out.record.summary,
+                                out.record.verdict.is_blocking(),
+                                out.invocation.warnings,
+                                row,
+                            ))
+                        }
+                    })
             }
             SlotAuditKind::Proof => {
-                match run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts)
-                    .await?
-                {
-                    SlotProofRunResult::Cancelled => None,
-                    SlotProofRunResult::Completed(out) => Some((
-                        out.slot_id,
-                        "proof audit",
-                        out.record.verdict.to_string(),
-                        out.record.meta_summary(),
-                        out.record.summary,
-                        out.record.verdict.is_blocking(),
-                        out.invocation.warnings,
-                    )),
-                }
+                run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts)
+                    .await
+                    .map(|r| match r {
+                        SlotProofRunResult::Cancelled => None,
+                        SlotProofRunResult::Completed(out) => {
+                            let row = serde_json::json!({
+                                "slot_id": out.slot_id,
+                                "verdict": out.record.verdict.to_string(),
+                                "is_blocking": out.record.verdict.is_blocking(),
+                                "summary": out.record.summary,
+                                "notes": out.record.notes,
+                                "driver": out.record.driver,
+                                "model": out.record.model,
+                                "effort": out.record.effort,
+                                "harness": out.invocation.harness,
+                                "wall_ms": out.invocation.wall_ms,
+                                "requests": out.invocation.requests,
+                                "policy_flags": out.invocation.policy_flags,
+                                "warnings": out.invocation.warnings,
+                            });
+                            Some((
+                                out.slot_id,
+                                "proof audit",
+                                out.record.verdict.to_string(),
+                                out.record.meta_summary(),
+                                out.record.summary,
+                                out.record.verdict.is_blocking(),
+                                out.invocation.warnings,
+                                row,
+                            ))
+                        }
+                    })
             }
         };
-        let Some((sid, label, verdict, meta, summary, is_blocking, warnings)) = outcome else {
-            let cancel_label = match kind {
-                SlotAuditKind::Fidelity => "Statement fidelity",
-                SlotAuditKind::Proof => "Slot proof audit",
-            };
-            println!("{cancel_label} cancelled on `{slot_id}`.");
+        let outcome = match step_res {
+            Ok(v) => v,
+            Err(err) => {
+                if args.json {
+                    let payload = serde_json::json!({
+                        "slug": insp.slug,
+                        "kind": kind_str,
+                        "blocked": blocked,
+                        "results": json_rows,
+                        "failed_slot": slot_id,
+                        "error": err.to_string(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                }
+                return Err(err);
+            }
+        };
+        let Some((sid, label, verdict, meta, summary, is_blocking, warnings, row)) = outcome else {
+            if !args.json {
+                let cancel_label = match kind {
+                    SlotAuditKind::Fidelity => "Statement fidelity",
+                    SlotAuditKind::Proof => "Slot proof audit",
+                };
+                println!("{cancel_label} cancelled on `{slot_id}`.");
+            }
             break;
         };
-        for w in &warnings {
-            eprintln!("[warn] {w}");
-        }
-        println!("Slot `{sid}` {label}: {verdict} ({meta})");
-        if !summary.trim().is_empty() {
-            println!("  summary: {}", summary.trim());
+        if args.json {
+            json_rows.push(row);
+        } else {
+            for w in &warnings {
+                eprintln!("[warn] {w}");
+            }
+            println!("Slot `{sid}` {label}: {verdict} ({meta})");
+            if !summary.trim().is_empty() {
+                println!("  summary: {}", summary.trim());
+            }
         }
         if is_blocking {
             blocked += 1;
         }
+    }
+    if args.json {
+        let payload = serde_json::json!({
+            "slug": insp.slug,
+            "kind": kind_str,
+            "blocked": blocked,
+            "results": json_rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
     }
     if blocked > 0 {
         let what = match kind {

@@ -2922,3 +2922,86 @@ fn spool_truncation_and_unhydrated_spool_classify_as_excerpt_coverage_abstain() 
         "@stacks/001A (120/900B)"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fidelity_pass_records_parse_retry_policy_flag_on_format_repair() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "fid-retry", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nDirect multiplication.\n",
+    )
+    .unwrap();
+    init_git_repo_and_commit(root, "v1");
+    fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor all $n \\ge 2$, $n^2 \\ge n$.\n\n## Proof\n\nDirect multiplication.\n",
+    )
+    .unwrap();
+
+    let count_file = root.join("call.count");
+    let shim = root.join("mock-fid.sh");
+    write_exec_script(
+        &shim,
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+N=0
+[ -f "{cf}" ] && N="$(cat "{cf}")"
+N=$((N + 1))
+printf '%s' "$N" > "{cf}"
+if [ "$N" -eq 1 ]; then
+  printf 'Looks weakened without a fenced block.\n'
+else
+  printf '```autocrank-fidelity\nVERDICT: WEAKENED\nCHANGES: [BEFORE:1] "n \\ge 1" vs [AFTER:1] "n \\ge 2" — narrowed domain\nABSTAIN_REASON: none\nSUMMARY: Domain narrowed.\n```\n'
+fi
+"#,
+            cf = count_file.display()
+        ),
+    );
+
+    let ws = Workspace::load(root).unwrap();
+    let prep =
+        prepare_fidelity_pass(&ws, "t1", "c1", &FidelityTarget::GitRef("HEAD".into()), 10).unwrap();
+    let drv = DriverConfig::Cli {
+        cmd: vec![shim.to_string_lossy().into_owned()],
+        stdin_prompt: true,
+        model_family: None,
+    };
+    let FidelityExecResult::Completed(out) = execute_fidelity_pass(
+        &prep,
+        &FidelityExecOptions {
+            ws_root: root,
+            ledger_root: root,
+            driver_name: "mock-fid",
+            driver: &drv,
+            model: None,
+            effort: EffortLevel::High,
+            step_timeout: Some(Duration::from_secs(60)),
+            log_tx: None,
+            cancel_rx: None,
+            evidence_lock: None,
+            persist_evidence: true,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected completed fidelity pass");
+    };
+    assert_eq!(out.verdict, FidelityVerdict::Weakened);
+    assert!(
+        out.invocation
+            .policy_flags
+            .contains(&"parse_retry".to_string()),
+        "expected parse_retry flag, got {:?}",
+        out.invocation.policy_flags
+    );
+    assert!(
+        out.notes.contains("narrowed domain"),
+        "expected full unclipped notes, got {}",
+        out.notes
+    );
+}

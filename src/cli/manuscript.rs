@@ -152,6 +152,9 @@ pub(crate) enum ManuscriptAction {
         /// Bypass deterministic precheck blockers and invoke the LLM referee anyway
         #[arg(long)]
         skip_prechecks: bool,
+        /// Emit structured JSON output to stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Run blind per-slot Statement Fidelity audit on a locally modified slot (or `--all-modified`)
     Fidelity(ManuscriptSlotAuditRunArgs),
@@ -274,6 +277,110 @@ fn resolve_manuscript_target<'a>(
             Err(err)
         }
     }
+}
+
+struct ManuscriptVerifyCliArgs {
+    cli_root: Option<PathBuf>,
+    target: String,
+    path: Option<String>,
+    driver: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    skip_prechecks: bool,
+    json: bool,
+}
+
+async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<()> {
+    let ManuscriptVerifyCliArgs {
+        cli_root,
+        target,
+        path,
+        driver,
+        model,
+        effort,
+        skip_prechecks,
+        json,
+    } = args;
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
+    let eff = crate::settings::load_effective_settings(&ws);
+    let drv = resolve_driver_name(driver, eff.default_referee_driver);
+    let eff_level = parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
+    let (pre, receipt, inv) = verify_manuscript_with_options(
+        &ws,
+        &res.namespace,
+        &res.rel_path,
+        VerifyManuscriptOptions {
+            driver_name: &drv,
+            model_override: model.as_deref(),
+            effort: eff_level,
+            skip_prechecks,
+            evidence_lock: None,
+            log_tx: None,
+            cancel_rx: None,
+        },
+    )
+    .await?;
+    if json {
+        let payload = serde_json::json!({
+            "target": res.display,
+            "rel_path": receipt.rel_path,
+            "file_hash": receipt.file_hash,
+            "verdict": receipt.verdict.to_string(),
+            "reviewer": receipt.reviewer,
+            "blocked_by_precheck": receipt.reviewer == "precheck:manuscript",
+            "must_fix": receipt.must_fix,
+            "ignorable": receipt.ignorable,
+            "summary": receipt.summary,
+            "precheck_blockers": pre.seam_audit_blockers(),
+            "precheck_warnings": pre.warnings,
+            "driver": drv,
+            "model": inv.as_ref().and_then(|i| i.model.clone()),
+            "effort": eff_level.as_str(),
+            "harness": inv.as_ref().map(|i| i.harness.clone()),
+            "wall_ms": inv.as_ref().map(|i| i.wall_ms),
+            "requests": inv.as_ref().map(|i| &i.requests),
+            "policy_flags": inv.as_ref().map(|i| &i.policy_flags),
+            "warnings": inv.as_ref().map(|i| &i.warnings),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        if let Some(ref inv) = inv {
+            for w in &inv.warnings {
+                eprintln!("[warn] {w}");
+            }
+        }
+        println!(
+            "Manuscript `{}` (sha {}) -> {} [{}]",
+            res.display,
+            &receipt.file_hash[..7.min(receipt.file_hash.len())],
+            receipt.verdict,
+            receipt.reviewer
+        );
+        if !pre.warnings.is_empty() {
+            println!("Precheck warnings: {}", pre.warnings.len());
+        }
+        if !receipt.must_fix.is_empty() {
+            println!("MUST_FIX:");
+            for m in &receipt.must_fix {
+                println!("  - {m}");
+            }
+        }
+        if !receipt.ignorable.is_empty() {
+            println!("IGNORABLE (non-blocking):");
+            for ig in &receipt.ignorable {
+                println!("  - {ig}");
+            }
+        }
+        if !receipt.summary.trim().is_empty() {
+            println!("Summary:\n{}", receipt.summary.trim());
+        }
+    }
+    if receipt.verdict != ManuscriptVerdict::Pass {
+        bail!("manuscript verification did not pass ({})", receipt.verdict);
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_manuscript_command(
@@ -455,62 +562,19 @@ pub(crate) async fn run_manuscript_command(
             model,
             effort,
             skip_prechecks,
+            json,
         } => {
-            let root = resolve_root(cli_root)?;
-            let ws = Workspace::load(&root)?;
-            let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
-            let eff = crate::settings::load_effective_settings(&ws);
-            let drv = resolve_driver_name(driver, eff.default_referee_driver);
-            let eff_level =
-                parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
-            let (pre, receipt, inv) = verify_manuscript_with_options(
-                &ws,
-                &res.namespace,
-                &res.rel_path,
-                VerifyManuscriptOptions {
-                    driver_name: &drv,
-                    model_override: model.as_deref(),
-                    effort: eff_level,
-                    skip_prechecks,
-                    evidence_lock: None,
-                    log_tx: None,
-                    cancel_rx: None,
-                },
-            )
+            run_manuscript_verify_action(ManuscriptVerifyCliArgs {
+                cli_root,
+                target,
+                path,
+                driver,
+                model,
+                effort,
+                skip_prechecks,
+                json,
+            })
             .await?;
-            if let Some(ref inv) = inv {
-                for w in &inv.warnings {
-                    eprintln!("[warn] {w}");
-                }
-            }
-            println!(
-                "Manuscript `{}` (sha {}) -> {} [{}]",
-                res.display,
-                &receipt.file_hash[..7.min(receipt.file_hash.len())],
-                receipt.verdict,
-                receipt.reviewer
-            );
-            if !pre.warnings.is_empty() {
-                println!("Precheck warnings: {}", pre.warnings.len());
-            }
-            if !receipt.must_fix.is_empty() {
-                println!("MUST_FIX:");
-                for m in &receipt.must_fix {
-                    println!("  - {m}");
-                }
-            }
-            if !receipt.ignorable.is_empty() {
-                println!("IGNORABLE (non-blocking):");
-                for ig in &receipt.ignorable {
-                    println!("  - {ig}");
-                }
-            }
-            if !receipt.summary.trim().is_empty() {
-                println!("Summary:\n{}", receipt.summary.trim());
-            }
-            if receipt.verdict != ManuscriptVerdict::Pass {
-                bail!("manuscript verification did not pass ({})", receipt.verdict);
-            }
         }
         ManuscriptAction::Status { target, path } => {
             let root = resolve_root(cli_root)?;

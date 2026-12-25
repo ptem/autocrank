@@ -302,6 +302,8 @@ fn agy_cli_prepares_stream_json_roles_effort_legacy_dash_p_and_parses_ndjson() {
             .policy_flags
             .contains(&"sandbox_enabled".to_string())
     );
+    assert!(prep_ref.args.windows(2).any(|w| w == ["--mode", "plan"]));
+    assert!(prep_ref.policy_flags.contains(&"plan_mode".to_string()));
     assert!(
         prep_ref
             .args
@@ -3002,4 +3004,55 @@ async fn read_bounded_stream_preserves_multibyte_utf8_across_8kb_chunk_boundary(
     assert_eq!(got, expected);
     assert_eq!(seen_lines.len(), 1);
     assert_eq!(seen_lines[0], expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn referee_detects_tool_calls_in_agy_stream_json_and_records_policy_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("agy-tool-mock.sh");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' \
+  '{"event":"init","conversation_id":"t1","init":{"model":"gemini-3-pro"}}' \
+  '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web"}}}' \
+  '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"search_web"}}' \
+  '{"event":"result","result":{"status":"SUCCESS","response":"```autocrank-verdict\nVERDICT: PASS\nSUMMARY: ok\n```","usage":{"input_tokens":10,"output_tokens":5}}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let drv = DriverConfig::Cli {
+        cmd: vec![shim.to_string_lossy().into_owned()],
+        stdin_prompt: true,
+        model_family: None,
+    };
+    let opts = InvokeOptions {
+        role: DriverRole::Referee,
+        model: None,
+        effort: Some(EffortLevel::Low),
+        no_session_persistence: true,
+        cook_worker: true,
+        system_prompt: None,
+        allow_prompt_caching: false,
+    };
+    let inv = invoke_driver_with_options(&drv, "audit", dir.path(), &opts)
+        .await
+        .unwrap();
+    assert!(
+        inv.policy_flags
+            .contains(&"referee_tool_call_detected".to_string()),
+        "expected referee_tool_call_detected flag, got {:?}",
+        inv.policy_flags
+    );
+    assert!(
+        inv.warnings.iter().any(|w| w.contains("search_web")),
+        "expected warning naming search_web, got {:?}",
+        inv.warnings
+    );
 }

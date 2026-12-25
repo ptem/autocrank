@@ -28,7 +28,7 @@ pub(super) const QUOTE_RETRY_MIN_REMAINING_SECS: u64 = 15;
 
 /// Record of one check script, local Lean import, excerpt, spool item, or diff clipped or omitted
 /// to stay within packet byte caps (or because a spool is unhydrated locally).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TruncatedPacketItem {
     pub kind: &'static str,
     pub label: String,

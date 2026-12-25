@@ -201,7 +201,7 @@ To audit an existing report, card set, or external draft directly, use `/autocra
    - *Uniqueness and phase change:* test which special cases are sporadic versus infinite families, tracking where the mechanism genuinely changes.
    - *Cross-field tool probe (optional):* test whether an external tool breaks a wall the native literature hit (tagged `[ENGINE / BORROWED]`).
 3. **Run explorers (parallel subagents when supported, sequential otherwise):**
-   Give each explorer `notes/charter.md`, relevant `library/` baselines, logged `DEAD` cards, its assigned lens, and a strict contract:
+   Give each explorer `notes/charter.md`, relevant `library/` baselines, mounted `.spool` packs (`autocrank search`, `show @<mount>/<id>`, `neighbors @<mount>/<id>`), logged `DEAD` cards, its assigned lens, and a strict contract:
    - Leave `cards/`, `library/`, and `.evidence/` untouched; place probe scripts in `threads/<thread>/notes/scripts/`.
    - Return at most the 3 to 5 sharpest surviving candidates per lens (native statement, naked form, status tag, script path, exact raw fingerprints) plus a brief killed-hunches list and honest "could this be routine or known?" flags.
 4. **Synthesize a readable report with tasteful visuals:**
@@ -267,7 +267,7 @@ When triaging existing `threads/<thread>/cards/` inside an `autocrank` repositor
    - For unverified inputs (external drafts, unscripted claims), run fast exact small-case, boundary, and hypothesis-satisfiability checks (Python/Sage/PARI) to verify each claim is well-posed and numerically consistent. For already-scripted cards or reports, confirm scripts test independent ground truth rather than a circular formula.
    - Immediately grade anything broken, vacuous, circular, or ill-posed **`F`** with its concrete witness, and exclude it from Stages 2 and 3.
 2. **Stage 2: Blind internal deflation and taste audit (`D` filter, offline before web search):**
-   Run in a **fresh, zero-history, read-only subagent** (when supported) given ONLY the stripped atomic claims, `library/` baselines, and `notes/charter.md`. For every Stage 1 survivor:
+   Run in a **fresh, zero-history, read-only subagent** (when supported) given ONLY the stripped atomic claims, `library/` baselines, adopted mounted `.spool` pack baselines (when applicable), and `notes/charter.md`. For every Stage 1 survivor:
    - **Bare-object reduction:** Rewrite the claim as a bare sequence, bare generating function/equation, bare algebraic/geometric equality, or bare bijection with all wrapper jargon stripped away.
    - **5-line deflation test:** Actively try to derive the bare claim in 5 lines or fewer from baseline theorems (differentiating, specializing, conjugating, dualizing, taking log-derivatives, substituting standard identities). If it collapses in 5 lines, grade **`D`** even if nobody printed that exact line.
    - **Taste checklist:** Flag every hit explicitly (severe hits grade **`D`**; milder hits cap the claim at **`B`**):

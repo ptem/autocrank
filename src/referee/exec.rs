@@ -237,6 +237,7 @@ where
             };
             let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
             let repair_prompt = build_repair_prompt(&parse_err.to_string(), &prior);
+            inv.policy_flags.push("parse_retry".into());
             let retry_opts = InvokeOptions {
                 role: DriverRole::Referee,
                 model,
@@ -264,6 +265,7 @@ where
                             invocation: inv,
                         }),
                         Err(e2) => {
+                            inv.policy_flags.push("parse_retry_failed".into());
                             let preview: String = txt2.trim().chars().take(240).collect();
                             Ok(BlindAuditRepairOutcome::ParseFailed {
                                 ledger_outcome: "parse_error",
@@ -285,13 +287,16 @@ where
                     error: e,
                     invocation: inv,
                 }),
-                Err(_) => Ok(BlindAuditRepairOutcome::ParseFailed {
-                    ledger_outcome: "retry_timeout",
-                    error: anyhow!(
-                        "{timeout_label} formatting retry for `{driver_name}` timed out"
-                    ),
-                    invocation: inv,
-                }),
+                Err(_) => {
+                    inv.policy_flags.push("parse_retry_failed".into());
+                    Ok(BlindAuditRepairOutcome::ParseFailed {
+                        ledger_outcome: "retry_timeout",
+                        error: anyhow!(
+                            "{timeout_label} formatting retry for `{driver_name}` timed out"
+                        ),
+                        invocation: inv,
+                    })
+                }
             }
         }
     }
@@ -302,6 +307,16 @@ pub(super) fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverI
     base.wall_ms += retry.wall_ms;
     if base.model.is_none() {
         base.model = retry.model;
+    }
+    for flag in retry.policy_flags {
+        if !base.policy_flags.contains(&flag) {
+            base.policy_flags.push(flag);
+        }
+    }
+    for warn in retry.warnings {
+        if !base.warnings.contains(&warn) {
+            base.warnings.push(warn);
+        }
     }
 }
 
@@ -687,6 +702,12 @@ pub struct RefereePassOutcome {
     pub governing_verdict: RefereeVerdict,
     pub pass_count: usize,
     pub notes: String,
+    pub unanchored_quote: bool,
+    pub proof_audit: Option<SubcheckStatus>,
+    pub check_audit: Option<SubcheckStatus>,
+    pub excerpt_coverage: Option<SubcheckStatus>,
+    pub truncated_items: Vec<TruncatedPacketItem>,
+    pub eval_runtime_backend: Option<String>,
     pub eval_runs: Vec<RefereeEvalRun>,
     pub invocation: DriverInvocation,
     pub snapshot: RefereeTargetSnapshot,
@@ -1100,6 +1121,11 @@ pub async fn execute_prepared_referee_pass(
         None
     };
 
+    let eval_runtime_backend = probed_runtime
+        .as_ref()
+        .map(|rt| rt.backend.label().to_string());
+    let eval_runtime_unavailable = eval_budget_ok && probed_runtime.is_none();
+
     let mut eval_runs: Vec<RefereeEvalRun> = Vec::new();
     let invoke_res = if let Some(ref rt) = probed_runtime {
         if let Some(tx) = opts.log_tx {
@@ -1179,7 +1205,7 @@ pub async fn execute_prepared_referee_pass(
         })
         .await
     };
-    let (verdict, notes, unanchored_quote, proof_audit, check_audit, excerpt_coverage, inv) =
+    let (verdict, notes, unanchored_quote, proof_audit, check_audit, excerpt_coverage, mut inv) =
         match invoke_res {
             Ok(RefereeInvokeResult::Parsed {
                 verdict,
@@ -1200,8 +1226,13 @@ pub async fn execute_prepared_referee_pass(
             ),
             Ok(RefereeInvokeResult::ParseFailed {
                 raw_text,
-                invocation,
+                mut invocation,
             }) => {
+                if eval_runtime_unavailable {
+                    invocation
+                        .policy_flags
+                        .push("eval_runtime_unavailable".into());
+                }
                 let ledger_entry = crate::ledger::build_ledger_entry(
                     crate::ledger::LedgerEntryInput {
                         task_type: "referee",
@@ -1225,10 +1256,15 @@ pub async fn execute_prepared_referee_pass(
                 }));
             }
             Ok(RefereeInvokeResult::RetryAborted {
-                invocation,
+                mut invocation,
                 cancelled,
                 error,
             }) => {
+                if eval_runtime_unavailable {
+                    invocation
+                        .policy_flags
+                        .push("eval_runtime_unavailable".into());
+                }
                 let outcome = if cancelled {
                     "cancelled"
                 } else {
@@ -1259,6 +1295,10 @@ pub async fn execute_prepared_referee_pass(
             }
             Err(e) => return Err(e),
         };
+
+    if eval_runtime_unavailable {
+        inv.policy_flags.push("eval_runtime_unavailable".into());
+    }
 
     let outcome_str = verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(
@@ -1310,6 +1350,12 @@ pub async fn execute_prepared_referee_pass(
         governing_verdict: recorded.governing_verdict,
         pass_count: recorded.pass_count,
         notes,
+        unanchored_quote,
+        proof_audit,
+        check_audit,
+        excerpt_coverage,
+        truncated_items: prepared.budget.truncated_items.clone(),
+        eval_runtime_backend,
         eval_runs,
         invocation: inv,
         snapshot: prepared.snapshot.clone(),

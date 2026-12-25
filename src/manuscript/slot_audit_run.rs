@@ -768,18 +768,13 @@ pub async fn run_slot_fidelity_with_driver(
             error,
             invocation,
         } => {
-            let outcome = if ledger_outcome == "parse_error" {
-                "PARSE_ERROR"
-            } else {
-                ledger_outcome
-            };
             record_slot_audit_ledger(
                 opts,
                 "manuscript_slot_fidelity",
                 &insp.slug,
                 &slot_id,
                 &fp.slot_stmt_sha12,
-                outcome,
+                ledger_outcome,
                 &invocation,
             );
             let msg = error
@@ -884,18 +879,13 @@ pub async fn run_slot_proof_audit_with_driver(
             error,
             invocation,
         } => {
-            let outcome = if ledger_outcome == "parse_error" {
-                "PARSE_ERROR"
-            } else {
-                ledger_outcome
-            };
             record_slot_audit_ledger(
                 opts,
                 "manuscript_slot_proof",
                 &insp.slug,
                 &slot_id,
                 &fp.slot_proof_sha12,
-                outcome,
+                ledger_outcome,
                 &invocation,
             );
             return Err(error);

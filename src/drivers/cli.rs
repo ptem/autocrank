@@ -431,6 +431,11 @@ fn apply_agy_cli_policy(draft: &mut CliInvocationDraft, stdin_prompt: bool, opts
                 draft.args.push("--sandbox".into());
                 draft.policy_flags.push("sandbox_enabled".into());
             }
+            if !has_cli_flag(&draft.args, "--mode") {
+                draft.args.push("--mode".into());
+                draft.args.push("plan".into());
+                draft.policy_flags.push("plan_mode".into());
+            }
         }
         DriverRole::Dev => {
             if !has_cli_flag(&draft.args, "--dangerously-skip-permissions")
@@ -517,6 +522,75 @@ pub struct ParsedCliOutput {
     pub text: String,
     pub usage: Option<TokenUsage>,
     pub model: Option<String>,
+    pub tool_calls: Vec<String>,
+}
+
+fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
+    let mut tools = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !tools.iter().any(|t: &String| t == trimmed) {
+            tools.push(trimmed.to_string());
+        }
+    };
+    for v in lines {
+        if v.get("event").and_then(|e| e.as_str()) == Some("step_update")
+            && let Some(su) = v.get("step_update")
+        {
+            let has_tool_type = su
+                .get("step_type")
+                .and_then(|s| s.as_str())
+                .is_some_and(|st| st.eq_ignore_ascii_case("tool"));
+            let has_tool_name = su
+                .get("tool_name")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_tool_info = su.get("tool_info").is_some_and(|ti| ti.is_object());
+            if has_tool_type || has_tool_name || has_tool_info {
+                let name = su
+                    .get("tool_name")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        su.get("tool_info")
+                            .and_then(|ti| ti.get("name"))
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or("tool");
+                push_unique(name);
+            }
+            if let Some(subs) = su
+                .get("subagent_info")
+                .and_then(|si| si.get("subagents"))
+                .and_then(|a| a.as_array())
+            {
+                for sub in subs {
+                    let tname = sub
+                        .get("type_name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("subagent");
+                    push_unique(&format!("subagent:{tname}"));
+                }
+            }
+        }
+        if v.get("type").and_then(|t| t.as_str()) == Some("assistant") {
+            let content = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .or_else(|| v.get("content"))
+                .and_then(|c| c.as_array());
+            if let Some(blocks) = content {
+                for b in blocks {
+                    if b.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                        let name = b.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
+                        push_unique(name);
+                    }
+                }
+            }
+        }
+    }
+    tools
 }
 
 pub(super) fn extract_claude_usage(v: &serde_json::Value) -> Option<TokenUsage> {
@@ -677,6 +751,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
             text: raw.to_string(),
             usage: None,
             model: None,
+            tool_calls: Vec::new(),
         });
     }
 
@@ -703,8 +778,10 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
             text: raw.to_string(),
             usage: None,
             model: None,
+            tool_calls: Vec::new(),
         });
     }
+    let tool_calls = extract_stream_tool_calls(&parsed_lines);
 
     if let Some(err_frame) = parsed_lines.iter().rev().find(|v| {
         v.get("event").and_then(|e| e.as_str()) == Some("error")
@@ -769,6 +846,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
                     text: resp_text.to_string(),
                     usage,
                     model,
+                    tool_calls,
                 });
             }
         }
@@ -789,6 +867,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
                 text: res_text.to_string(),
                 usage,
                 model,
+                tool_calls,
             });
         }
         if let Some(status) = v.get("status").and_then(|x| x.as_str())
@@ -813,6 +892,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
                 text: resp_text.to_string(),
                 usage,
                 model,
+                tool_calls,
             });
         }
     } else if all_lines_json && parsed_lines.iter().any(is_known_stream_json_frame) {
@@ -823,6 +903,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
         text: raw.to_string(),
         usage: None,
         model: None,
+        tool_calls,
     })
 }
 
@@ -1661,6 +1742,13 @@ pub(super) async fn invoke_cli_driver_streaming(
         );
     }
     let parsed = parse_cli_json_output_with_mode(&raw_stdout, prep.expects_json)?;
+    if opts.role == DriverRole::Referee && !parsed.tool_calls.is_empty() {
+        prep.policy_flags.push("referee_tool_call_detected".into());
+        prep.warnings.push(format!(
+            "blind referee invoked tool(s) despite no-tool instructions: {}",
+            parsed.tool_calls.join(", ")
+        ));
+    }
     let requests = parsed.usage.into_iter().collect();
     let model = parsed.model.or_else(|| opts.model.clone());
     Ok(DriverInvocation {
