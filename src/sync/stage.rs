@@ -1,5 +1,5 @@
 use super::{MAX_AUTO_STAGE_BYTES, run_git_ok};
-use crate::git::run_git_raw;
+use crate::git::{parse_porcelain_z, run_git_raw};
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -156,35 +156,23 @@ pub(crate) struct WorkingTreeChanges {
 pub(crate) async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges> {
     let out = run_git_ok(root, &["status", "--porcelain=v1", "-z", "-uall"], None).await?;
     let mut res = WorkingTreeChanges::default();
-    let entries: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
-    let mut i = 0usize;
-    while i < entries.len() {
-        let entry = entries[i];
-        i += 1;
-        if entry.len() < 4 {
-            continue;
-        }
-        let xy = &entry[..2];
-        let path = &entry[3..];
-        // Rename/copy entries have a second NUL-terminated old path right after.
-        let mut rename_old: Option<&str> = None;
-        if (xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C'))
-            && i < entries.len()
-        {
-            if xy.starts_with('R') || xy.ends_with('R') {
-                rename_old = Some(entries[i]);
-            }
-            i += 1;
-        }
-        let is_untracked = xy == "??";
-        let is_staged = !xy.starts_with(' ') && !xy.starts_with('?');
-        let is_deleted = xy.ends_with('D') || (xy == "D " && !root.join(path).exists());
+    for entry in parse_porcelain_z(out.as_bytes()) {
+        let xy = entry.xy;
+        let path = entry.path.as_str();
+        let rename_old = if xy[0] == b'R' || xy[1] == b'R' {
+            entry.orig_path.as_deref()
+        } else {
+            None
+        };
+        let is_untracked = entry.untracked;
+        let is_staged = xy[0] != b' ' && xy[0] != b'?';
+        let is_deleted = xy[1] == b'D' || (xy == *b"D " && !root.join(path).exists());
         match check_stageable_path(root, path, is_untracked) {
             Ok(()) => {
                 if is_deleted {
-                    res.stage_rm.push(path.to_string());
+                    res.stage_rm.push(entry.path);
                 } else {
-                    res.stage_add.push(path.to_string());
+                    res.stage_add.push(entry.path);
                 }
                 if let Some(old_p) = rename_old
                     && !root.join(old_p).exists()
@@ -194,12 +182,14 @@ pub(crate) async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges>
             }
             Err(reason) => {
                 if !is_untracked {
-                    res.skipped_tracked.push((path.to_string(), reason.clone()));
+                    res.skipped_tracked
+                        .push((entry.path.clone(), reason.clone()));
                 }
                 if is_staged {
-                    res.staged_blocked.push((path.to_string(), reason.clone()));
+                    res.staged_blocked
+                        .push((entry.path.clone(), reason.clone()));
                 }
-                res.skipped.push((path.to_string(), reason));
+                res.skipped.push((entry.path, reason));
             }
         }
     }
@@ -278,38 +268,26 @@ pub(super) async fn ensure_no_local_staged_blocked_during_merge(
 
 pub(super) async fn stage_unstaged_allowlisted_repairs(root: &Path) -> Result<()> {
     let out = run_git_ok(root, &["status", "--porcelain=v1", "-z", "-uall"], None).await?;
-    let entries: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
     let mut stage_add: Vec<String> = Vec::new();
     let mut stage_rm: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < entries.len() {
-        let entry = entries[i];
-        i += 1;
-        if entry.len() < 4 {
-            continue;
-        }
-        let xy = &entry[..2];
-        let path = &entry[3..];
-        if (xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C'))
-            && i < entries.len()
-        {
-            i += 1;
-        }
+    for entry in parse_porcelain_z(out.as_bytes()) {
+        let xy = entry.xy;
         // Skip unmerged entries and cleanly staged merge entries with no working-tree edits.
-        if xy.contains('U') || xy == "AA" || xy == "DD" {
+        if xy.contains(&b'U') || xy == *b"AA" || xy == *b"DD" {
             continue;
         }
-        let is_untracked = xy == "??";
-        let has_worktree_change = is_untracked || xy.as_bytes().get(1) != Some(&b' ');
+        let is_untracked = entry.untracked;
+        let has_worktree_change = is_untracked || xy[1] != b' ';
         if !has_worktree_change {
             continue;
         }
+        let path = entry.path.as_str();
         if check_stageable_path(root, path, is_untracked).is_ok() {
-            let is_deleted = xy.ends_with('D') || !root.join(path).exists();
+            let is_deleted = xy[1] == b'D' || !root.join(path).exists();
             if is_deleted {
-                stage_rm.push(path.to_string());
+                stage_rm.push(entry.path);
             } else {
-                stage_add.push(path.to_string());
+                stage_add.push(entry.path);
             }
         }
     }

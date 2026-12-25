@@ -309,32 +309,34 @@ pub fn is_formal_lean_runner_key(ws: &Workspace, key: &str) -> bool {
     key.eq_ignore_ascii_case("lean") || formal_lean_runner_keys(ws).contains(key)
 }
 
-pub fn inspect_workspace_trust(ws: &Workspace) -> WorkspaceTrustReport {
-    let trust_path = trust_file_path(&ws.root);
-    let trust = load_trust_file(&ws.root);
-    let formal_keys = formal_lean_runner_keys(ws);
-    let mut entries = Vec::new();
-
-    for (key, argv) in &ws.config.runners {
+fn classify_scope_trust(
+    scope: &str,
+    runners: &BTreeMap<String, Vec<String>>,
+    pdf_compiler: Option<&Vec<String>>,
+    formal_keys: &BTreeSet<String>,
+    trust: &TrustFile,
+    entries: &mut Vec<CommandTrustEntry>,
+) {
+    for (key, argv) in runners {
         let is_formal = formal_keys.contains(key);
         let status = if classify_runner_command(key, argv, is_formal)
             == CommandTrustClass::SafeAllowlisted
         {
             CommandTrustStatus::SafeDefault
-        } else if is_runner_trusted(&trust, key, argv) {
+        } else if is_runner_trusted(trust, key, argv) {
             CommandTrustStatus::Trusted
         } else {
             CommandTrustStatus::Untrusted
         };
         entries.push(CommandTrustEntry {
-            scope: "project.toml".into(),
+            scope: scope.to_string(),
             kind: "runner",
             key: key.clone(),
             argv: argv.clone(),
             status,
         });
     }
-    if let Some(ref argv) = ws.config.pdf_compiler {
+    if let Some(argv) = pdf_compiler {
         let is_typst = argv
             .first()
             .and_then(|b| Path::new(b).file_name())
@@ -345,65 +347,46 @@ pub fn inspect_workspace_trust(ws: &Workspace) -> WorkspaceTrustReport {
         let status = if classify_pdf_compiler(argv, is_typst) == CommandTrustClass::SafeAllowlisted
         {
             CommandTrustStatus::SafeDefault
-        } else if is_pdf_compiler_trusted(&trust, argv) {
+        } else if is_pdf_compiler_trusted(trust, argv) {
             CommandTrustStatus::Trusted
         } else {
             CommandTrustStatus::Untrusted
         };
         entries.push(CommandTrustEntry {
-            scope: "project.toml".into(),
+            scope: scope.to_string(),
             kind: "pdf_compiler",
             key: "pdf_compiler".into(),
             argv: argv.clone(),
             status,
         });
     }
+}
+
+pub fn inspect_workspace_trust(ws: &Workspace) -> WorkspaceTrustReport {
+    let trust_path = trust_file_path(&ws.root);
+    let trust = load_trust_file(&ws.root);
+    let formal_keys = formal_lean_runner_keys(ws);
+    let mut entries = Vec::new();
+
+    classify_scope_trust(
+        "project.toml",
+        &ws.config.runners,
+        ws.config.pdf_compiler.as_ref(),
+        &formal_keys,
+        &trust,
+        &mut entries,
+    );
 
     for (slug, td) in &ws.threads {
         let scope = format!("threads/{slug}/thread.toml");
-        for (key, argv) in &td.config.runners {
-            let is_formal = formal_keys.contains(key);
-            let status = if classify_runner_command(key, argv, is_formal)
-                == CommandTrustClass::SafeAllowlisted
-            {
-                CommandTrustStatus::SafeDefault
-            } else if is_runner_trusted(&trust, key, argv) {
-                CommandTrustStatus::Trusted
-            } else {
-                CommandTrustStatus::Untrusted
-            };
-            entries.push(CommandTrustEntry {
-                scope: scope.clone(),
-                kind: "runner",
-                key: key.clone(),
-                argv: argv.clone(),
-                status,
-            });
-        }
-        if let Some(ref argv) = td.config.pdf_compiler {
-            let is_typst = argv
-                .first()
-                .and_then(|b| Path::new(b).file_name())
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    n.eq_ignore_ascii_case("typst") || n.eq_ignore_ascii_case("typst.exe")
-                });
-            let status =
-                if classify_pdf_compiler(argv, is_typst) == CommandTrustClass::SafeAllowlisted {
-                    CommandTrustStatus::SafeDefault
-                } else if is_pdf_compiler_trusted(&trust, argv) {
-                    CommandTrustStatus::Trusted
-                } else {
-                    CommandTrustStatus::Untrusted
-                };
-            entries.push(CommandTrustEntry {
-                scope: scope.clone(),
-                kind: "pdf_compiler",
-                key: "pdf_compiler".into(),
-                argv: argv.clone(),
-                status,
-            });
-        }
+        classify_scope_trust(
+            &scope,
+            &td.config.runners,
+            td.config.pdf_compiler.as_ref(),
+            &formal_keys,
+            &trust,
+            &mut entries,
+        );
     }
 
     WorkspaceTrustReport {

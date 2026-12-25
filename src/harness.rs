@@ -592,6 +592,55 @@ fn is_spools_toml_path(rel: &Path) -> bool {
     comps == ["spools.toml"]
 }
 
+fn check_spool_ref_list(
+    spools: &crate::model::SpoolWorkspaceState,
+    refs: &[String],
+    field: &str,
+    forbid_corpus: bool,
+) -> Option<String> {
+    for raw_ref in refs {
+        let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_ref) else {
+            continue;
+        };
+        let Some(m) = spools.get_mount(mount) else {
+            return Some(format!(
+                "Blocked by autocrank hook: unknown spool mount `@{mount}` in `{field}` (`{raw_ref}`).\n"
+            ));
+        };
+        if forbid_corpus && m.kind.eq_ignore_ascii_case("corpus") {
+            return Some(format!(
+                "Blocked by autocrank hook: `{raw_ref}` is from a `corpus` spool and must be listed in `sources`, not `deps`.\n"
+            ));
+        }
+        if let Ok(Some(reader)) = crate::spool::open_mounted_spool(spools, mount)
+            && reader.get_item(item_id).ok().flatten().is_none()
+        {
+            if let Ok(Some(ret)) = reader.get_retired(item_id) {
+                return Some(format!(
+                    "Blocked by autocrank hook: `{raw_ref}` was retired ({}); replacements: [{}].\n",
+                    ret.reason,
+                    ret.targets.join(", ")
+                ));
+            }
+            let hits = reader.search_fts(mount, item_id, 3).unwrap_or_default();
+            let hint = hits
+                .iter()
+                .map(|h| format!("@{}/{} ({})", h.mount, h.id, h.title))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "Blocked by autocrank hook: unknown spool item `{raw_ref}`.{}\n",
+                if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Closest matches: {hint}")
+                }
+            ));
+        }
+    }
+    None
+}
+
 fn check_pre_card_spool_refs(
     ws_root: &Path,
     rel: &Path,
@@ -609,78 +658,11 @@ fn check_pre_card_spool_refs(
         return None;
     }
     let spools = crate::spool::load_spools_workspace_state(ws_root);
-    for raw_dep in &doc.frontmatter.deps {
-        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_dep) {
-            let Some(m) = spools.get_mount(mount) else {
-                return Some(format!(
-                    "Blocked by autocrank hook: unknown spool mount `@{mount}` in `deps` (`{raw_dep}`).\n"
-                ));
-            };
-            if m.kind.eq_ignore_ascii_case("corpus") {
-                return Some(format!(
-                    "Blocked by autocrank hook: `{raw_dep}` is from a `corpus` spool and must be listed in `sources`, not `deps`.\n"
-                ));
-            }
-            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&spools, mount)
-                && reader.get_item(item_id).ok().flatten().is_none()
-            {
-                if let Ok(Some(ret)) = reader.get_retired(item_id) {
-                    return Some(format!(
-                        "Blocked by autocrank hook: `{raw_dep}` was retired ({}); replacements: [{}].\n",
-                        ret.reason,
-                        ret.targets.join(", ")
-                    ));
-                }
-                let hits = reader.search_fts(mount, item_id, 3).unwrap_or_default();
-                let hint = hits
-                    .iter()
-                    .map(|h| format!("@{}/{} ({})", h.mount, h.id, h.title))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Some(format!(
-                    "Blocked by autocrank hook: unknown spool item `{raw_dep}`.{}\n",
-                    if hint.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" Closest matches: {hint}")
-                    }
-                ));
-            }
-        }
+    if let Some(msg) = check_spool_ref_list(&spools, &doc.frontmatter.deps, "deps", true) {
+        return Some(msg);
     }
-    for raw_src in &doc.frontmatter.sources {
-        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_src) {
-            if spools.get_mount(mount).is_none() {
-                return Some(format!(
-                    "Blocked by autocrank hook: unknown spool mount `@{mount}` in `sources` (`{raw_src}`).\n"
-                ));
-            }
-            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&spools, mount)
-                && reader.get_item(item_id).ok().flatten().is_none()
-            {
-                if let Ok(Some(ret)) = reader.get_retired(item_id) {
-                    return Some(format!(
-                        "Blocked by autocrank hook: `{raw_src}` was retired ({}); replacements: [{}].\n",
-                        ret.reason,
-                        ret.targets.join(", ")
-                    ));
-                }
-                let hits = reader.search_fts(mount, item_id, 3).unwrap_or_default();
-                let hint = hits
-                    .iter()
-                    .map(|h| format!("@{}/{} ({})", h.mount, h.id, h.title))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Some(format!(
-                    "Blocked by autocrank hook: unknown spool item `{raw_src}`.{}\n",
-                    if hint.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" Closest matches: {hint}")
-                    }
-                ));
-            }
-        }
+    if let Some(msg) = check_spool_ref_list(&spools, &doc.frontmatter.sources, "sources", false) {
+        return Some(msg);
     }
     let card_hint = card_slug_from_rel(rel)
         .map(|(th, cid)| format!("{th} {cid}"))

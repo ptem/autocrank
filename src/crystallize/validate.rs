@@ -221,6 +221,25 @@ pub(super) fn validate_rendered_card_invariants(
     validate_card_sources(ws, thread, slug, &doc, opts, blockers);
 }
 
+fn has_indirect_audited_excerpt_cycle(
+    ws: &Workspace,
+    thread: &str,
+    slug: &str,
+    doc: &ClaimDoc,
+    mut seeds: Vec<(String, String)>,
+) -> Option<String> {
+    let audited = doc.frontmatter.audited_excerpt.as_ref()?;
+    let (asid, Some(aeslug)) = crate::library::parse_source_ref(audited) else {
+        return None;
+    };
+    collect_upstream_excerpt_seeds(ws, thread, slug, &doc.frontmatter.deps, &mut seeds);
+    let visited = ws.library.walk_excerpt_bfs(seeds, None);
+    visited
+        .iter()
+        .any(|v| v.source_id == asid && v.excerpt_slug == aeslug)
+        .then(|| audited.clone())
+}
+
 pub(super) fn validate_card_sources(
     ws: &Workspace,
     thread: &str,
@@ -244,19 +263,10 @@ pub(super) fn validate_card_sources(
             ));
         }
     }
-    if let Some(ref audited) = doc.frontmatter.audited_excerpt
-        && let (asid, Some(aeslug)) = crate::library::parse_source_ref(audited)
-    {
-        collect_upstream_excerpt_seeds(ws, thread, slug, &doc.frontmatter.deps, &mut seeds);
-        let visited = ws.library.walk_excerpt_bfs(seeds, None);
-        if visited
-            .iter()
-            .any(|v| v.source_id == asid && v.excerpt_slug == aeslug)
-        {
-            blockers.push(format!(
-                "indirect circular `audited_excerpt` cycle involving `{audited}`"
-            ));
-        }
+    if let Some(audited) = has_indirect_audited_excerpt_cycle(ws, thread, slug, doc, seeds) {
+        blockers.push(format!(
+            "indirect circular `audited_excerpt` cycle involving `{audited}`"
+        ));
     }
 }
 
@@ -266,29 +276,26 @@ pub(super) fn collect_workspace_audited_excerpt_cycles(
     let mut out = BTreeSet::new();
     for (thread, td) in &ws.threads {
         for (slug, doc) in &td.claims {
-            let Some(ref audited) = doc.frontmatter.audited_excerpt else {
+            if doc.frontmatter.audited_excerpt.is_none() {
                 continue;
-            };
-            let (asid, Some(aeslug)) = crate::library::parse_source_ref(audited) else {
-                continue;
-            };
-            let mut seeds = Vec::new();
-            for raw_src in &doc.frontmatter.sources {
-                if let (sid, Some(eslug)) = crate::library::parse_source_ref(raw_src) {
-                    seeds.push((sid.to_string(), eslug.to_string()));
-                }
             }
-            collect_upstream_excerpt_seeds(ws, thread, slug, &doc.frontmatter.deps, &mut seeds);
-            let visited = ws.library.walk_excerpt_bfs(seeds, None);
-            if visited
-                .iter()
-                .any(|v| v.source_id == asid && v.excerpt_slug == aeslug)
+            let mut seeds = Vec::new();
+            push_card_excerpt_seeds(&doc.frontmatter.sources, &mut seeds);
+            if let Some(audited) = has_indirect_audited_excerpt_cycle(ws, thread, slug, doc, seeds)
             {
-                out.insert((thread.clone(), slug.clone(), audited.clone()));
+                out.insert((thread.clone(), slug.clone(), audited));
             }
         }
     }
     out
+}
+
+fn push_card_excerpt_seeds(sources: &[String], seeds: &mut Vec<(String, String)>) {
+    for raw_src in sources {
+        if let (sid, Some(eslug)) = crate::library::parse_source_ref(raw_src) {
+            seeds.push((sid.to_string(), eslug.to_string()));
+        }
+    }
 }
 
 fn collect_upstream_excerpt_seeds(
@@ -313,11 +320,7 @@ fn collect_upstream_excerpt_seeds(
         let Some(cd) = ws.card(&k.thread, &k.card) else {
             continue;
         };
-        for raw_src in &cd.frontmatter.sources {
-            if let (sid, Some(eslug)) = crate::library::parse_source_ref(raw_src) {
-                seeds.push((sid.to_string(), eslug.to_string()));
-            }
-        }
+        push_card_excerpt_seeds(&cd.frontmatter.sources, seeds);
         for dep in &cd.frontmatter.deps {
             if let Some((dt, dc)) = resolve_dep_key(&k.thread, dep) {
                 let dk = CardKey::new(&dt, &dc);

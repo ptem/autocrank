@@ -116,25 +116,9 @@ fn is_under_default_masked_root(p: &Path) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn is_under_seatbelt_system_root(p: &Path) -> bool {
-    [
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/Library",
-        "/Applications",
-        "/opt/homebrew",
-        "/opt/local",
-        "/nix/store",
-        "/etc",
-        "/private/etc",
-        "/var/db",
-        "/private/var/db",
-        "/private/var/select",
-        "/dev",
-    ]
-    .iter()
-    .any(|root| p.starts_with(root))
+    super::seatbelt::SEATBELT_SYSTEM_RO_ROOTS
+        .iter()
+        .any(|root| p.starts_with(root))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]

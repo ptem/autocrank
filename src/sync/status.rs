@@ -22,38 +22,11 @@ pub(super) async fn detect_default_branch(root: &Path, current_branch: &str) -> 
     {
         return name.to_string();
     }
-    for cand in ["main", "master"] {
-        if run_git_raw(
-            root,
-            &[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/remotes/origin/{cand}"),
-            ],
-            None,
-        )
-        .await
-        .is_ok_and(|o| o.success())
-        {
-            return cand.to_string();
-        }
-    }
-    for cand in ["main", "master"] {
-        if run_git_raw(
-            root,
-            &[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{cand}"),
-            ],
-            None,
-        )
-        .await
-        .is_ok_and(|o| o.success())
-        {
-            return cand.to_string();
+    for prefix in ["refs/remotes/origin/", "refs/heads/"] {
+        for cand in ["main", "master"] {
+            if ref_exists(root, &format!("{prefix}{cand}")).await {
+                return cand.to_string();
+            }
         }
     }
     current_branch.to_string()
@@ -680,5 +653,23 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
         conflicts,
         dirty_paths,
         skipped_paths: wt.skipped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{git_ok, init_git_repo_and_commit};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn detect_default_branch_prefers_origin_master_over_local_main() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        init_git_repo_and_commit(root, "init");
+        let sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+        git_ok(root, &["update-ref", "refs/remotes/origin/master", &sha]);
+        assert_eq!(detect_default_branch(root, "feature").await, "master");
     }
 }

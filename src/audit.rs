@@ -370,43 +370,6 @@ fn is_local_only_ignored_path(rel: &str) -> bool {
     EXACT.contains(&norm) || PREFIXES.iter().any(|p| norm.starts_with(p))
 }
 
-fn parse_porcelain_z_paths(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let end = bytes[idx..]
-            .iter()
-            .position(|&b| b == 0)
-            .map_or(bytes.len(), |off| idx + off);
-        let rec = &bytes[idx..end];
-        idx = end + 1;
-        if rec.len() < 4 {
-            continue;
-        }
-        let x = rec[0] as char;
-        let y = rec[1] as char;
-        let path1 = String::from_utf8_lossy(&rec[3..]).to_string();
-        if !path1.is_empty() {
-            out.push(path1);
-        }
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            // Skip or record the original path in rename/copy pairs
-            if idx < bytes.len() {
-                let end2 = bytes[idx..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map_or(bytes.len(), |off| idx + off);
-                let orig = String::from_utf8_lossy(&bytes[idx..end2]).to_string();
-                if !orig.is_empty() {
-                    out.push(orig);
-                }
-                idx = end2 + 1;
-            }
-        }
-    }
-    out
-}
-
 fn is_path_in_thread_prereqs(
     rel: &str,
     thread_slug: &str,
@@ -496,15 +459,17 @@ fn probe_git_audit_info(
         .filter(|o| o.status.success());
     let mut dirty_set = BTreeSet::new();
     if let Some(out) = status_out {
-        for raw in parse_porcelain_z_paths(&out.stdout) {
-            let rel = if !prefix.is_empty() {
-                raw.strip_prefix(&prefix).unwrap_or(&raw)
-            } else {
-                &raw
-            };
-            let clean = rel.trim_start_matches("./");
-            if !clean.is_empty() && !is_local_only_ignored_path(clean) {
-                dirty_set.insert(clean.to_string());
+        for entry in crate::git::parse_porcelain_z(&out.stdout) {
+            for raw in std::iter::once(entry.path).chain(entry.orig_path) {
+                let rel = if !prefix.is_empty() {
+                    raw.strip_prefix(&prefix).unwrap_or(&raw)
+                } else {
+                    &raw
+                };
+                let clean = rel.trim_start_matches("./");
+                if !clean.is_empty() && !is_local_only_ignored_path(clean) {
+                    dirty_set.insert(clean.to_string());
+                }
             }
         }
     } else {
@@ -2109,27 +2074,12 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
 mod tests {
     use super::*;
     use crate::merkle::{current_check_file_hashes, evaluate_workspace};
+    use crate::test_support::{git_ok, init_git_repo, init_git_repo_and_commit};
     use crate::workspace::{create_thread, init_workspace};
     use crate::workspace_ops::lock_card_statement;
     use chrono::Utc;
     use std::fs;
-    use std::process::Command;
     use tempfile::tempdir;
-
-    fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 
     #[test]
     fn audit_tiers_are_mutually_exclusive_root_is_deterministic_and_paths_sanitized() {
@@ -2206,11 +2156,7 @@ mod tests {
         )
         .unwrap();
 
-        run_git(root, &["init", "-b", "main"]);
-        run_git(root, &["config", "user.email", "test@example.com"]);
-        run_git(root, &["config", "user.name", "Test"]);
-        run_git(root, &["add", "-A"]);
-        run_git(root, &["commit", "-m", "initial"]);
+        init_git_repo_and_commit(root, "initial");
 
         // Run check + lock + referee pass + prior gap on c1
         let ws0 = Workspace::load(root).unwrap();
@@ -2269,8 +2215,8 @@ mod tests {
             None,
         );
         ws1.save_evidence("t1", "c1", &ev1).unwrap();
-        run_git(root, &["add", "-A"]);
-        run_git(root, &["commit", "-m", "record c1 evidence"]);
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-m", "record c1 evidence"]);
 
         let ws2 = Workspace::load(root).unwrap();
         let eval2 = evaluate_workspace(&ws2);
@@ -2333,7 +2279,7 @@ mod tests {
         assert_eq!(rep_after_notes.math_merkle_root, root_before);
 
         // Dirty file strictly outside t1's prerequisites shows `(dirty; clean in thread prerequisites)`
-        run_git(root, &["checkout", "--", "threads/t1/cards/c1.md"]);
+        git_ok(root, &["checkout", "--", "threads/t1/cards/c1.md"]);
         fs::write(
             root.join("threads/t2/cards/unrelated.md"),
             "+++\ntitle = \"Unrelated\"\n+++\n\n## Statement\n\nX.\n\n## Proof\n\nY.\n",
@@ -2448,20 +2394,18 @@ mod tests {
         assert_eq!(rep0.git.summary, "no git repository");
 
         // 2. Unborn HEAD (git init without any commit)
-        run_git(d_nogit.path(), &["init", "-b", "main"]);
+        init_git_repo(d_nogit.path());
         let rep_unborn = build_audit_report(&ws0, &ev0, &DriversFile::default(), None).unwrap();
         assert!(rep_unborn.git.in_git_repo);
         assert!(rep_unborn.git.unborn);
         assert!(rep_unborn.git.summary.starts_with("unborn (dirty:"));
 
         // 3. Linked git worktree: ensure_ledger_git_exclude writes into git common info/exclude
-        run_git(d_nogit.path(), &["config", "user.email", "t@example.com"]);
-        run_git(d_nogit.path(), &["config", "user.name", "T"]);
-        run_git(d_nogit.path(), &["add", "-A"]);
-        run_git(d_nogit.path(), &["commit", "-m", "init"]);
+        git_ok(d_nogit.path(), &["add", "-A"]);
+        git_ok(d_nogit.path(), &["commit", "-m", "init"]);
         let wt_parent = tempdir().unwrap();
         let wt_dir = wt_parent.path().join("wt1");
-        run_git(
+        git_ok(
             d_nogit.path(),
             &[
                 "worktree",

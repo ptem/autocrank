@@ -695,31 +695,26 @@ pub fn repo_settings_path(ws_root: &Path) -> Option<PathBuf> {
     repo_config_dir(ws_root).map(|d| d.join("local.toml"))
 }
 
+fn fail_closed_local_settings() -> LocalSettingsFile {
+    // Fail closed on unreadable or malformed local settings so a syntax typo in repo-local
+    // `local.toml` can never defeat a revocation of global `true` or looser `[sandbox]`.
+    LocalSettingsFile {
+        allow_unattended_workers: Some(false),
+        allow_unsandboxed_lab_scripts: Some(false),
+        referee_eval: Some(RefereeEvalMode::Off),
+        sandbox: Some(SandboxConfigFile::fail_closed_sentinel()),
+        ..LocalSettingsFile::default()
+    }
+}
+
 pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
     if !path.is_file() {
         return LocalSettingsFile::default();
     }
-    let Ok(raw) = fs::read_to_string(path) else {
-        return LocalSettingsFile {
-            allow_unattended_workers: Some(false),
-            allow_unsandboxed_lab_scripts: Some(false),
-            referee_eval: Some(RefereeEvalMode::Off),
-            sandbox: Some(SandboxConfigFile::fail_closed_sentinel()),
-            ..LocalSettingsFile::default()
-        };
-    };
-    match toml::from_str(&raw) {
-        Ok(cfg) => cfg,
-        Err(_) => LocalSettingsFile {
-            // Fail closed on malformed local settings so a syntax typo in repo-local
-            // `local.toml` can never defeat a revocation of global `true` or looser `[sandbox]`.
-            allow_unattended_workers: Some(false),
-            allow_unsandboxed_lab_scripts: Some(false),
-            referee_eval: Some(RefereeEvalMode::Off),
-            sandbox: Some(SandboxConfigFile::fail_closed_sentinel()),
-            ..LocalSettingsFile::default()
-        },
-    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| toml::from_str(&raw).ok())
+        .unwrap_or_else(fail_closed_local_settings)
 }
 
 /// Strictly read and parse a local settings TOML file, returning `Default` only when absent

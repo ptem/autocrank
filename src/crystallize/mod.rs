@@ -808,6 +808,30 @@ fn simulate_create_new(
     }
 }
 
+fn apply_simulated_card_update(
+    ctx: &mut RowSimCtx<'_>,
+    slug: &str,
+    raw: &str,
+    blockers: &mut Vec<String>,
+) {
+    validate_rendered_card_invariants(ctx.ws_clone, ctx.thread, slug, raw, &ctx.opts, blockers);
+    if blockers.is_empty()
+        && let Ok(doc) = parse_claim_file(raw)
+    {
+        if let Some(td) = ctx.ws_clone.threads.get_mut(ctx.thread) {
+            td.claims.insert(slug.to_string(), doc);
+        }
+        let is_new = ctx.card_buffers.get(slug).is_some_and(|(_, n)| *n);
+        ctx.card_buffers
+            .insert(slug.to_string(), (raw.to_string(), is_new));
+        if !ctx.updated_cards.iter().any(|s| s == slug)
+            && !ctx.created_cards.iter().any(|s| s == slug)
+        {
+            ctx.updated_cards.push(slug.to_string());
+        }
+    }
+}
+
 fn simulate_update_proof(
     index: usize,
     slug: &str,
@@ -850,29 +874,7 @@ fn simulate_update_proof(
             return empty_row_preview(index, "update_proof", slug, blockers);
         }
     };
-    validate_rendered_card_invariants(
-        ctx.ws_clone,
-        ctx.thread,
-        slug,
-        &raw,
-        &ctx.opts,
-        &mut blockers,
-    );
-    if blockers.is_empty()
-        && let Ok(doc) = parse_claim_file(&raw)
-    {
-        if let Some(td) = ctx.ws_clone.threads.get_mut(ctx.thread) {
-            td.claims.insert(slug.to_string(), doc);
-        }
-        let is_new = ctx.card_buffers.get(slug).is_some_and(|(_, n)| *n);
-        ctx.card_buffers
-            .insert(slug.to_string(), (raw.clone(), is_new));
-        if !ctx.updated_cards.iter().any(|s| s == slug)
-            && !ctx.created_cards.iter().any(|s| s == slug)
-        {
-            ctx.updated_cards.push(slug.to_string());
-        }
-    }
+    apply_simulated_card_update(ctx, slug, &raw, &mut blockers);
     CrystallizeRowPreview {
         index,
         action: "update_proof".to_string(),
@@ -936,29 +938,7 @@ fn simulate_link_existing(
             return empty_row_preview(index, "link_existing", slug, blockers);
         }
     };
-    validate_rendered_card_invariants(
-        ctx.ws_clone,
-        ctx.thread,
-        slug,
-        &raw,
-        &ctx.opts,
-        &mut blockers,
-    );
-    if blockers.is_empty()
-        && let Ok(doc) = parse_claim_file(&raw)
-    {
-        if let Some(td) = ctx.ws_clone.threads.get_mut(ctx.thread) {
-            td.claims.insert(slug.to_string(), doc);
-        }
-        let is_new = ctx.card_buffers.get(slug).is_some_and(|(_, n)| *n);
-        ctx.card_buffers
-            .insert(slug.to_string(), (raw.clone(), is_new));
-        if !ctx.updated_cards.iter().any(|s| s == slug)
-            && !ctx.created_cards.iter().any(|s| s == slug)
-        {
-            ctx.updated_cards.push(slug.to_string());
-        }
-    }
+    apply_simulated_card_update(ctx, slug, &raw, &mut blockers);
 
     CrystallizeRowPreview {
         index,

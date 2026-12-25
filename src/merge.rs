@@ -341,23 +341,14 @@ pub fn merge_toml_tables_3way(
         }
     }
     for k in top_keys {
-        let bv = b_root.get(&k);
-        let ov = o_root.get(&k);
-        let tv = t_root.get(&k);
-        if ov == tv {
-            if let Some(v) = ov {
+        match pick_3way(b_root.get(&k), o_root.get(&k), t_root.get(&k)) {
+            MergePick::Take(Some(v)) => {
                 merged_root.insert(k, v.clone());
             }
-        } else if ov == bv {
-            if let Some(v) = tv {
-                merged_root.insert(k, v.clone());
+            MergePick::Take(None) => {}
+            MergePick::Diverged(_, _) => {
+                conflicts.push(format!("conflicting edits to top-level key `{k}`"));
             }
-        } else if tv == bv {
-            if let Some(v) = ov {
-                merged_root.insert(k, v.clone());
-            }
-        } else {
-            conflicts.push(format!("conflicting edits to top-level key `{k}`"));
         }
     }
 
@@ -384,23 +375,14 @@ pub fn merge_toml_tables_3way(
 
         let mut merged_sub = toml::map::Map::new();
         for k in entry_keys {
-            let bv = b_sub.get(&k);
-            let ov = o_sub.get(&k);
-            let tv = t_sub.get(&k);
-            if ov == tv {
-                if let Some(v) = ov {
+            match pick_3way(b_sub.get(&k), o_sub.get(&k), t_sub.get(&k)) {
+                MergePick::Take(Some(v)) => {
                     merged_sub.insert(k, v.clone());
                 }
-            } else if ov == bv {
-                if let Some(v) = tv {
-                    merged_sub.insert(k, v.clone());
+                MergePick::Take(None) => {}
+                MergePick::Diverged(_, _) => {
+                    conflicts.push(format!("conflicting edits to `[{table_key}.{k}]`"));
                 }
-            } else if tv == bv {
-                if let Some(v) = ov {
-                    merged_sub.insert(k, v.clone());
-                }
-            } else {
-                conflicts.push(format!("conflicting edits to `[{table_key}.{k}]`"));
             }
         }
 
@@ -547,57 +529,20 @@ pub fn merge_spool_pins_3way(
                 ));
             }
 
-            let mut pin_keys: BTreeSet<&str> = BTreeSet::new();
-            if let Some(b) = b_opt {
-                pin_keys.extend(b.pins.keys().map(String::as_str));
-            }
-            pin_keys.extend(o.pins.keys().map(String::as_str));
-            pin_keys.extend(t.pins.keys().map(String::as_str));
-            let mut pins = BTreeMap::new();
-            for k in pin_keys {
-                let bv = b_opt.and_then(|b| b.pins.get(k));
-                let ov = o.pins.get(k);
-                let tv = t.pins.get(k);
-                let chosen = if ov == tv {
-                    ov.cloned()
-                } else if ov == bv {
-                    tv.cloned()
-                } else if tv == bv {
-                    ov.cloned()
-                } else {
-                    conflicts.push(format!("divergent spool pin for item `{k}`"));
-                    None
-                };
-                if let Some(v) = chosen {
-                    pins.insert(k.to_string(), v);
-                }
-            }
-
-            let mut susp_keys: BTreeSet<&str> = BTreeSet::new();
-            if let Some(b) = b_opt {
-                susp_keys.extend(b.suspect.keys().map(String::as_str));
-            }
-            susp_keys.extend(o.suspect.keys().map(String::as_str));
-            susp_keys.extend(t.suspect.keys().map(String::as_str));
-            let mut suspect = BTreeMap::new();
-            for k in susp_keys {
-                let bv = b_opt.and_then(|b| b.suspect.get(k));
-                let ov = o.suspect.get(k);
-                let tv = t.suspect.get(k);
-                let chosen = if ov == tv {
-                    ov.cloned()
-                } else if ov == bv {
-                    tv.cloned()
-                } else if tv == bv {
-                    ov.cloned()
-                } else {
-                    conflicts.push(format!("divergent suspect status for spool item `{k}`"));
-                    None
-                };
-                if let Some(v) = chosen {
-                    suspect.insert(k.to_string(), v);
-                }
-            }
+            let pins = merge_btree_map_3way(
+                b_opt.map(|b| &b.pins),
+                &o.pins,
+                &t.pins,
+                |k| format!("divergent spool pin for item `{k}`"),
+                &mut conflicts,
+            );
+            let suspect = merge_btree_map_3way(
+                b_opt.map(|b| &b.suspect),
+                &o.suspect,
+                &t.suspect,
+                |k| format!("divergent suspect status for spool item `{k}`"),
+                &mut conflicts,
+            );
 
             if !conflicts.is_empty() {
                 MergeOutcome::Conflict { reasons: conflicts }
@@ -833,6 +778,58 @@ fn pick_human_signoff(
     }
 }
 
+enum MergePick<'a, V> {
+    Take(Option<&'a V>),
+    Diverged(Option<&'a V>, Option<&'a V>),
+}
+
+/// Commutative, idempotent 3-way equality resolver for an optional value slot.
+fn pick_3way<'a, V: PartialEq>(
+    base: Option<&'a V>,
+    ours: Option<&'a V>,
+    theirs: Option<&'a V>,
+) -> MergePick<'a, V> {
+    if ours == theirs || theirs == base {
+        MergePick::Take(ours)
+    } else if ours == base {
+        MergePick::Take(theirs)
+    } else {
+        MergePick::Diverged(ours, theirs)
+    }
+}
+
+/// Commutative, idempotent 3-way merger for keyed `BTreeMap`s.
+/// Divergent keys are omitted from the returned map and recorded in `conflicts` (all callers
+/// return `MergeOutcome::Conflict` / `Err` whenever `conflicts` is non-empty).
+fn merge_btree_map_3way<V: PartialEq + Clone>(
+    base: Option<&BTreeMap<String, V>>,
+    ours: &BTreeMap<String, V>,
+    theirs: &BTreeMap<String, V>,
+    conflict_msg: impl Fn(&str) -> String,
+    conflicts: &mut Vec<String>,
+) -> BTreeMap<String, V> {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    if let Some(bm) = base {
+        keys.extend(bm.keys().map(String::as_str));
+    }
+    keys.extend(ours.keys().map(String::as_str));
+    keys.extend(theirs.keys().map(String::as_str));
+
+    let mut out = BTreeMap::new();
+    for k in keys {
+        match pick_3way(base.and_then(|m| m.get(k)), ours.get(k), theirs.get(k)) {
+            MergePick::Take(Some(v)) => {
+                out.insert(k.to_string(), v.clone());
+            }
+            MergePick::Take(None) => {}
+            MergePick::Diverged(_, _) => {
+                conflicts.push(conflict_msg(k));
+            }
+        }
+    }
+    out
+}
+
 /// Hash-aware, epistemically conservative 3-way merger for `.evidence/<thread>/<card>.json`.
 /// Must run AFTER card and check-script merges so `current_merkle_hash`, `legacy_merkle_hash`,
 /// and `current_check_hashes` reflect the post-merge workspace state.
@@ -841,34 +838,14 @@ pub(super) fn merge_extra_json_maps(
     ours: &BTreeMap<String, serde_json::Value>,
     theirs: &BTreeMap<String, serde_json::Value>,
 ) -> std::result::Result<BTreeMap<String, serde_json::Value>, Vec<String>> {
-    let mut keys: BTreeSet<&String> = BTreeSet::new();
-    for m in [base, ours, theirs] {
-        for k in m.keys() {
-            keys.insert(k);
-        }
-    }
-    let mut merged = BTreeMap::new();
     let mut conflicts = Vec::new();
-    for k in keys {
-        let bv = base.get(k);
-        let ov = ours.get(k);
-        let tv = theirs.get(k);
-        if ov == tv {
-            if let Some(v) = ov {
-                merged.insert(k.clone(), v.clone());
-            }
-        } else if ov == bv {
-            if let Some(v) = tv {
-                merged.insert(k.clone(), v.clone());
-            }
-        } else if tv == bv {
-            if let Some(v) = ov {
-                merged.insert(k.clone(), v.clone());
-            }
-        } else {
-            conflicts.push(format!("conflicting extra receipt field `{k}`"));
-        }
-    }
+    let merged = merge_btree_map_3way(
+        Some(base),
+        ours,
+        theirs,
+        |k| format!("conflicting extra receipt field `{k}`"),
+        &mut conflicts,
+    );
     if conflicts.is_empty() {
         Ok(merged)
     } else {
@@ -942,29 +919,23 @@ pub fn merge_evidence_3way(
     }
     let mut merged_checks = BTreeMap::new();
     for cid in &check_ids {
-        let bv = b.checks.get(*cid);
-        let ov = o.checks.get(*cid);
-        let tv = t.checks.get(*cid);
-        if ov == tv {
-            if let Some(r) = ov {
+        match pick_3way(b.checks.get(*cid), o.checks.get(*cid), t.checks.get(*cid)) {
+            MergePick::Take(Some(r)) => {
                 merged_checks.insert((*cid).clone(), r.clone());
             }
-        } else if ov == bv {
-            if let Some(r) = tv {
-                merged_checks.insert((*cid).clone(), r.clone());
+            MergePick::Take(None) => {}
+            MergePick::Diverged(Some(or), Some(tr)) => {
+                let cur_fh = current_check_hashes.get(*cid).map(String::as_str);
+                merged_checks.insert(
+                    (*cid).clone(),
+                    pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hashes, cur_fh),
+                );
             }
-        } else if tv == bv {
-            if let Some(r) = ov {
-                merged_checks.insert((*cid).clone(), r.clone());
+            MergePick::Diverged(ov, tv) => {
+                if let Some(r) = ov.or(tv) {
+                    merged_checks.insert((*cid).clone(), r.clone());
+                }
             }
-        } else if let (Some(or), Some(tr)) = (ov, tv) {
-            let cur_fh = current_check_hashes.get(*cid).map(String::as_str);
-            merged_checks.insert(
-                (*cid).clone(),
-                pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hashes, cur_fh),
-            );
-        } else if let Some(r) = ov.or(tv) {
-            merged_checks.insert((*cid).clone(), r.clone());
         }
     }
 
@@ -981,21 +952,19 @@ pub fn merge_evidence_3way(
         };
 
     // 3. Merge `human_signoff`.
-    let merged_signoff = if o.human_signoff == t.human_signoff {
-        o.human_signoff.clone()
-    } else if o.human_signoff == b.human_signoff {
-        t.human_signoff.clone()
-    } else if t.human_signoff == b.human_signoff {
-        o.human_signoff.clone()
-    } else if let (Some(oh), Some(th)) = (&o.human_signoff, &t.human_signoff) {
-        Some(pick_human_signoff(
+    let merged_signoff = match pick_3way(
+        b.human_signoff.as_ref(),
+        o.human_signoff.as_ref(),
+        t.human_signoff.as_ref(),
+    ) {
+        MergePick::Take(h) => h.cloned(),
+        MergePick::Diverged(Some(oh), Some(th)) => Some(pick_human_signoff(
             oh,
             th,
             current_merkle_hash,
             legacy_merkle_hashes,
-        ))
-    } else {
-        o.human_signoff.clone().or_else(|| t.human_signoff.clone())
+        )),
+        MergePick::Diverged(oh, th) => oh.or(th).cloned(),
     };
 
     // 4. Merge `(locked_statement_hash, locked_interface_hash)` as one atomic pair so concurrent

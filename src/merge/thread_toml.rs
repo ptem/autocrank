@@ -1,7 +1,7 @@
-use super::{MergeOutcome, StructuredFileKind, merge_toml_tables_3way};
+use super::{MergeOutcome, StructuredFileKind, merge_btree_map_3way, merge_toml_tables_3way};
 use crate::model::{ThreadConfig, ThreadStatus};
 use anyhow::{Context, Result, anyhow};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 fn merge_string_set_3way(base: &[String], ours: &[String], theirs: &[String]) -> Vec<String> {
     let b: BTreeSet<&str> = base.iter().map(String::as_str).collect();
@@ -35,42 +35,6 @@ fn merge_scalar<T: PartialEq>(
         conflicts.push(format!("divergent edits to `thread.toml` field `{name}`"));
         ours
     }
-}
-
-fn merge_map_3way<V: PartialEq + Clone>(
-    label: &str,
-    base: Option<&BTreeMap<String, V>>,
-    ours: &BTreeMap<String, V>,
-    theirs: &BTreeMap<String, V>,
-    conflicts: &mut Vec<String>,
-) -> BTreeMap<String, V> {
-    let mut keys: BTreeSet<&str> = BTreeSet::new();
-    if let Some(bm) = base {
-        keys.extend(bm.keys().map(String::as_str));
-    }
-    keys.extend(ours.keys().map(String::as_str));
-    keys.extend(theirs.keys().map(String::as_str));
-
-    let mut out = BTreeMap::new();
-    for k in keys {
-        let bv = base.and_then(|m| m.get(k));
-        let ov = ours.get(k);
-        let tv = theirs.get(k);
-        let chosen = if ov == tv {
-            ov.cloned()
-        } else if ov == bv {
-            tv.cloned()
-        } else if tv == bv {
-            ov.cloned()
-        } else {
-            conflicts.push(format!("divergent edits to `thread.toml` {label} `{k}`"));
-            ov.cloned()
-        };
-        if let Some(v) = chosen {
-            out.insert(k.to_string(), v);
-        }
-    }
-    out
 }
 
 /// Dispatch 3-way TOML merge for any structured TOML file (`conventions.toml`, `sources.toml`,
@@ -202,18 +166,18 @@ pub fn merge_thread_toml_3way(
                 &ov.imports,
                 &tv.imports,
             );
-            let runners = merge_map_3way(
-                "runner",
+            let runners = merge_btree_map_3way(
                 bv_opt.as_ref().map(|x| &x.runners),
                 &ov.runners,
                 &tv.runners,
+                |k| format!("divergent edits to `thread.toml` runner `{k}`"),
                 &mut conflicts,
             );
-            let extra = merge_map_3way(
-                "extra key",
+            let extra = merge_btree_map_3way(
                 bv_opt.as_ref().map(|x| &x.extra),
                 &ov.extra,
                 &tv.extra,
+                |k| format!("divergent edits to `thread.toml` extra key `{k}`"),
                 &mut conflicts,
             );
 

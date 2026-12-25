@@ -233,6 +233,18 @@ fn append_env_paths(
     std::env::join_paths(combined).ok()
 }
 
+fn apply_python_scratch_env(cmd: &mut impl EnvCommandTarget, root: &SandboxEnvRoot) -> Result<()> {
+    ensure_subdirs(root, &["tmp", "home", "mpl", "cache", "dot_sage"])?;
+    let p = root.path();
+    set_str_env(cmd, "TMPDIR", p.join("tmp"));
+    set_str_env(cmd, "HOME", p.join("home"));
+    set_str_env(cmd, "DOT_SAGE", p.join("dot_sage"));
+    set_str_env(cmd, "MPLCONFIGDIR", p.join("mpl"));
+    set_str_env(cmd, "XDG_CACHE_HOME", p.join("cache"));
+    set_str_env(cmd, "MPLBACKEND", "Agg");
+    Ok(())
+}
+
 pub(crate) fn apply_scrubbed_env_target(
     cmd: &mut impl EnvCommandTarget,
     profile: RunnerEnvProfile,
@@ -257,30 +269,16 @@ pub(crate) fn apply_scrubbed_env_target(
         RunnerEnvProfile::LabScript => {
             let root =
                 env_root.ok_or_else(|| anyhow!("LabScript profile requires sandbox env_root"))?;
-            ensure_subdirs(root, &["tmp", "home", "mpl", "cache", "dot_sage"])?;
-            let p = root.path();
-            set_str_env(cmd, "TMPDIR", p.join("tmp"));
-            set_str_env(cmd, "HOME", p.join("home"));
-            set_str_env(cmd, "DOT_SAGE", p.join("dot_sage"));
-            set_str_env(cmd, "MPLCONFIGDIR", p.join("mpl"));
-            set_str_env(cmd, "XDG_CACHE_HOME", p.join("cache"));
+            apply_python_scratch_env(cmd, root)?;
             set_str_env(cmd, "PYTHONUNBUFFERED", "1");
-            set_str_env(cmd, "MPLBACKEND", "Agg");
         }
         RunnerEnvProfile::RefereeEval => {
             let root =
                 env_root.ok_or_else(|| anyhow!("RefereeEval profile requires sandbox env_root"))?;
-            ensure_subdirs(root, &["tmp", "home", "mpl", "cache", "dot_sage"])?;
-            let p = root.path();
-            set_str_env(cmd, "TMPDIR", p.join("tmp"));
-            set_str_env(cmd, "HOME", p.join("home"));
-            set_str_env(cmd, "DOT_SAGE", p.join("dot_sage"));
-            set_str_env(cmd, "MPLCONFIGDIR", p.join("mpl"));
-            set_str_env(cmd, "XDG_CACHE_HOME", p.join("cache"));
+            apply_python_scratch_env(cmd, root)?;
             set_str_env(cmd, "PYTHONNOUSERSITE", "1");
             set_str_env(cmd, "PYTHONUNBUFFERED", "1");
             set_str_env(cmd, "PYTHONDONTWRITEBYTECODE", "1");
-            set_str_env(cmd, "MPLBACKEND", "Agg");
             set_str_env(cmd, "OPENBLAS_NUM_THREADS", "1");
             set_str_env(cmd, "OMP_NUM_THREADS", "1");
         }
@@ -302,14 +300,7 @@ pub(crate) fn apply_scrubbed_env_target(
             // When sandboxed, redirect HOME/TMPDIR/caches into writable sandbox scratch so
             // fontconfig/matplotlib/Sage never hit 1 MiB `/home` ENOSPC or missing host TMPDIR.
             if let Some(root) = env_root {
-                ensure_subdirs(root, &["tmp", "home", "mpl", "cache", "dot_sage"])?;
-                let p = root.path();
-                set_str_env(cmd, "TMPDIR", p.join("tmp"));
-                set_str_env(cmd, "HOME", p.join("home"));
-                set_str_env(cmd, "DOT_SAGE", p.join("dot_sage"));
-                set_str_env(cmd, "MPLCONFIGDIR", p.join("mpl"));
-                set_str_env(cmd, "XDG_CACHE_HOME", p.join("cache"));
-                set_str_env(cmd, "MPLBACKEND", "Agg");
+                apply_python_scratch_env(cmd, root)?;
             }
         }
         RunnerEnvProfile::LeanFormal => {
