@@ -151,11 +151,8 @@ pub enum HttpFetchPolicy {
     PublicHttps,
 }
 
-pub fn build_safe_http_client(
-    policy: HttpFetchPolicy,
-    timeout_secs: u64,
-) -> Result<reqwest::Client> {
-    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+fn build_redirect_policy(policy: HttpFetchPolicy) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             attempt.error("too many redirects")
         } else {
@@ -171,13 +168,32 @@ pub fn build_safe_http_client(
                 attempt.follow()
             }
         }
-    });
+    })
+}
+
+pub fn build_safe_http_client(
+    policy: HttpFetchPolicy,
+    timeout_secs: u64,
+) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent("autocrank/0.1 (math research workbench)")
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
-        .redirect(redirect)
+        .redirect(build_redirect_policy(policy))
+        .build()?)
+}
+
+fn build_safe_streaming_http_client(
+    policy: HttpFetchPolicy,
+    read_timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("autocrank/0.1 (math research workbench)")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
+        .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
+        .redirect(build_redirect_policy(policy))
         .build()?)
 }
 
@@ -206,19 +222,19 @@ pub(crate) async fn read_bounded_bytes(
 }
 
 /// Stream a public HTTPS URL directly to a temporary file beside `dest_path`, computing its
-/// SHA-256 on the fly with strict byte bounds and atomic rename on completion.
+/// SHA-256 on the fly with strict byte bounds, per-chunk idle read timeout, and atomic rename.
 pub async fn download_url_to_file_sha256(
     url_str: &str,
     dest_path: &Path,
     max_bytes: u64,
-    timeout_secs: u64,
+    read_timeout_secs: u64,
     label: &str,
 ) -> Result<(u64, String)> {
     let parsed = url::Url::parse(url_str).with_context(|| format!("invalid URL `{url_str}`"))?;
     if !is_safe_public_https_url(&parsed) {
         bail!("refusing non-HTTPS or non-public URL `{url_str}`");
     }
-    let client = build_safe_http_client(HttpFetchPolicy::PublicHttps, timeout_secs)?;
+    let client = build_safe_streaming_http_client(HttpFetchPolicy::PublicHttps, read_timeout_secs)?;
     let mut resp = client
         .get(parsed)
         .send()

@@ -1,14 +1,19 @@
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum `.spool` download size (2 GiB).
-pub const MAX_SPOOL_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum `.spool` download / upload size (8 GiB; accommodates multi-GB arXiv-scale corpora).
+pub const MAX_SPOOL_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+const DIGEST_CACHE_VERSION: u32 = 1;
+const DIGEST_CACHE_MAX_BYTES: u64 = 512 * 1024;
+const DIGEST_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Resolve the machine-local spool store root (`~/.local/share/autocrank/spools`), honoring
 /// `AUTOCRANK_SPOOL_DIR` when set (used by tests and custom local stores).
@@ -114,13 +119,206 @@ fn blob_digest_cache_key(path: &Path) -> Result<BlobDigestCacheKey> {
     })
 }
 
-/// Process-wide verified SHA-256 cache keyed by `(canonical_path, len, mtime, ino)` so immutable
-/// `.spool` blobs (tens to hundreds of MB) are hashed once per process unless changed on disk.
-pub fn hash_file_sha256_cached(path: &Path) -> Result<String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistentDigestEntry {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+    sha256: String,
+    #[serde(default)]
+    last_used_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistentDigestCache {
+    version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, PersistentDigestEntry>,
+}
+
+impl Default for PersistentDigestCache {
+    fn default() -> Self {
+        Self {
+            version: DIGEST_CACHE_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn mem_digest_cache() -> &'static Mutex<HashMap<BlobDigestCacheKey, String>> {
     static CACHE: OnceLock<Mutex<HashMap<BlobDigestCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn persistent_cache_path_in(store: &Path, canon_path: &Path) -> Option<PathBuf> {
+    let blobs_dir = store.join("blobs").join("sha256");
+    let blobs_canon = fs::canonicalize(&blobs_dir).unwrap_or(blobs_dir);
+    if !canon_path.starts_with(&blobs_canon) {
+        return None;
+    }
+    Some(store.join("digest-cache.json"))
+}
+
+fn persistent_cache_path_for_blob(canon_path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if std::env::var("AUTOCRANK_SPOOL_DIR")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let store = spool_store_root().ok()?;
+    persistent_cache_path_in(&store, canon_path)
+}
+
+fn read_persistent_digest_cache(cache_path: &Path) -> PersistentDigestCache {
+    let Ok(bytes) = crate::fsutil::read_regular_file_bounded(cache_path, DIGEST_CACHE_MAX_BYTES)
+    else {
+        return PersistentDigestCache::default();
+    };
+    let Ok(parsed) = serde_json::from_slice::<PersistentDigestCache>(&bytes) else {
+        return PersistentDigestCache::default();
+    };
+    if parsed.version != DIGEST_CACHE_VERSION {
+        return PersistentDigestCache::default();
+    }
+    parsed
+}
+
+fn write_persistent_digest_cache(cache_path: &Path, cache: &mut PersistentDigestCache) {
+    if let Ok(md) = fs::symlink_metadata(cache_path)
+        && (md.file_type().is_symlink() || !md.is_file())
+    {
+        return;
+    }
+    if cache.entries.len() > DIGEST_CACHE_MAX_ENTRIES {
+        let mut by_age: Vec<(u64, String)> = cache
+            .entries
+            .iter()
+            .map(|(k, v)| (v.last_used_ms, k.clone()))
+            .collect();
+        by_age.sort();
+        let drop_n = cache.entries.len() - DIGEST_CACHE_MAX_ENTRIES;
+        for (_, k) in by_age.into_iter().take(drop_n) {
+            cache.entries.remove(&k);
+        }
+    }
+    cache.version = DIGEST_CACHE_VERSION;
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = crate::fsutil::atomic_write_private_bytes(cache_path, &bytes);
+    }
+}
+
+fn entry_matches_key(entry: &PersistentDigestEntry, key: &BlobDigestCacheKey) -> bool {
+    entry.dev == key.dev
+        && entry.ino == key.ino
+        && entry.len == key.len
+        && entry.mtime_secs == key.mtime_secs
+        && entry.mtime_nanos == key.mtime_nanos
+        && entry.ctime_secs == key.ctime_secs
+        && entry.ctime_nanos == key.ctime_nanos
+        && is_valid_sha256_hex(&entry.sha256)
+}
+
+fn record_digest_in_caches(key: BlobDigestCacheKey, digest: &str, store_override: Option<&Path>) {
+    {
+        let mut guard = mem_digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key.clone(), digest.to_string());
+    }
+    let cache_path = match store_override {
+        Some(store) => persistent_cache_path_in(store, &key.path),
+        None => persistent_cache_path_for_blob(&key.path),
+    };
+    if let Some(cache_path) = cache_path {
+        let mut disk = read_persistent_digest_cache(&cache_path);
+        disk.entries.insert(
+            key.path.to_string_lossy().into_owned(),
+            PersistentDigestEntry {
+                dev: key.dev,
+                ino: key.ino,
+                len: key.len,
+                mtime_secs: key.mtime_secs,
+                mtime_nanos: key.mtime_nanos,
+                ctime_secs: key.ctime_secs,
+                ctime_nanos: key.ctime_nanos,
+                sha256: digest.to_string(),
+                last_used_ms: now_unix_ms(),
+            },
+        );
+        write_persistent_digest_cache(&cache_path, &mut disk);
+    }
+}
+
+fn seed_blob_digest_cache_in(store: Option<&Path>, path: &Path, sha256: &str) {
+    if !is_valid_sha256_hex(sha256) {
+        return;
+    }
+    if let Ok(key) = blob_digest_cache_key(path) {
+        record_digest_in_caches(key, sha256, store);
+    }
+}
+
+fn seed_blob_digest_cache(path: &Path, sha256: &str) {
+    seed_blob_digest_cache_in(None, path, sha256);
+}
+
+fn evict_paths_from_digest_cache(root: &Path, removed: &[PathBuf]) {
+    if removed.is_empty() {
+        return;
+    }
+    let cache_path = root.join("digest-cache.json");
+    if fs::symlink_metadata(&cache_path)
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let mut disk = read_persistent_digest_cache(&cache_path);
+    let mut changed = false;
+    for p in removed {
+        let raw_k = p.to_string_lossy().into_owned();
+        if disk.entries.remove(&raw_k).is_some() {
+            changed = true;
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            let ck = canon.to_string_lossy().into_owned();
+            if disk.entries.remove(&ck).is_some() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        write_persistent_digest_cache(&cache_path, &mut disk);
+    }
+}
+
+/// Verified SHA-256 cache keyed by `(canonical_path, dev, ino, len, mtime, ctime)` so immutable
+/// `.spool` blobs (tens of MB to multi-GB) are hashed once across CLI invocations unless changed.
+pub fn hash_file_sha256_cached(path: &Path) -> Result<String> {
+    hash_file_sha256_cached_in(None, path)
+}
+
+pub(crate) fn hash_file_sha256_cached_in(
+    store_override: Option<&Path>,
+    path: &Path,
+) -> Result<String> {
     let key = blob_digest_cache_key(path)?;
-    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = map
+    if let Some(hit) = mem_digest_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
@@ -128,13 +326,35 @@ pub fn hash_file_sha256_cached(path: &Path) -> Result<String> {
     {
         return Ok(hit);
     }
-    let digest = hash_file_sha256(&key.path)?;
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= 128 {
-        guard.clear();
+    let cache_path = match store_override {
+        Some(store) => persistent_cache_path_in(store, &key.path),
+        None => persistent_cache_path_for_blob(&key.path),
+    };
+    if let Some(cache_path) = cache_path {
+        let disk = read_persistent_digest_cache(&cache_path);
+        let path_key = key.path.to_string_lossy();
+        if let Some(entry) = disk.entries.get(path_key.as_ref())
+            && entry_matches_key(entry, &key)
+        {
+            let mut guard = mem_digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(key, entry.sha256.clone());
+            return Ok(entry.sha256.clone());
+        }
     }
-    guard.insert(key, digest.clone());
+    let digest = hash_file_sha256(&key.path)?;
+    record_digest_in_caches(key, &digest, store_override);
     Ok(digest)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_mem_digest_cache_for_test() {
+    mem_digest_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 #[cfg(unix)]
@@ -154,10 +374,17 @@ fn set_readonly_blob_mode(path: &Path) {
 /// Copy a local `.spool` file into the content-addressed machine store (`0444`, atomic rename)
 /// in a single streaming pass (computing SHA-256 while staging) and return `(sha256, dest_path)`.
 pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf)> {
+    let store = spool_store_root()?;
+    install_spool_file_into_store_in(&store, src_path)
+}
+
+pub(crate) fn install_spool_file_into_store_in(
+    store: &Path,
+    src_path: &Path,
+) -> Result<(String, PathBuf)> {
     if !src_path.is_file() {
         bail!("spool file `{}` does not exist", src_path.display());
     }
-    let store = spool_store_root()?;
     let tmp_dir = store.join("tmp");
     fs::create_dir_all(&tmp_dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)?;
@@ -174,9 +401,17 @@ pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf
     }
     tmp.as_file().sync_all()?;
     let sha = hex::encode(hasher.finalize());
-    let dest = spool_blob_path(&sha)?;
+    let dest = store
+        .join("blobs")
+        .join("sha256")
+        .join(&sha[..2])
+        .join(format!("{sha}.spool"));
     if dest.is_file() {
-        if hash_file_sha256_cached(&dest).ok().as_deref() == Some(sha.as_str()) {
+        if hash_file_sha256_cached_in(Some(store), &dest)
+            .ok()
+            .as_deref()
+            == Some(sha.as_str())
+        {
             drop(tmp);
             return Ok((sha, dest));
         }
@@ -194,6 +429,7 @@ pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf
     tmp.persist(&dest)
         .map_err(|e| anyhow!("persist spool blob: {}", e.error))?;
     set_readonly_blob_mode(&dest);
+    seed_blob_digest_cache_in(Some(store), &dest, &sha);
     Ok((sha, dest))
 }
 
@@ -214,7 +450,7 @@ pub async fn download_spool_url_into_store(
         url_str,
         &staged,
         MAX_SPOOL_DOWNLOAD_BYTES,
-        300,
+        60,
         "spool",
     )
     .await;
@@ -250,6 +486,7 @@ pub async fn download_spool_url_into_store(
     }
     fs::rename(&staged, &dest).with_context(|| format!("move spool into {}", dest.display()))?;
     set_readonly_blob_mode(&dest);
+    seed_blob_digest_cache(&dest, &sha);
     Ok((sha, dest))
 }
 
@@ -473,12 +710,18 @@ pub fn prune_cached_spools_in(
     }
     let freed_bytes: u64 = matched.iter().map(|e| e.file_size).sum();
     if apply {
+        let mut removed_paths = Vec::with_capacity(matched.len());
         for e in &matched {
+            removed_paths.push(e.path.clone());
+            if let Ok(canon) = fs::canonicalize(&e.path) {
+                removed_paths.push(canon);
+            }
             remove_readonly_blob(&e.path)?;
             if let Some(parent) = e.path.parent() {
                 let _ = fs::remove_dir(parent);
             }
         }
+        evict_paths_from_digest_cache(root, &removed_paths);
     }
     Ok(SpoolPruneOutcome {
         applied: apply,
