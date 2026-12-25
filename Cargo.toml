@@ -32,6 +32,10 @@ url = "2.5"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+[profile.dev]
+# Keep file:line backtraces while cutting target/debug and incremental cache bloat.
+debug = "line-tables-only"
+
 [profile.dev.package.sha2]
 opt-level = 3
 
