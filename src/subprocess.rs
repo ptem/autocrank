@@ -903,54 +903,20 @@ mod tests {
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
+    use crate::test_support::pid_alive;
+    #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
     use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
-    fn pid_alive(pid: &str) -> bool {
-        let exists = std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !exists {
-            return false;
-        }
-        // In Linux containers/sandboxes without a reaping PID 1, killed orphans remain as
-        // zombies (`Z`/`X`) for which `kill -0` still returns 0.
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some((_, rest)) = stat.rsplit_once(") ")
-            && rest.starts_with(['Z', 'X'])
-        {
-            return false;
-        }
-        true
-    }
-
-    #[cfg(unix)]
     async fn wait_for_pid_file(path: &Path) -> String {
-        for _ in 0..80 {
-            if let Ok(s) = fs::read_to_string(path)
-                && !s.trim().is_empty()
-            {
-                return s.trim().to_string();
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("timed out waiting for pid file {}", path.display());
+        crate::test_support::wait_for_pid_file(path, 80).await
     }
 
     #[cfg(unix)]
     async fn wait_until_dead(pid: &str) {
-        for _ in 0..80 {
-            if !pid_alive(pid) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("process {pid} remained alive after process-group teardown");
+        crate::test_support::wait_until_dead(pid, 80).await;
     }
 
     #[cfg(unix)]

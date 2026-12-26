@@ -673,6 +673,7 @@ pub async fn inspect_cook_branch(
         ws_root,
         &[
             "diff",
+            "--no-ext-diff",
             "--stat",
             "--no-color",
             &format!("{}..{}", info.merge_base, info.branch_ref),
@@ -686,6 +687,7 @@ pub async fn inspect_cook_branch(
             ws_root,
             &[
                 "diff",
+                "--no-ext-diff",
                 "--no-color",
                 &format!("{}..{}", info.merge_base, info.branch_ref),
                 "--",

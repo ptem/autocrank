@@ -402,6 +402,42 @@ pub(crate) struct NewCardCliArgs {
     pub revisit_when: Option<String>,
 }
 
+fn validate_and_pin_spool_dep(
+    root: &std::path::Path,
+    dep: &str,
+    include_auto_hint: bool,
+) -> Result<()> {
+    let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(dep) else {
+        return Ok(());
+    };
+    let ws = Workspace::load(root)?;
+    if let Some(m) = ws.spools.get_mount(mount)
+        && m.kind.eq_ignore_ascii_case("corpus")
+    {
+        let auto_hint = if include_auto_hint {
+            format!(" or `--auto @{mount}/{item_id}`")
+        } else {
+            String::new()
+        };
+        bail!(
+            "spool `@{mount}` has kind = `corpus` and cannot be added to `deps`; use `--source @{mount}/{item_id}`{auto_hint}"
+        );
+    }
+    let pin = crate::workspace_ops::pin_spool_item_for_link(root, mount, item_id)?;
+    if !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
+        let auto_hint = if include_auto_hint {
+            " or `--auto`"
+        } else {
+            ""
+        };
+        bail!(
+            "spool item `@{mount}/{item_id}` has kind `{}` and belongs in `sources`, not `deps`; use `--source`{auto_hint}",
+            pin.kind
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliArgs) -> Result<()> {
     let NewCardCliArgs {
         thread,
@@ -453,23 +489,7 @@ pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliAr
         }
         let res = create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
         for d in deps {
-            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&d) {
-                let ws = Workspace::load(&root)?;
-                if let Some(m) = ws.spools.get_mount(mount)
-                    && m.kind.eq_ignore_ascii_case("corpus")
-                {
-                    bail!(
-                        "spool `@{mount}` has kind = `corpus` and cannot be added to `deps`; use `--source @{mount}/{item_id}`"
-                    );
-                }
-                let pin = crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
-                if !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
-                    bail!(
-                        "spool item `@{mount}/{item_id}` has kind `{}` and belongs in `sources`, not `deps`; use `--source`",
-                        pin.kind
-                    );
-                }
-            }
+            validate_and_pin_spool_dep(&root, &d, false)?;
             update_claim_link(&root, &thread, &res.0, CardLinkField::Deps, &d, true)?;
         }
         res
@@ -605,22 +625,8 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
     let add = !unlink;
     let mut ops = 0usize;
     for d in deps {
-        if add && let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&d) {
-            let ws = Workspace::load(&root)?;
-            if let Some(m) = ws.spools.get_mount(mount)
-                && m.kind.eq_ignore_ascii_case("corpus")
-            {
-                bail!(
-                    "spool `@{mount}` has kind = `corpus` and cannot be added to `deps`; use `--source @{mount}/{item_id}` or `--auto @{mount}/{item_id}`"
-                );
-            }
-            let pin = crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
-            if !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
-                bail!(
-                    "spool item `@{mount}/{item_id}` has kind `{}` and belongs in `sources`, not `deps`; use `--source` or `--auto`",
-                    pin.kind
-                );
-            }
+        if add {
+            validate_and_pin_spool_dep(&root, &d, true)?;
         }
         update_claim_link(&root, &thread, &claim, CardLinkField::Deps, &d, add)?;
         ops += 1;

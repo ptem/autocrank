@@ -2178,47 +2178,8 @@ async fn cli_process_group_kills_grandchildren_on_cancel_timeout_post_exit_and_s
         p
     };
 
-    let pid_alive = |pid: &str| -> bool {
-        let exists = std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !exists {
-            return false;
-        }
-        // In Linux containers/sandboxes without a reaping PID 1, killed orphans remain as
-        // zombies (`Z`/`X`) for which `kill -0` still returns 0.
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some((_, rest)) = stat.rsplit_once(") ")
-            && rest.starts_with(['Z', 'X'])
-        {
-            return false;
-        }
-        true
-    };
-
-    async fn wait_for_pid_file(p: PathBuf) -> String {
-        for _ in 0..240 {
-            if let Ok(s) = fs::read_to_string(&p)
-                && !s.trim().is_empty()
-            {
-                return s.trim().to_string();
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("timed out waiting for grandchild pid file {}", p.display());
-    }
-
     let wait_pid_dead = |pid: String| async move {
-        for _ in 0..240 {
-            if !pid_alive(&pid) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("grandchild process {pid} survived process-group kill!");
+        crate::test_support::wait_until_dead(&pid, 240).await;
     };
 
     // 1. Cancel kills grandchild `sleep 30 &` in the driver's process group.
@@ -2238,7 +2199,7 @@ async fn cli_process_group_kills_grandchildren_on_cancel_timeout_post_exit_and_s
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let pid_cancel_c = pid_cancel.clone();
     let cancel_trigger = tokio::spawn(async move {
-        let pid = wait_for_pid_file(pid_cancel_c).await;
+        let pid = crate::test_support::wait_for_pid_file(&pid_cancel_c, 240).await;
         let _ = cancel_tx.send(true);
         pid
     });
@@ -2326,7 +2287,7 @@ async fn cli_process_group_kills_grandchildren_on_cancel_timeout_post_exit_and_s
     .expect("post-exit grandchild must not wedge driver invocation")
     .unwrap();
     assert_eq!(inv_post.text.trim(), "POST_OK");
-    let gc_pid_3 = wait_for_pid_file(pid_post).await;
+    let gc_pid_3 = crate::test_support::wait_for_pid_file(&pid_post, 240).await;
     wait_pid_dead(gc_pid_3).await;
 
     // 4. Non-UTF-8 bytes preceding a valid JSON result line must NOT truncate stdout.

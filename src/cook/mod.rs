@@ -36,7 +36,6 @@ use guard::{
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Duration, timeout};
 
@@ -124,40 +123,16 @@ fn emit(tx: &Option<broadcast::Sender<String>>, msg: String) {
     println!("{msg}");
 }
 
-async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn git {args:?}"))?;
-    if !out.status.success() {
-        bail!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+async fn run_git_raw_stdout(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::git::run_git_raw(dir, args, None).await?;
+    if !out.success() {
+        bail!("git {:?} failed: {}", args, out.stderr.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
 }
 
-async fn run_git_raw_stdout(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn git {args:?}"))?;
-    if !out.status.success() {
-        bail!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(run_git_raw_stdout(dir, args).await?.trim().to_string())
 }
 
 /// Stage the specified paths in `wt_dir` and commit them if anything is staged, propagating all
@@ -171,22 +146,16 @@ async fn stage_and_commit_paths(wt_dir: &Path, paths: &[&str], commit_msg: &str)
     add_args.push("--");
     add_args.extend(paths.iter().copied());
     run_git(wt_dir, &add_args).await?;
-    let diff_out = Command::new("git")
-        .args(["diff", "--cached", "--quiet"])
-        .current_dir(wt_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .context("failed to spawn git diff --cached --quiet")?;
-    match diff_out.status.code() {
-        Some(0) => Ok(false),
-        Some(1) => {
+    let diff_out = crate::git::run_git_raw(wt_dir, &["diff", "--cached", "--quiet"], None).await?;
+    match diff_out.code {
+        0 => Ok(false),
+        1 => {
             run_git(wt_dir, &["commit", "-m", commit_msg]).await?;
             Ok(true)
         }
         _ => bail!(
             "git diff --cached --quiet failed: {}",
-            String::from_utf8_lossy(&diff_out.stderr).trim()
+            diff_out.stderr.trim()
         ),
     }
 }

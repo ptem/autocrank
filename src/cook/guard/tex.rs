@@ -65,7 +65,33 @@ fn res_token(
     }
 }
 
-pub(super) async fn check_shared_proof_file_sibling_drift(
+async fn list_thread_tex_rels(repo_dir: &Path, git_ref: &str, thread: &str) -> Vec<String> {
+    run_git_raw_stdout(
+        repo_dir,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            &format!("{git_ref}:threads/{thread}"),
+        ],
+    )
+    .await
+    .map(|o| {
+        o.split('\0')
+            .filter(|r| {
+                !r.is_empty()
+                    && Path::new(r)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+            })
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub(in crate::cook) async fn check_shared_proof_file_sibling_drift(
     repo_dir: &Path,
     base_ref: &str,
     target_ref: &str,
@@ -93,6 +119,7 @@ pub(super) async fn check_shared_proof_file_sibling_drift(
         repo_dir,
         &[
             "ls-tree",
+            "-z",
             "--name-only",
             &format!("{base_ref}:threads/{thread}/cards"),
         ],
@@ -102,7 +129,8 @@ pub(super) async fn check_shared_proof_file_sibling_drift(
         return;
     };
     let card_files: Vec<String> = tree_out
-        .lines()
+        .split('\0')
+        .filter(|f| !f.is_empty())
         .filter_map(|f| {
             f.strip_suffix(".md")
                 .filter(|s| *s != claim)
@@ -112,48 +140,8 @@ pub(super) async fn check_shared_proof_file_sibling_drift(
     if card_files.is_empty() {
         return;
     }
-    let tex_rels_base: Vec<String> = run_git_raw_stdout(
-        repo_dir,
-        &[
-            "ls-tree",
-            "-r",
-            "--name-only",
-            &format!("{base_ref}:threads/{thread}"),
-        ],
-    )
-    .await
-    .map(|o| {
-        o.lines()
-            .filter(|r| {
-                Path::new(r)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
-            })
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default();
-    let tex_rels_target: Vec<String> = run_git_raw_stdout(
-        repo_dir,
-        &[
-            "ls-tree",
-            "-r",
-            "--name-only",
-            &format!("{target_ref}:threads/{thread}"),
-        ],
-    )
-    .await
-    .map(|o| {
-        o.lines()
-            .filter(|r| {
-                Path::new(r)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
-            })
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default();
+    let tex_rels_base = list_thread_tex_rels(repo_dir, base_ref, thread).await;
+    let tex_rels_target = list_thread_tex_rels(repo_dir, target_ref, thread).await;
 
     let repo_buf = repo_dir.to_path_buf();
     let base_s = base_ref.to_string();

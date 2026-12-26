@@ -3156,48 +3156,23 @@ Formal.
     #[cfg(unix)]
     #[test]
     fn bound_check_kills_grandchild_on_timeout_and_cancel_and_handles_large_lean_pipes() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::test_support::{wait_for_pid_file, wait_until_dead, write_exec_script};
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
         crate::workspace::create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
-        let make_exec = |path: &Path, body: &str| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-
-        let pid_alive = |pid: &str| -> bool {
-            let exists = std::process::Command::new("kill")
-                .args(["-0", pid])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !exists {
-                return false;
-            }
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                && let Some((_, rest)) = stat.rsplit_once(") ")
-                && rest.starts_with(['Z', 'X'])
-            {
-                return false;
-            }
-            true
-        };
-
         let pid_to = root.join("chk_to.pid");
         let pid_can = root.join("chk_can.pid");
-        make_exec(
+        write_exec_script(
             &root.join("threads/t1/checks/hang_to.sh"),
             &format!(
                 "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
                 pid_to.display()
             ),
         );
-        make_exec(
+        write_exec_script(
             &root.join("threads/t1/checks/hang_can.sh"),
             &format!(
                 "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
@@ -3215,12 +3190,12 @@ Formal.
         std::fs::write(root.join("threads/t1/formal/Big.lean"), &big_lean).unwrap();
 
         let mock_lean_big = root.join("mock_lean_big.sh");
-        make_exec(
+        write_exec_script(
             &mock_lean_big,
             "#!/bin/sh\n# Emit >128 KiB to stderr while consuming >128 KiB stdin to test concurrent piping\nawk 'BEGIN { s = \"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\"; for (i = 0; i < 2400; i++) print s > \"/dev/stderr\" } /__AUTOCRANK_SIG_/ { split($0, a, \"\\\"\"); sig = a[2] } /__AUTOCRANK_AXIOMS_/ { split($0, a, \"\\\"\"); ax = a[2] } END { print sig; print \"@big_ok : True\"; print ax; print \"\\047big_ok\\047 does not depend on any axioms\" }'\n",
         );
         let mock_lean_early = root.join("mock_lean_early.sh");
-        make_exec(
+        write_exec_script(
             &mock_lean_early,
             "#!/bin/sh\necho 'early syntax failure before reading stdin' >&2\nexit 1\n",
         );
@@ -3263,29 +3238,16 @@ Formal.
             if let Ok(pid) = std::fs::read_to_string(&pid_to)
                 && !pid.trim().is_empty()
             {
-                for _ in 0..60 {
-                    if !pid_alive(pid.trim()) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                assert!(!pid_alive(pid.trim()), "grandchild survived timeout kill");
+                wait_until_dead(pid.trim(), 60).await;
             }
 
             // 2. Cancel terminates hanging check AND kills grandchild process group.
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let pid_can_c = pid_can.clone();
             let trigger = tokio::spawn(async move {
-                for _ in 0..80 {
-                    if let Ok(s) = std::fs::read_to_string(&pid_can_c)
-                        && !s.trim().is_empty()
-                    {
-                        let _ = cancel_tx.send(true);
-                        return s.trim().to_string();
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                panic!("timed out waiting for hang_can pid file");
+                let p = wait_for_pid_file(&pid_can_c, 80).await;
+                let _ = cancel_tx.send(true);
+                p
             });
             let out_can = execute_bound_check_with_options(
                 &ws,
@@ -3303,13 +3265,7 @@ Formal.
             .unwrap();
             assert!(matches!(out_can, BoundCheckOutcome::Cancelled));
             let gc_pid = trigger.await.unwrap();
-            for _ in 0..60 {
-                if !pid_alive(&gc_pid) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(!pid_alive(&gc_pid), "grandchild survived cancel kill");
+            wait_until_dead(&gc_pid, 60).await;
 
             // 3. >128 KiB standalone Lean stdin + >128 KiB stderr passes without pipe deadlock.
             let out_big = execute_bound_check_with_options(

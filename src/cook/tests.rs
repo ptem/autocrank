@@ -917,6 +917,10 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
         .unwrap();
     assert!(insp_clean.drift_reasons.is_empty());
     assert!(insp_clean.evidence_tampering.is_empty());
+    assert!(
+        !insp_clean.diff_stat.trim().is_empty(),
+        "diff_stat must be non-empty under run_git_raw + --no-ext-diff"
+    );
     let diff_txt = format_cook_diff_report(&insp_clean);
     assert!(diff_txt.contains("Expanded rigorous proof body."));
     let res_clean = rt
@@ -2554,5 +2558,54 @@ async fn evidence_and_guard_rename_detection_cannot_bypass_tampering_checks() {
     assert!(
         root.join(".evidence/t1/old.json").is_file(),
         "reverted worktree must restore deleted old.json"
+    );
+}
+
+#[tokio::test]
+async fn shared_proof_file_sibling_drift_catches_non_ascii_and_quoted_tex_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_card(root, "t1", "c1", "Target card", CardKind::Claim).unwrap();
+    crate::workspace::create_card(root, "t1", "c2", "Sibling card", CardKind::Claim).unwrap();
+    let shared_name = "notes/lemme-\u{00e9}\"q.tex";
+    let shared_rel = format!("threads/t1/{shared_name}");
+    std::fs::create_dir_all(root.join("threads/t1/notes")).unwrap();
+    std::fs::write(
+        root.join(&shared_rel),
+        "\\begin{document}\n\\begin{theorem}\\label{thm:sib}S.\\end{theorem}\n\\begin{proof}Original proof.\\end{proof}\n\\end{document}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c2.md"),
+        "+++\ntitle = \"Sibling card\"\nkind = \"claim\"\nproof_file = 'notes/lemme-\u{00e9}\"q.tex#thm:sib'\n+++\n\n## Statement\n\nTrue.\n\n## Proof\n\nSee file.\n",
+    )
+    .unwrap();
+    init_git_repo_and_commit(root, "init");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    std::fs::write(
+        root.join(&shared_rel),
+        "\\begin{document}\n\\begin{theorem}\\label{thm:sib}S.\\end{theorem}\n\\begin{proof}Modified proof.\\end{proof}\n\\end{document}\n",
+    )
+    .unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", "edit shared tex"]);
+    let head_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let mut reasons = Vec::new();
+    guard::check_shared_proof_file_sibling_drift(
+        root,
+        &base_sha,
+        &head_sha,
+        "t1",
+        "c1",
+        &[shared_rel],
+        &mut reasons,
+    )
+    .await;
+    assert!(
+        reasons.iter().any(|r| r.contains("t1/c2")),
+        "expected sibling drift on t1/c2 for non-ASCII + quote .tex path, got: {reasons:?}"
     );
 }

@@ -1102,59 +1102,37 @@ pub(crate) fn run_neighbors_command(
     );
     for hop in 1..=max_depth {
         let mut next = Vec::new();
+        let mut visit_edge = |id: String, label: &str, relation: Option<&str>| -> Result<()> {
+            if visited.insert(id.clone()) {
+                let title = reader.get_item(&id)?.map(|i| i.title).unwrap_or_default();
+                if let Some(rel) = relation {
+                    println!("  [hop {hop} {label}] @{mount}/{id}  ({rel})  {title}");
+                } else {
+                    println!("  [hop {hop} {label}] @{mount}/{id}  {title}");
+                }
+                next.push(id);
+            }
+            Ok(())
+        };
         for cur in &frontier {
             if want_dep && want_out {
                 for d in reader.list_deps(cur)? {
-                    if visited.insert(d.to_id.clone()) {
-                        let title = reader
-                            .get_item(&d.to_id)?
-                            .map(|i| i.title)
-                            .unwrap_or_default();
-                        println!("  [hop {hop} out dep ] @{mount}/{}  {title}", d.to_id);
-                        next.push(d.to_id);
-                    }
+                    visit_edge(d.to_id, "out dep ", None)?;
                 }
             }
             if want_dep && want_in {
                 for d in reader.list_reverse_deps(cur)? {
-                    if visited.insert(d.from_id.clone()) {
-                        let title = reader
-                            .get_item(&d.from_id)?
-                            .map(|i| i.title)
-                            .unwrap_or_default();
-                        println!("  [hop {hop} in  dep ] @{mount}/{}  {title}", d.from_id);
-                        next.push(d.from_id);
-                    }
+                    visit_edge(d.from_id, "in  dep ", None)?;
                 }
             }
             if want_link && want_out {
                 for l in reader.list_links(cur)? {
-                    if visited.insert(l.to_id.clone()) {
-                        let title = reader
-                            .get_item(&l.to_id)?
-                            .map(|i| i.title)
-                            .unwrap_or_default();
-                        println!(
-                            "  [hop {hop} out link] @{mount}/{}  ({})  {title}",
-                            l.to_id, l.relation
-                        );
-                        next.push(l.to_id);
-                    }
+                    visit_edge(l.to_id, "out link", Some(l.relation.as_str()))?;
                 }
             }
             if want_link && want_in {
                 for l in reader.list_reverse_links(cur)? {
-                    if visited.insert(l.from_id.clone()) {
-                        let title = reader
-                            .get_item(&l.from_id)?
-                            .map(|i| i.title)
-                            .unwrap_or_default();
-                        println!(
-                            "  [hop {hop} in  link] @{mount}/{}  ({})  {title}",
-                            l.from_id, l.relation
-                        );
-                        next.push(l.from_id);
-                    }
+                    visit_edge(l.from_id, "in  link", Some(l.relation.as_str()))?;
                 }
             }
         }

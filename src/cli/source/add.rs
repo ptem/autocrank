@@ -188,6 +188,41 @@ fn preview_source_add(root: &Path, args: &SourceAddArgs) -> Result<()> {
     Ok(())
 }
 
+async fn add_local_pdf_cli(
+    root: &Path,
+    local_path: &Path,
+    parsed_kind: Option<SourceKind>,
+    args: &SourceAddArgs,
+) -> Result<()> {
+    let (slug, entry) = add_local_pdf_with_options(
+        root,
+        local_path,
+        &PdfAddOptions {
+            citation: args.citation.as_deref(),
+            explicit_id: args.id.as_deref(),
+            kind: parsed_kind,
+            doi: args.doi.as_deref(),
+            url: args.url.as_deref(),
+            identifier: args.identifier.as_deref(),
+            ref_note: args.note.as_deref(),
+            use_symlink: args.symlink,
+            scanned: args.scanned,
+            unrefereed: args.unrefereed,
+            transcript: args.transcript.as_deref(),
+        },
+    )
+    .await?;
+    if !args.json {
+        println!(
+            "Added local PDF `{slug}` [{}]: {}",
+            entry.provenance.label(),
+            entry.citation
+        );
+    }
+    print_source_scan_warnings(&slug, &entry.scan_flags);
+    Ok(())
+}
+
 async fn run_source_add_local_path(
     root: &Path,
     local_path: &Path,
@@ -288,32 +323,7 @@ async fn run_source_add_local_path(
             }
         }
     } else {
-        let (slug, entry) = add_local_pdf_with_options(
-            root,
-            local_path,
-            &PdfAddOptions {
-                citation: args.citation.as_deref(),
-                explicit_id: args.id.as_deref(),
-                kind: parsed_kind,
-                doi: args.doi.as_deref(),
-                url: args.url.as_deref(),
-                identifier: args.identifier.as_deref(),
-                ref_note: args.note.as_deref(),
-                use_symlink: args.symlink,
-                scanned: args.scanned,
-                unrefereed: args.unrefereed,
-                transcript: args.transcript.as_deref(),
-            },
-        )
-        .await?;
-        if !args.json {
-            println!(
-                "Added local PDF `{slug}` [{}]: {}",
-                entry.provenance.label(),
-                entry.citation
-            );
-        }
-        print_source_scan_warnings(&slug, &entry.scan_flags);
+        add_local_pdf_cli(root, local_path, parsed_kind, args).await?;
     }
     Ok(())
 }
@@ -371,21 +381,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 args.unrefereed,
             )
             .await?;
-            if let Some(updated) = apply_source_metadata_overrides(
-                root,
-                &slug,
-                args.url.as_deref(),
-                args.identifier.as_deref(),
-                args.note.as_deref(),
-            )? {
-                entry = updated;
-            }
-            if let Some(ref tr) = args.transcript {
-                attach_transcript(root, &slug, tr)?;
-                if let Some(reloaded) = load_library(root).index.sources.get(&slug).cloned() {
-                    entry = reloaded;
-                }
-            }
+            entry = apply_cli_post_add_overrides(root, &slug, entry, &args)?;
             if !args.json {
                 println!(
                     "Added DOI source `{slug}` [{}, {}]: {}",
@@ -588,32 +584,7 @@ async fn add_single_cli_target(
         }
         SourceTarget::Empty | SourceTarget::InlineBibtex(_) | SourceTarget::Unknown => {
             let local_path = PathBuf::from(target);
-            let (slug, entry) = add_local_pdf_with_options(
-                root,
-                &local_path,
-                &PdfAddOptions {
-                    citation: args.citation.as_deref(),
-                    explicit_id: args.id.as_deref(),
-                    kind: parsed_kind,
-                    doi: args.doi.as_deref(),
-                    url: args.url.as_deref(),
-                    identifier: args.identifier.as_deref(),
-                    ref_note: args.note.as_deref(),
-                    use_symlink: args.symlink,
-                    scanned: args.scanned,
-                    unrefereed: args.unrefereed,
-                    transcript: args.transcript.as_deref(),
-                },
-            )
-            .await?;
-            if !args.json {
-                println!(
-                    "Added local PDF `{slug}` [{}]: {}",
-                    entry.provenance.label(),
-                    entry.citation
-                );
-            }
-            print_source_scan_warnings(&slug, &entry.scan_flags);
+            add_local_pdf_cli(root, &local_path, parsed_kind, args).await?;
         }
     }
     Ok(())

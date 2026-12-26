@@ -9,6 +9,9 @@ use crate::workspace::{ThreadData, Workspace};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(test)]
+pub(super) use tex::check_shared_proof_file_sibling_drift;
+#[cfg(not(test))]
 use tex::check_shared_proof_file_sibling_drift;
 use tokio::process::Command;
 use tokio::sync::broadcast;
@@ -109,7 +112,14 @@ async fn compute_truncated_git_diff(
     if paths.is_empty() {
         return None;
     }
-    let mut args: Vec<&str> = vec!["diff", "--no-color", base_ref, target_ref, "--"];
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        base_ref,
+        target_ref,
+        "--",
+    ];
     for p in paths {
         args.push(p.as_str());
     }

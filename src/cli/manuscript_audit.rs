@@ -327,68 +327,62 @@ fn read_opt_stdin(explicit_stdin: bool, has_verdict: bool) -> Result<Option<Stri
     Ok(Some(buf))
 }
 
-pub(crate) fn run_manuscript_record_fidelity_command(
+fn run_manuscript_slot_record_command(
     cli_root: Option<PathBuf>,
     args: ManuscriptSlotAuditRecordArgs,
+    kind: SlotAuditKind,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
     let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
     let raw_stdin = read_opt_stdin(args.stdin, args.verdict.is_some())?;
-    let (slot_id, rec) = record_slot_fidelity(
-        &ws,
-        &ws_eval,
-        &insp,
-        &args.slot,
-        &ManualSlotRecordInput {
-            verdict_override: args.verdict.as_deref(),
-            raw_output: raw_stdin.as_deref(),
-            summary: args.summary.as_deref(),
-            notes: args.notes.as_deref(),
-            driver: &args.reviewer,
-            model: args.model.as_deref(),
-            effort: args.effort.as_deref(),
-        },
-    )?;
+    let input = ManualSlotRecordInput {
+        verdict_override: args.verdict.as_deref(),
+        raw_output: raw_stdin.as_deref(),
+        summary: args.summary.as_deref(),
+        notes: args.notes.as_deref(),
+        driver: &args.reviewer,
+        model: args.model.as_deref(),
+        effort: args.effort.as_deref(),
+    };
+    let (label, slot_id, verdict_str, meta) = match kind {
+        SlotAuditKind::Fidelity => {
+            let (slot_id, rec) = record_slot_fidelity(&ws, &ws_eval, &insp, &args.slot, &input)?;
+            (
+                "statement fidelity",
+                slot_id,
+                rec.verdict.to_string(),
+                rec.meta_summary(),
+            )
+        }
+        SlotAuditKind::Proof => {
+            let (slot_id, rec) = record_slot_proof_audit(&ws, &ws_eval, &insp, &args.slot, &input)?;
+            (
+                "proof audit",
+                slot_id,
+                rec.verdict.to_string(),
+                rec.meta_summary(),
+            )
+        }
+    };
     println!(
-        "Recorded statement fidelity for `{}` slot `{slot_id}`: {} ({})",
+        "Recorded {label} for `{}` slot `{slot_id}`: {verdict_str} ({meta})",
         insp.slug,
-        rec.verdict,
-        rec.meta_summary()
     );
     Ok(())
+}
+
+pub(crate) fn run_manuscript_record_fidelity_command(
+    cli_root: Option<PathBuf>,
+    args: ManuscriptSlotAuditRecordArgs,
+) -> Result<()> {
+    run_manuscript_slot_record_command(cli_root, args, SlotAuditKind::Fidelity)
 }
 
 pub(crate) fn run_manuscript_record_proof_command(
     cli_root: Option<PathBuf>,
     args: ManuscriptSlotAuditRecordArgs,
 ) -> Result<()> {
-    let root = resolve_root(cli_root)?;
-    let ws = Workspace::load(&root)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
-    let raw_stdin = read_opt_stdin(args.stdin, args.verdict.is_some())?;
-    let (slot_id, rec) = record_slot_proof_audit(
-        &ws,
-        &ws_eval,
-        &insp,
-        &args.slot,
-        &ManualSlotRecordInput {
-            verdict_override: args.verdict.as_deref(),
-            raw_output: raw_stdin.as_deref(),
-            summary: args.summary.as_deref(),
-            notes: args.notes.as_deref(),
-            driver: &args.reviewer,
-            model: args.model.as_deref(),
-            effort: args.effort.as_deref(),
-        },
-    )?;
-    println!(
-        "Recorded proof audit for `{}` slot `{slot_id}`: {} ({})",
-        insp.slug,
-        rec.verdict,
-        rec.meta_summary()
-    );
-    Ok(())
+    run_manuscript_slot_record_command(cli_root, args, SlotAuditKind::Proof)
 }

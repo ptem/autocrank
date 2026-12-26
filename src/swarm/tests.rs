@@ -156,14 +156,7 @@ EOF
     assert_eq!(snap.cards.len(), 2);
 
     // Wait for wave to finish
-    for _ in 0..200 {
-        if let Some(s) = mgr.snapshot()
-            && !s.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
 
     let final_snap = mgr.snapshot().unwrap();
     assert!(!final_snap.active);
@@ -304,14 +297,7 @@ EOF
     .unwrap();
     fs::write(&gate_file, "go\n").unwrap();
 
-    for _ in 0..200 {
-        if let Some(s) = mgr.snapshot()
-            && !s.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
 
     let after_dirty = mgr.snapshot().unwrap();
     assert_eq!(after_dirty.cards[0].phase, SwarmCardPhase::Conflict);
@@ -580,14 +566,7 @@ async fn preflight_blocks_missing_runner_and_wave_halts_on_provider_quota_cooldo
     .await
     .unwrap();
 
-    for _ in 0..80 {
-        if let Some(snap) = mgr.snapshot()
-            && !snap.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
     let snap = mgr.snapshot().unwrap();
     assert!(!snap.active);
     let ca = snap.cards.iter().find(|c| c.card == "c-a").unwrap();
@@ -915,45 +894,35 @@ EOF
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(tokio::sync::Mutex::new(()));
     let ev_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let snap = mgr
-        .start_wave(
-            root.to_path_buf(),
-            Arc::clone(&sync_lock),
-            Arc::clone(&ev_lock),
-            SwarmConfig {
-                targets: vec![SwarmTarget {
-                    thread: "t1".into(),
-                    card: "c1".into(),
-                }],
-                concurrency: 1,
-                max_steps_per_card: 2,
-                step_timeout_secs: 30,
-                dev_driver: "mock-dev".into(),
-                referee_driver: "mock-ref".into(),
-                dev_model: None,
-                referee_model: None,
-                dev_effort: EffortLevel::Medium,
-                referee_effort: EffortLevel::High,
-                second_opinion_driver: None,
-                second_opinion_model: None,
-                second_opinion_effort: None,
-                auto_land: true,
-            },
-            false,
-        )
-        .await
-        .unwrap();
+    mgr.start_wave(
+        root.to_path_buf(),
+        Arc::clone(&sync_lock),
+        Arc::clone(&ev_lock),
+        SwarmConfig {
+            targets: vec![SwarmTarget {
+                thread: "t1".into(),
+                card: "c1".into(),
+            }],
+            concurrency: 1,
+            max_steps_per_card: 2,
+            step_timeout_secs: 30,
+            dev_driver: "mock-dev".into(),
+            referee_driver: "mock-ref".into(),
+            dev_model: None,
+            referee_model: None,
+            dev_effort: EffortLevel::Medium,
+            referee_effort: EffortLevel::High,
+            second_opinion_driver: None,
+            second_opinion_model: None,
+            second_opinion_effort: None,
+            auto_land: true,
+        },
+        false,
+    )
+    .await
+    .unwrap();
 
-    let mut final_snap = snap.clone();
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        if let Some(s) = mgr.snapshot() {
-            final_snap = s;
-            if !final_snap.active {
-                break;
-            }
-        }
-    }
+    let final_snap = wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
     assert!(!final_snap.active);
     let c = &final_snap.cards[0];
     assert_eq!(
@@ -1183,14 +1152,7 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
     )
     .await
     .unwrap();
-    for _ in 0..100 {
-        if let Some(s) = mgr.snapshot()
-            && !s.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
     assert!(
         mgr.matching_cooldown("mock-so", None).is_some(),
         "cooldown must be attributed to failing second-opinion driver `mock-so`"
@@ -1637,14 +1599,7 @@ EOF
         .await
         .unwrap();
 
-    for _ in 0..300 {
-        if let Some(s) = mgr.snapshot()
-            && !s.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(15)).await;
     let final_snap = mgr.snapshot().unwrap();
     assert!(!final_snap.active);
     for c in &final_snap.cards {
@@ -1878,14 +1833,7 @@ exit 1
         .unwrap();
     let run_id = snap0.id;
 
-    for _ in 0..200 {
-        if let Some(s) = mgr.snapshot()
-            && !s.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
     let failed_snap = mgr.snapshot().unwrap();
     let card = &failed_snap.cards[0];
     assert_eq!(card.phase, SwarmCardPhase::Failed);
@@ -2039,14 +1987,7 @@ EOF
         .await
         .unwrap();
 
-    for _ in 0..200 {
-        if let Some(s) = mgr.snapshot()
-            && !s.active
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
     let final_snap = mgr.snapshot().unwrap();
     assert!(!final_snap.active);
     assert!(

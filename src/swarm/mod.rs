@@ -371,6 +371,24 @@ pub struct SwarmManager {
     bg_tasks: crate::subprocess::ActiveTaskTracker,
 }
 
+impl SwarmRunInternal {
+    /// Mark the run cancelled, notify workers, transition queued cards to `Cancelled`, and log on active cards.
+    fn request_cancel(&mut self, queued_summary: &str, queued_log: &str, active_log: &str) {
+        self.cancelled = true;
+        let _ = self.cancel_tx.send(true);
+        for c in &mut self.cards {
+            if c.phase == SwarmCardPhase::Queued {
+                c.phase = SwarmCardPhase::Cancelled;
+                c.summary = queued_summary.to_string();
+                c.push_log(queued_log.to_string());
+                c.close_log_stream_if_done();
+            } else if c.phase.is_active() {
+                c.push_log(active_log.to_string());
+            }
+        }
+    }
+}
+
 impl Default for SwarmManager {
     fn default() -> Self {
         Self::new()
@@ -405,18 +423,11 @@ impl SwarmManager {
         if !run.active {
             return;
         }
-        run.cancelled = true;
-        let _ = run.cancel_tx.send(true);
-        for c in &mut run.cards {
-            if c.phase == SwarmCardPhase::Queued {
-                c.phase = SwarmCardPhase::Cancelled;
-                c.summary = "Cancelled by server shutdown".into();
-                c.push_log("[cook] cancelled by server shutdown.".into());
-                c.close_log_stream_if_done();
-            } else if c.phase.is_active() {
-                c.push_log("[cook] server shutting down; halting worker...".into());
-            }
-        }
+        run.request_cancel(
+            "Cancelled by server shutdown",
+            "[cook] cancelled by server shutdown.",
+            "[cook] server shutting down; halting worker...",
+        );
     }
 
     pub fn cached_driver_catalog(
@@ -544,22 +555,11 @@ impl SwarmManager {
         if run.id != run_id || run.cancelled {
             return;
         }
-        run.cancelled = true;
-        let _ = run.cancel_tx.send(true);
-        for c in &mut run.cards {
-            if c.phase == SwarmCardPhase::Queued {
-                c.phase = SwarmCardPhase::Cancelled;
-                c.summary = format!("Halted: {short_reason}");
-                c.push_log(format!(
-                    "[cook] run halted after provider error: {short_reason}"
-                ));
-                c.close_log_stream_if_done();
-            } else if c.phase.is_active() {
-                c.push_log(format!(
-                    "[cook] halting run after provider error: {short_reason}"
-                ));
-            }
-        }
+        run.request_cancel(
+            &format!("Halted: {short_reason}"),
+            &format!("[cook] run halted after provider error: {short_reason}"),
+            &format!("[cook] halting run after provider error: {short_reason}"),
+        );
     }
 
     pub fn snapshot(&self) -> Option<SwarmRunSnapshot> {
@@ -610,20 +610,11 @@ impl SwarmManager {
         if run.id != run_id {
             bail!("Cook run `{run_id}` is not the current run");
         }
-        run.cancelled = true;
-        let _ = run.cancel_tx.send(true);
-        for c in &mut run.cards {
-            if c.phase == SwarmCardPhase::Queued {
-                c.phase = SwarmCardPhase::Cancelled;
-                c.summary = "Cancelled before start".into();
-                c.push_log("[cook] cancelled before start.".into());
-                c.close_log_stream_if_done();
-            } else if c.phase.is_active() {
-                c.push_log(
-                    "[cook] cancellation requested; halting at next safe boundary...".into(),
-                );
-            }
-        }
+        run.request_cancel(
+            "Cancelled before start",
+            "[cook] cancelled before start.",
+            "[cook] cancellation requested; halting at next safe boundary...",
+        );
         Ok(run.snapshot())
     }
 
@@ -1657,16 +1648,15 @@ impl SwarmManager {
             .ok_or_else(|| anyhow!("Cook run disappeared"))
     }
 
-    pub async fn land_card(
+    fn begin_card_op<T>(
         &self,
-        ws_root: &Path,
-        sync_lock: &AsyncMutex<()>,
-        evidence_lock: &AsyncMutex<()>,
         run_id: &str,
         thread: &str,
         card: &str,
-    ) -> Result<SwarmRunSnapshot> {
-        let (branch, worktree, cached_fidelity, prev_phase, pre_conflict_phase) = {
+        landed_msg_suffix: &str,
+        extract: impl FnOnce(&SwarmCardRuntime) -> Result<T>,
+    ) -> Result<(T, CardOpGuard<'_>)> {
+        let extracted = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
             if run.id != run_id {
@@ -1679,25 +1669,46 @@ impl SwarmManager {
                 bail!("Card `{thread}/{card}` is still running");
             }
             if c.phase == SwarmCardPhase::Landed {
-                bail!("Card `{thread}/{card}` is already landed");
+                bail!("Card `{thread}/{card}` is already landed{landed_msg_suffix}");
             }
             if c.fidelity_running || c.op_in_progress {
                 bail!("Another action is still running for `{thread}/{card}`");
             }
-            let branch = c
-                .branch
-                .clone()
-                .ok_or_else(|| anyhow!("No branch remaining to land for `{thread}/{card}`"))?;
+            let val = extract(c)?;
             c.op_in_progress = true;
-            (
-                branch,
-                c.worktree.clone(),
-                c.fidelity_result.clone(),
-                c.phase,
-                c.pre_conflict_phase,
-            )
+            val
         };
-        let op_guard = CardOpGuard::new(self, run_id, thread, card, false);
+        // Construct CardOpGuard only after dropping the `self.current` mutex guard, since
+        // `CardOpGuard::drop` re-locks `self.current`.
+        Ok((
+            extracted,
+            CardOpGuard::new(self, run_id, thread, card, false),
+        ))
+    }
+
+    pub async fn land_card(
+        &self,
+        ws_root: &Path,
+        sync_lock: &AsyncMutex<()>,
+        evidence_lock: &AsyncMutex<()>,
+        run_id: &str,
+        thread: &str,
+        card: &str,
+    ) -> Result<SwarmRunSnapshot> {
+        let ((branch, worktree, cached_fidelity, prev_phase, pre_conflict_phase), op_guard) = self
+            .begin_card_op(run_id, thread, card, "", |c| {
+                let branch = c
+                    .branch
+                    .clone()
+                    .ok_or_else(|| anyhow!("No branch remaining to land for `{thread}/{card}`"))?;
+                Ok((
+                    branch,
+                    c.worktree.clone(),
+                    c.fidelity_result.clone(),
+                    c.phase,
+                    c.pre_conflict_phase,
+                ))
+            })?;
 
         // Fixed lock order (`sync_lock` -> `evidence_lock` -> `worktree_lock()`) prevents
         // deadlocks and closes races with Workbench evidence writers.
@@ -1866,28 +1877,10 @@ impl SwarmManager {
         thread: &str,
         card: &str,
     ) -> Result<SwarmRunSnapshot> {
-        let (branch, worktree) = {
-            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
-            if run.id != run_id {
-                bail!("Cook run `{run_id}` not found");
-            }
-            let c = run
-                .find_card_mut(thread, card)
-                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in Cook run"))?;
-            if c.phase.is_active() {
-                bail!("Card `{thread}/{card}` is still running");
-            }
-            if c.phase == SwarmCardPhase::Landed {
-                bail!("Card `{thread}/{card}` is already landed and cannot be discarded");
-            }
-            if c.fidelity_running || c.op_in_progress {
-                bail!("Another action is still running for `{thread}/{card}`");
-            }
-            c.op_in_progress = true;
-            (c.branch.clone(), c.worktree.clone())
-        };
-        let op_guard = CardOpGuard::new(self, run_id, thread, card, false);
+        let ((branch, worktree), op_guard) =
+            self.begin_card_op(run_id, thread, card, " and cannot be discarded", |c| {
+                Ok((c.branch.clone(), c.worktree.clone()))
+            })?;
 
         let _guard = sync_lock.lock().await;
         cleanup_worktree_and_branch(ws_root, branch.as_deref(), worktree.as_deref()).await?;

@@ -59,3 +59,55 @@ pub fn approve_workspace_trust(root: &Path) {
     let ws = crate::workspace::Workspace::load(root).unwrap();
     crate::settings::approve_workspace_commands(&ws).unwrap();
 }
+
+/// Check whether a Unix process ID is still alive and not a zombie (`Z`/`X`).
+#[cfg(unix)]
+pub fn pid_alive(pid: &str) -> bool {
+    let exists = Command::new("kill")
+        .args(["-0", pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !exists {
+        return false;
+    }
+    // In Linux containers/sandboxes without a reaping PID 1, killed orphans remain as
+    // zombies (`Z`/`X`) for which `kill -0` still returns 0.
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(") ")
+        && rest.starts_with(['Z', 'X'])
+    {
+        return false;
+    }
+    true
+}
+
+/// Poll `path` every 25ms (up to `max_iters`) until a non-empty PID file appears.
+#[cfg(unix)]
+pub async fn wait_for_pid_file(path: &Path, max_iters: usize) -> String {
+    for _ in 0..max_iters {
+        if let Ok(s) = fs::read_to_string(path)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for pid file {}", path.display());
+}
+
+/// Poll `pid_alive` every 25ms (up to `max_iters`) plus one final check until the process exits.
+#[cfg(unix)]
+pub async fn wait_until_dead(pid: &str, max_iters: usize) {
+    for _ in 0..max_iters {
+        if !pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        !pid_alive(pid),
+        "process {pid} remained alive after process-group teardown"
+    );
+}
