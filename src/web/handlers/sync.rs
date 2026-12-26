@@ -211,6 +211,22 @@ pub async fn sync_check_handler(
     }
 }
 
+async fn refresh_origin_probe(state: &Arc<AppState>) {
+    let st_now = crate::sync::get_sync_status(&state.root).await;
+    if st_now.has_origin {
+        let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+        *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(crate::sync::UpstreamProbe {
+                ok: true,
+                transport: tr.clone(),
+                summary: format!("{tr} ready"),
+                detail: None,
+                hint: None,
+                checked_unix: Utc::now().timestamp(),
+            });
+    }
+}
+
 #[derive(Deserialize)]
 pub struct SyncRunForm {
     csrf: String,
@@ -263,22 +279,7 @@ pub async fn sync_run_handler(
                     warnings,
                     changelog,
                 }) => {
-                    let st_now = crate::sync::get_sync_status(&state_bg.root).await;
-                    if st_now.has_origin {
-                        let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
-                        *state_bg
-                            .last_probe
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(crate::sync::UpstreamProbe {
-                                ok: true,
-                                transport: tr.clone(),
-                                summary: format!("{tr} ready"),
-                                detail: None,
-                                hint: None,
-                                checked_unix: Utc::now().timestamp(),
-                            });
-                    }
+                    refresh_origin_probe(&state_bg).await;
                     views::SyncWebReport {
                         ok: true,
                         paused_on_conflict: false,
@@ -303,22 +304,7 @@ pub async fn sync_run_handler(
                     conflicts,
                     skipped_files,
                 }) => {
-                    let st_now = crate::sync::get_sync_status(&state_bg.root).await;
-                    if st_now.has_origin {
-                        let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
-                        *state_bg
-                            .last_probe
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(crate::sync::UpstreamProbe {
-                                ok: true,
-                                transport: tr.clone(),
-                                summary: format!("{tr} ready"),
-                                detail: None,
-                                hint: None,
-                                checked_unix: Utc::now().timestamp(),
-                            });
-                    }
+                    refresh_origin_probe(&state_bg).await;
                     views::SyncWebReport {
                         ok: false,
                         paused_on_conflict: true,

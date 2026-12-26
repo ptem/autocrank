@@ -517,6 +517,21 @@ pub struct EffectiveSettings {
     pub sandbox: ResolvedSandboxConfig,
 }
 
+impl EffectiveSettings {
+    /// Resolve the requested referee driver, falling back to `default_referee_driver`
+    /// and finally `"claude-code"`.
+    pub fn resolve_referee_driver(&self, requested: &str) -> String {
+        let trimmed = requested.trim();
+        if trimmed.is_empty() {
+            self.default_referee_driver
+                .clone()
+                .unwrap_or_else(|| "claude-code".into())
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
 /// Format an integer with comma thousands separators (`886275` -> `"886,275"`).
 pub fn format_int_commas(n: usize) -> String {
     let s = n.to_string();

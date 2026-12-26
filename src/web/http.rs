@@ -360,15 +360,18 @@ pub(crate) async fn is_git_merge_in_progress_async(root: &std::path::Path) -> bo
         .unwrap_or(false)
 }
 
-/// Full-page GET and HTML form POST workspace loader (fingerprint-cached in `AppState`):
-/// redirects with `303 See Other` to `/sync` while an active Git merge conflict (`MERGE_HEAD`)
-/// breaks workspace TOML/card parsing.
-pub(crate) async fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
+async fn load_ws_cached_with_conflict<F>(
+    state: &AppState,
+    on_conflict: F,
+) -> Result<Arc<CachedWorkspace>, Response>
+where
+    F: FnOnce() -> Response,
+{
     match state.cached_workspace().await {
         Ok(cw) => Ok(cw),
         Err(e) => {
             if !state.mode.is_read_only() && is_git_merge_in_progress_async(&state.root).await {
-                Err(Redirect::to("/sync").into_response())
+                Err(on_conflict())
             } else {
                 Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -378,6 +381,13 @@ pub(crate) async fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspa
             }
         }
     }
+}
+
+/// Full-page GET and HTML form POST workspace loader (fingerprint-cached in `AppState`):
+/// redirects with `303 See Other` to `/sync` while an active Git merge conflict (`MERGE_HEAD`)
+/// breaks workspace TOML/card parsing.
+pub(crate) async fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
+    load_ws_cached_with_conflict(state, || Redirect::to("/sync").into_response()).await
 }
 
 pub(crate) async fn load_ws(state: &AppState) -> Result<Arc<Workspace>, Response> {
@@ -396,20 +406,7 @@ pub(crate) fn merge_conflict_api_response() -> Response {
 /// `AppState`): returns `409 Conflict` instead of redirecting to `/sync` HTML when `MERGE_HEAD`
 /// breaks workspace parsing.
 pub(crate) async fn load_ws_cached_api(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
-    match state.cached_workspace().await {
-        Ok(cw) => Ok(cw),
-        Err(e) => {
-            if !state.mode.is_read_only() && is_git_merge_in_progress_async(&state.root).await {
-                Err(merge_conflict_api_response())
-            } else {
-                Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    internal_err_msg(state, e, "Internal server error"),
-                )
-                    .into_response())
-            }
-        }
-    }
+    load_ws_cached_with_conflict(state, merge_conflict_api_response).await
 }
 
 pub(crate) async fn load_ws_api(state: &AppState) -> Result<Arc<Workspace>, Response> {

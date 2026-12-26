@@ -1,6 +1,6 @@
-use super::library::{LibraryQuery, append_thread_param, resolve_library_thread};
+use super::library::{ExcerptMutationCtx, LibraryQuery, resolve_library_thread};
 use crate::library::set_excerpt_erratum;
-use crate::web::http::{form_error_response, json_error, load_ws_api, verify_mutation, wants_json};
+use crate::web::http::load_ws_api;
 use crate::web::state::AppState;
 use crate::web::views;
 use crate::workspace::is_valid_slug;
@@ -8,7 +8,7 @@ use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -32,31 +32,17 @@ pub async fn library_erratum_excerpt_handler(
     AxPath((source, excerpt)): AxPath<(String, String)>,
     Form(form): Form<SetExcerptErratumForm>,
 ) -> Response {
-    let json_mode = wants_json(&headers);
-    let ex_base = append_thread_param(
-        &format!("/library/{source}/e/{excerpt}"),
+    let ctx = match ExcerptMutationCtx::prepare(
+        &state,
+        &headers,
+        &source,
+        &excerpt,
+        &form.csrf,
         form.t.as_deref(),
-        &state.root,
-    );
-    let err_resp = |code: StatusCode, msg: String| {
-        if json_mode {
-            json_error(code, msg)
-        } else if code == StatusCode::FORBIDDEN {
-            (code, msg).into_response()
-        } else {
-            form_error_response(&headers, &ex_base, code, msg)
-        }
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
     };
-    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return err_resp(code, msg);
-    }
-    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return if json_mode {
-            json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug")
-        } else {
-            (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response()
-        };
-    }
     let clear = matches!(
         form.action.trim().to_ascii_lowercase().as_str(),
         "clear" | "0" | "false"
@@ -66,10 +52,7 @@ pub async fn library_erratum_excerpt_handler(
     } else {
         let trimmed = form.note.as_deref().map(str::trim).unwrap_or("");
         if trimmed.is_empty() {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "Erratum note cannot be empty".into(),
-            );
+            return ctx.err(StatusCode::BAD_REQUEST, "Erratum note cannot be empty");
         }
         Some(trimmed)
     };
@@ -97,38 +80,22 @@ pub async fn library_erratum_excerpt_handler(
             )
         })
         .await;
-    let res = match res {
-        Ok(r) => r,
-        Err(e) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("task failed: {e}"),
-            );
-        }
-    };
-    match res {
-        Ok(()) if json_mode => axum::Json(serde_json::json!({
+    if let Err(resp) = ctx.finish_blocking(res) {
+        return resp;
+    }
+    if ctx.json_mode {
+        axum::Json(serde_json::json!({
             "ok": true,
             "source": source,
             "excerpt": excerpt,
             "erratum": note_opt,
             "superseded_by": sup_opt,
         }))
-        .into_response(),
-        Ok(()) => {
-            let msg = if clear {
-                "Erratum%20cleared"
-            } else {
-                "Erratum%20recorded"
-            };
-            let dest = append_thread_param(
-                &format!("/library/{source}/e/{excerpt}?msg={msg}"),
-                form.t.as_deref(),
-                &state.root,
-            );
-            Redirect::to(&dest).into_response()
-        }
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        .into_response()
+    } else if clear {
+        ctx.redirect_msg("Erratum%20cleared")
+    } else {
+        ctx.redirect_msg("Erratum%20recorded")
     }
 }
 

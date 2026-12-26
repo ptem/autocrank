@@ -44,28 +44,6 @@ pub struct StructuredEditPayload {
     pub verify: bool,
 }
 
-fn parse_defaults_lines(raw: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut out = std::collections::BTreeMap::new();
-    for (idx, raw_line) in raw.replace("\r\n", "\n").lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            return Err(format!(
-                "Line {} in defaults must be `key = value`",
-                idx + 1
-            ));
-        };
-        let kt = k.trim();
-        let vt = v.trim().trim_matches('"');
-        crate::conventions::validate_default_assignment(kt, vt, true)
-            .map_err(|e| format!("Line {}: {e}", idx + 1))?;
-        out.insert(kt.to_string(), vt.to_string());
-    }
-    Ok(out)
-}
-
 /// `POST /library/{source}/e/{excerpt}/edit`: structured Hash-Boundary Editor save.
 pub async fn library_edit_excerpt_handler(
     State(state): State<Arc<AppState>>,
@@ -85,7 +63,7 @@ pub async fn library_edit_excerpt_handler(
     let sha = payload.expected_sha256;
     let want_verify = payload.verify;
     let parsed_defaults = match payload.defaults_text.as_deref() {
-        Some(raw) => match parse_defaults_lines(raw) {
+        Some(raw) => match crate::conventions::parse_defaults_lines(raw) {
             Ok(m) => Some(m),
             Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
         },

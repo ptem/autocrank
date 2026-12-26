@@ -273,6 +273,66 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
     let html_leg = app.get_ok("/t/t1/ledger").await;
     assert!(html_leg.contains("conv-legacy-wrap"));
     assert!(html_leg.contains("Legacy Paper (1999)"));
+
+    // 8. Direct JSON-branch coverage for `delete_convention_handler`:
+    // plain thread delete (`reverted_override: false`) and override revert (`reverted_override: true`).
+    crate::workspace::add_convention(
+        dir.path(),
+        "t1",
+        "temp_local",
+        "$\\tau$",
+        "Temporary local symbol",
+        None,
+        None,
+    )
+    .unwrap();
+    let req_plain = Request::builder()
+        .method("POST")
+        .uri("/t/t1/conventions/delete")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("accept", "application/json")
+        .body(Body::from("csrf=tok&scope=thread&key=temp_local"))
+        .unwrap();
+    let resp_plain = app.router.clone().oneshot(req_plain).await.unwrap();
+    assert_eq!(resp_plain.status(), StatusCode::OK);
+    let body_plain: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_plain.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_plain["ok"], true);
+    assert_eq!(body_plain["reverted_override"], false);
+
+    crate::workspace::add_convention(
+        dir.path(),
+        "t1",
+        "laplacian",
+        "$L_{\\text{ov}}$",
+        "Temporary thread override",
+        None,
+        None,
+    )
+    .unwrap();
+    let req_rev = Request::builder()
+        .method("POST")
+        .uri("/t/t1/conventions/delete")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("accept", "application/json")
+        .body(Body::from("csrf=tok&scope=thread&key=laplacian"))
+        .unwrap();
+    let resp_rev = app.router.clone().oneshot(req_rev).await.unwrap();
+    assert_eq!(resp_rev.status(), StatusCode::OK);
+    let body_rev: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_rev.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_rev["ok"], true);
+    assert_eq!(body_rev["reverted_override"], true);
 }
 #[tokio::test]
 async fn typst_notes_render_and_left_rail_percent_encodes_special_filenames() {

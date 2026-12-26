@@ -18,7 +18,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub async fn ledger_handler(
@@ -241,25 +240,10 @@ pub async fn save_ambient_scope_handler(
         }
     };
 
-    let mut defaults = BTreeMap::new();
-    for (idx, raw_line) in form.defaults_text.replace("\r\n", "\n").lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            return scope_err(&format!(
-                "Line {} in defaults must be `key = value`",
-                idx + 1
-            ));
-        };
-        let kt = k.trim();
-        let vt = v.trim().trim_matches('"');
-        if let Err(e) = crate::conventions::validate_default_assignment(kt, vt, true) {
-            return scope_err(&format!("Line {}: {e}", idx + 1));
-        }
-        defaults.insert(kt.to_string(), vt.to_string());
-    }
+    let defaults = match crate::conventions::parse_defaults_lines(&form.defaults_text) {
+        Ok(m) => m,
+        Err(msg) => return scope_err(&msg),
+    };
 
     let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
     let sa_clean = form.standing_assumptions.replace("\r\n", "\n");

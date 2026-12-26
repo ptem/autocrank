@@ -388,13 +388,7 @@ pub async fn run_fidelity_handler(
         return (StatusCode::NOT_FOUND, "Card not found").into_response();
     }
     let eff_init = crate::settings::load_effective_settings(&ws_init);
-    let driver_name = if form.driver.trim().is_empty() {
-        eff_init
-            .default_referee_driver
-            .unwrap_or_else(|| "claude-code".into())
-    } else {
-        form.driver.trim().to_string()
-    };
+    let driver_name = eff_init.resolve_referee_driver(&form.driver);
     let model_raw = if form.model.trim().is_empty() {
         None
     } else {

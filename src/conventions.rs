@@ -396,6 +396,29 @@ pub fn validate_default_assignment(
     Ok((key, val))
 }
 
+/// Parse multiline `key = value` `[defaults]` text from web forms/editors, ignoring blank lines
+/// and `#` comments while validating every assignment via [`validate_default_assignment`].
+pub fn parse_defaults_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, raw_line) in raw.replace("\r\n", "\n").lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "Line {} in defaults must be `key = value`",
+                idx + 1
+            ));
+        };
+        let kt = k.trim();
+        let vt = v.trim().trim_matches('"');
+        validate_default_assignment(kt, vt, true).map_err(|e| format!("Line {}: {e}", idx + 1))?;
+        out.insert(kt.to_string(), vt.to_string());
+    }
+    Ok(out)
+}
+
 /// Non-blocking lint warnings for a `[defaults]` map in `autocrank check`.
 pub fn lint_defaults_map(scope_label: &str, defaults: &BTreeMap<String, String>) -> Vec<String> {
     let mut warnings = Vec::new();

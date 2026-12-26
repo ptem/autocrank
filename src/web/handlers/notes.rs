@@ -1,3 +1,4 @@
+use super::manuscript::{ManuscriptVerifyJobReq, spawn_manuscript_verify_job};
 use crate::crystallize::{
     CrystallizeDraft, CrystallizeOpts, CrystallizePlan, CrystallizeRow, SpawnTrailArgs,
     TrailMetaPatch, TrailStatus, apply_plan, dismiss_staged_plan, load_staged_plan,
@@ -5,7 +6,6 @@ use crate::crystallize::{
     snapshot_figure_revision, spawn_trail_from_note, stage_plan_from_draft,
     update_trail_meta_in_raw,
 };
-use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options};
 use crate::markdown::escape_html;
 use crate::model::{CardKind, CheckKind};
 use crate::runners::{
@@ -17,13 +17,12 @@ use crate::web::http::{
     save_err_response, save_ok_response, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::web::state::{
-    AppState, JobSlot, append_job_line, claim_active_slot, next_job_id, spawn_dedup_job,
-    spawn_registered_job,
+    AppState, JobSlot, append_job_line, claim_active_slot, next_job_id, spawn_registered_job,
 };
 use crate::web::types::{etag_matches, percent_encode_query};
 use crate::web::views;
 use crate::workspace::{
-    Workspace, atomic_write_bytes, create_note, is_valid_slug, safe_join, sanitize_flat_note_name,
+    atomic_write_bytes, create_note, is_valid_slug, safe_join, sanitize_flat_note_name,
 };
 use axum::{
     Form, Json,
@@ -348,98 +347,21 @@ pub async fn verify_manuscript_handler(
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
     let rel_path = format!("notes/{}", form.file.trim_start_matches("notes/"));
-    let active_key = format!("manuscript:{thread}/{rel_path}");
-    let thread_bg = thread.clone();
-    let rel_bg = rel_path;
-    let driver_bg = form.driver.clone();
-
-    let (job_id, _) = spawn_dedup_job(
+    let start_msg = format!(
+        "Starting standalone whole-manuscript seam audit on `{thread}/{rel_path}` via `{}`...",
+        form.driver
+    );
+    let (job_id, _) = spawn_manuscript_verify_job(
         &state,
-        "manuscript",
-        JobSlot::Generic { key: active_key },
-        false,
-        None,
-        move |ctx| async move {
-            let state_bg = ctx.state;
-            let jid_bg = ctx.job_id;
-            append_job_line(
-                &state_bg,
-                &jid_bg,
-                format!(
-                    "Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."
-                ),
-            );
-        match Workspace::load(&state_bg.root) {
-            Ok(ws) => {
-                let eff = crate::settings::load_effective_settings(&ws);
-                let resolved_driver = if driver_bg.trim().is_empty() {
-                    eff.default_referee_driver
-                        .clone()
-                        .unwrap_or_else(|| "claude-code".into())
-                } else {
-                    driver_bg.trim().to_string()
-                };
-                match verify_manuscript_with_options(
-                    &ws,
-                    &thread_bg,
-                    &rel_bg,
-                    VerifyManuscriptOptions {
-                        driver_name: &resolved_driver,
-                        model_override: None,
-                        effort: eff.default_referee_effort,
-                        skip_prechecks: false,
-                        evidence_lock: Some(&state_bg.evidence_lock),
-                        log_tx: None,
-                        cancel_rx: Some(state_bg.shutdown_rx()),
-                    },
-                )
-                .await
-                {
-                    Ok((pre, rec, inv)) => {
-                        if let Some(ref inv) = inv {
-                            for w in &inv.warnings {
-                                append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
-                            }
-                        }
-                        for w in &pre.warnings {
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("[precheck:warn:{}] {}", w.code, w.message),
-                            );
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
-                        );
-                        for m in &rec.must_fix {
-                            append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
-                        }
-                        for ig in &rec.ignorable {
-                            append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
-                        }
-                        if !rec.summary.trim().is_empty() {
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("Summary: {}", rec.summary.trim()),
-                            );
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            "[done] Reload page to see updated receipt.".into(),
-                        );
-                    }
-                    Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-                }
-            }
-            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-        }
-    },
-    )
-    .into_parts();
+        ManuscriptVerifyJobReq {
+            namespace: thread.clone(),
+            rel_path,
+            driver: form.driver,
+            model: None,
+            effort: None,
+            start_msg,
+        },
+    );
 
     let f_enc = percent_encode_query(&form.file);
     Redirect::to(&format!("/t/{thread}/notes?file={f_enc}&job={job_id}")).into_response()

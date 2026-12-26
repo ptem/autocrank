@@ -471,6 +471,71 @@ pub struct SpoolSuggestQuery {
     in_math: Option<String>,
 }
 
+fn parse_spool_mount_filter<'a>(
+    raw_q: &'a str,
+    spools: &crate::model::SpoolWorkspaceState,
+) -> (Option<&'a str>, &'a str) {
+    if let Some((m, rest)) = raw_q.split_once('/') {
+        let m_clean = m.trim_start_matches('@');
+        if is_valid_spool_mount(m_clean) && spools.get_mount(m_clean).is_some() {
+            (Some(m_clean), rest.trim())
+        } else {
+            (None, raw_q.trim_start_matches('@'))
+        }
+    } else {
+        let clean = raw_q.trim_start_matches('@');
+        if !clean.is_empty() && spools.get_mount(clean).is_some() {
+            (Some(clean), "")
+        } else {
+            (None, clean)
+        }
+    }
+}
+
+fn unique_spool_mount_prefix<'a>(
+    prefix: &str,
+    spools: &'a crate::model::SpoolWorkspaceState,
+) -> Option<&'a str> {
+    if prefix.len() < 2 {
+        return None;
+    }
+    let lower = prefix.to_ascii_lowercase();
+    let mut matches = spools
+        .config
+        .spools
+        .keys()
+        .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.as_str())
+}
+
+fn find_adopted_alias(
+    eff_convs: &std::collections::BTreeMap<String, (&crate::model::Convention, bool, bool)>,
+    expected_origin: &str,
+) -> Option<SymbolAdoptionClass> {
+    let (alias_k, (acv, a_shared, _)) = eff_convs
+        .iter()
+        .find(|(_, (c, _, _))| c.origin.as_deref() == Some(expected_origin))?;
+    let a_tex = acv
+        .effective_tex_macro(alias_k)
+        .map(|(_, e)| e)
+        .unwrap_or_else(|| acv.tex.clone().unwrap_or_default());
+    Some(SymbolAdoptionClass {
+        status: "aliased",
+        adopted_key: alias_k.clone(),
+        adopted_shared: *a_shared,
+        local_tex: a_tex.trim().to_string(),
+        local_def: acv.definition.trim().to_string(),
+        local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
+        local_expanded_typst: acv
+            .expanded_typst
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
 pub async fn api_spools_suggest_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SpoolSuggestQuery>,
@@ -503,36 +568,14 @@ pub async fn api_spools_suggest_handler(
                         f(&reader);
                     }
                 };
-            let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
-                let m_clean = m.trim_start_matches('@');
-                if is_valid_spool_mount(m_clean) && sp_bg.get_mount(m_clean).is_some() {
-                    (Some(m_clean), rest.trim())
-                } else {
-                    (None, raw_q.trim_start_matches('@'))
-                }
-            } else {
-                let clean = raw_q.trim_start_matches('@');
-                if !clean.is_empty() && sp_bg.get_mount(clean).is_some() {
-                    (Some(clean), "")
-                } else {
-                    (None, clean)
-                }
-            };
+            let (mount_filter, inner_q) = parse_spool_mount_filter(&raw_q, &sp_bg);
             let mut spool_hits =
                 suggest_spools_with(&sp_bg, mount_filter, inner_q, lim, with_cached);
-            if spool_hits.is_empty() && mount_filter.is_none() && inner_q.len() >= 2 {
-                let lower = inner_q.to_ascii_lowercase();
-                let mut prefix_matches = sp_bg
-                    .config
-                    .spools
-                    .keys()
-                    .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
-                if let Some(first) = prefix_matches.next()
-                    && prefix_matches.next().is_none()
-                {
-                    spool_hits =
-                        suggest_spools_with(&sp_bg, Some(first.as_str()), "", lim, with_cached);
-                }
+            if spool_hits.is_empty()
+                && mount_filter.is_none()
+                && let Some(first) = unique_spool_mount_prefix(inner_q, &sp_bg)
+            {
+                spool_hits = suggest_spools_with(&sp_bg, Some(first), "", lim, with_cached);
             }
             let items: Vec<serde_json::Value> = spool_hits
                 .into_iter()
@@ -681,21 +724,7 @@ fn resolve_spool_math_suggest_symbols(
     raw_q: &str,
     lim: usize,
 ) -> Vec<serde_json::Value> {
-    let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
-        let m_clean = m.trim_start_matches('@');
-        if is_valid_spool_mount(m_clean) && ws.spools.get_mount(m_clean).is_some() {
-            (Some(m_clean), rest.trim())
-        } else {
-            (None, raw_q.trim_start_matches('@'))
-        }
-    } else {
-        let clean = raw_q.trim_start_matches('@');
-        if !clean.is_empty() && ws.spools.get_mount(clean).is_some() {
-            (Some(clean), "")
-        } else {
-            (None, clean)
-        }
-    };
+    let (mount_filter, inner_q) = parse_spool_mount_filter(raw_q, &ws.spools);
 
     let (local_symbols, seen_local_stems) = if mount_filter.is_none() {
         collect_local_convention_suggest_symbols(eff_convs, inner_q, lim)
@@ -726,20 +755,12 @@ fn resolve_spool_math_suggest_symbols(
     };
     let mut spool_syms = query_cached(mount_filter, inner_q);
     let mut eff_mount_filter = mount_filter;
-    if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
-        let lower = inner_q.to_ascii_lowercase();
-        let mut prefix_matches = ws
-            .spools
-            .config
-            .spools
-            .keys()
-            .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
-        if let Some(first) = prefix_matches.next()
-            && prefix_matches.next().is_none()
-        {
-            eff_mount_filter = Some(first.as_str());
-            spool_syms = query_cached(eff_mount_filter, "");
-        }
+    if spool_syms.is_empty()
+        && eff_mount_filter.is_none()
+        && let Some(first) = unique_spool_mount_prefix(inner_q, &ws.spools)
+    {
+        eff_mount_filter = Some(first);
+        spool_syms = query_cached(eff_mount_filter, "");
     }
     let mut spool_rows = Vec::new();
     for s in spool_syms {
@@ -900,28 +921,8 @@ fn classify_symbol_adoption(
             };
         }
         // Check if already resolved via an alias carrying origin = "@<mount>/<stem>".
-        if let Some((alias_k, (acv, a_shared, _))) = eff_convs
-            .iter()
-            .find(|(_, (c, _, _))| c.origin.as_deref() == Some(expected_origin.as_str()))
-        {
-            let a_tex = acv
-                .effective_tex_macro(alias_k)
-                .map(|(_, e)| e)
-                .unwrap_or_else(|| acv.tex.clone().unwrap_or_default());
-            return SymbolAdoptionClass {
-                status: "aliased",
-                adopted_key: alias_k.clone(),
-                adopted_shared: *a_shared,
-                local_tex: a_tex.trim().to_string(),
-                local_def: acv.definition.trim().to_string(),
-                local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
-                local_expanded_typst: acv
-                    .expanded_typst
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string(),
-            };
+        if let Some(aliased) = find_adopted_alias(eff_convs, &expected_origin) {
+            return aliased;
         }
         return SymbolAdoptionClass {
             status: "conflict",
@@ -933,28 +934,8 @@ fn classify_symbol_adoption(
             local_expanded_typst: local_exp_typ.to_string(),
         };
     }
-    if let Some((alias_k, (acv, a_shared, _))) = eff_convs
-        .iter()
-        .find(|(_, (c, _, _))| c.origin.as_deref() == Some(expected_origin.as_str()))
-    {
-        let a_tex = acv
-            .effective_tex_macro(alias_k)
-            .map(|(_, e)| e)
-            .unwrap_or_else(|| acv.tex.clone().unwrap_or_default());
-        return SymbolAdoptionClass {
-            status: "aliased",
-            adopted_key: alias_k.clone(),
-            adopted_shared: *a_shared,
-            local_tex: a_tex.trim().to_string(),
-            local_def: acv.definition.trim().to_string(),
-            local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
-            local_expanded_typst: acv
-                .expanded_typst
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string(),
-        };
+    if let Some(aliased) = find_adopted_alias(eff_convs, &expected_origin) {
+        return aliased;
     }
     SymbolAdoptionClass {
         status: "none",

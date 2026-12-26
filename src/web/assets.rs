@@ -329,75 +329,30 @@ fn read_dev_asset(dir: &std::path::Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(rel)).ok()
 }
 
-pub(super) async fn serve_app_css(
-    Query(q): Query<AssetVersionQuery>,
-    headers: HeaderMap,
-) -> Response {
-    #[cfg(debug_assertions)]
-    if let Some(dir) = dev_assets_dir()
-        && let Some(body) = read_dev_asset(&dir, "app.css")
-    {
-        return (
+#[cfg(debug_assertions)]
+fn try_serve_dev_asset(rel: &str, content_type: &'static str) -> Option<Response> {
+    let dir = dev_assets_dir()?;
+    let body = read_dev_asset(&dir, rel)?;
+    Some(
+        (
             [
-                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::CONTENT_TYPE, content_type),
                 (header::CACHE_CONTROL, "no-store"),
             ],
             body,
         )
-            .into_response();
-    }
-    let ver = app_css_version();
-    let etag = format!("\"{ver}\"");
-    let cache = if q.v.as_deref() == Some(ver) {
-        IMMUTABLE_CACHE
-    } else {
-        "public, no-cache"
-    };
-    let mut hdrs = HeaderMap::new();
-    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        hdrs.insert(header::ETAG, v);
-    }
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|inm| super::types::etag_matches(inm, &etag))
-    {
-        return (StatusCode::NOT_MODIFIED, hdrs).into_response();
-    }
-    hdrs.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/css; charset=utf-8"),
-    );
-    (hdrs, APP_CSS).into_response()
+            .into_response(),
+    )
 }
 
-pub(super) async fn serve_app_js(
-    AxPath(name): AxPath<String>,
-    Query(q): Query<AssetVersionQuery>,
-    headers: HeaderMap,
+fn serve_embedded_text_asset(
+    headers: &HeaderMap,
+    ver: Option<&str>,
+    req_v: Option<&str>,
+    content_type: &'static str,
+    body: &'static str,
 ) -> Response {
-    let Some(src) = app_js(&name) else {
-        return (StatusCode::NOT_FOUND, "script not found").into_response();
-    };
-    #[cfg(debug_assertions)]
-    if let Some(dir) = dev_assets_dir()
-        && let Some(body) = read_dev_asset(&dir, &format!("js/{name}"))
-    {
-        return (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    "application/javascript; charset=utf-8",
-                ),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            body,
-        )
-            .into_response();
-    }
-    let ver = app_js_version(name.as_str());
-    let cache = if ver.is_some() && q.v.as_deref() == ver {
+    let cache = if ver.is_some() && req_v == ver {
         IMMUTABLE_CACHE
     } else {
         "public, no-cache"
@@ -417,11 +372,48 @@ pub(super) async fn serve_app_js(
             return (StatusCode::NOT_MODIFIED, hdrs).into_response();
         }
     }
-    hdrs.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/javascript; charset=utf-8"),
-    );
-    (hdrs, src).into_response()
+    hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    (hdrs, body).into_response()
+}
+
+pub(super) async fn serve_app_css(
+    Query(q): Query<AssetVersionQuery>,
+    headers: HeaderMap,
+) -> Response {
+    const CT: &str = "text/css; charset=utf-8";
+    #[cfg(debug_assertions)]
+    if let Some(resp) = try_serve_dev_asset("app.css", CT) {
+        return resp;
+    }
+    serve_embedded_text_asset(
+        &headers,
+        Some(app_css_version()),
+        q.v.as_deref(),
+        CT,
+        APP_CSS,
+    )
+}
+
+pub(super) async fn serve_app_js(
+    AxPath(name): AxPath<String>,
+    Query(q): Query<AssetVersionQuery>,
+    headers: HeaderMap,
+) -> Response {
+    const CT: &str = "application/javascript; charset=utf-8";
+    let Some(src) = app_js(&name) else {
+        return (StatusCode::NOT_FOUND, "script not found").into_response();
+    };
+    #[cfg(debug_assertions)]
+    if let Some(resp) = try_serve_dev_asset(&format!("js/{name}"), CT) {
+        return resp;
+    }
+    serve_embedded_text_asset(
+        &headers,
+        app_js_version(name.as_str()),
+        q.v.as_deref(),
+        CT,
+        src,
+    )
 }
 pub(super) async fn serve_favicon_svg() -> impl IntoResponse {
     (

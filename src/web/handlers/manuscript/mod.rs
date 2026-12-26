@@ -3,6 +3,7 @@ mod history;
 mod slots;
 mod structure;
 
+pub(in crate::web::handlers) use audit::{ManuscriptVerifyJobReq, spawn_manuscript_verify_job};
 pub use audit::{
     manuscript_audit_report_handler, slot_audit_proof_handler, slot_fidelity_handler,
     verify_workspace_manuscript_handler,

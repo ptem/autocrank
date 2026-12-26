@@ -39,6 +39,111 @@ pub struct VerifyWorkspaceManuscriptForm {
     effort: String,
 }
 
+pub(in crate::web::handlers) struct ManuscriptVerifyJobReq {
+    pub namespace: String,
+    pub rel_path: String,
+    pub driver: String,
+    pub model: Option<String>,
+    pub effort: Option<EffortLevel>,
+    pub start_msg: String,
+}
+
+pub(in crate::web::handlers) fn spawn_manuscript_verify_job(
+    state: &Arc<AppState>,
+    req: ManuscriptVerifyJobReq,
+) -> (String, bool) {
+    let active_key = format!("manuscript:{}/{}", req.namespace, req.rel_path);
+    spawn_dedup_job(
+        state,
+        "manuscript",
+        JobSlot::Generic { key: active_key },
+        true,
+        None,
+        move |ctx| async move {
+            let state_bg = ctx.state;
+            let jid_bg = ctx.job_id;
+            let Some(cancel_rx) = ctx.cancel_rx else {
+                return;
+            };
+            append_job_line(&state_bg, &jid_bg, req.start_msg);
+            let cw = match state_bg.cached_workspace().await {
+                Ok(cw) => cw,
+                Err(e) => {
+                    append_job_line(&state_bg, &jid_bg, format!("[error] {e}"));
+                    return;
+                }
+            };
+            let ws = &cw.ws;
+            let eff = crate::settings::load_effective_settings(ws);
+            let resolved_driver = eff.resolve_referee_driver(&req.driver);
+            let effort = req.effort.unwrap_or(eff.default_referee_effort);
+            let (log_tx, pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
+            let res = verify_manuscript_with_options(
+                ws,
+                &req.namespace,
+                &req.rel_path,
+                VerifyManuscriptOptions {
+                    driver_name: &resolved_driver,
+                    model_override: req.model.as_deref(),
+                    effort,
+                    skip_prechecks: false,
+                    evidence_lock: Some(&state_bg.evidence_lock),
+                    log_tx: Some(&log_tx),
+                    cancel_rx: Some(cancel_rx.clone()),
+                },
+            )
+            .await;
+            drop(log_tx);
+            let _ = pump.await;
+            if *cancel_rx.borrow() {
+                append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+                return;
+            }
+            match res {
+                Ok((pre, rec, inv)) => {
+                    if let Some(ref inv) = inv {
+                        for w in &inv.warnings {
+                            append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                        }
+                    }
+                    for w in &pre.warnings {
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("[precheck:warn:{}] {}", w.code, w.message),
+                        );
+                    }
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
+                    );
+                    for m in &rec.must_fix {
+                        append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
+                    }
+                    for ig in &rec.ignorable {
+                        append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
+                    }
+                    if !rec.summary.trim().is_empty() {
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("Summary: {}", rec.summary.trim()),
+                        );
+                    }
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("[done] verdict={}", rec.verdict),
+                    );
+                }
+                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
+            }
+        },
+    )
+    .into_parts()
+}
+
 pub async fn verify_workspace_manuscript_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -76,106 +181,22 @@ pub async fn verify_workspace_manuscript_handler(
         }
     };
     let rel_path = manifest.rel_source_path(&slug);
-    let active_key = format!("manuscript:{WORKSPACE_MANUSCRIPT_NAMESPACE}/{rel_path}");
-    let rel_bg = rel_path;
-    let driver_bg = form.driver;
-    let model_bg = {
+    let model = {
         let m = form.model.trim();
         (!m.is_empty()).then(|| m.to_string())
     };
-    let effort_opt = EffortLevel::parse(&form.effort);
-
-    let (job_id, already_running) = spawn_dedup_job(
+    let start_msg = format!("Starting blind standalone seam audit on `{rel_path}`...");
+    let (job_id, already_running) = spawn_manuscript_verify_job(
         &state,
-        "manuscript",
-        JobSlot::Generic { key: active_key },
-        true,
-        None,
-        move |ctx| async move {
-            let state_bg = ctx.state;
-            let jid_bg = ctx.job_id;
-            let Some(cancel_rx) = ctx.cancel_rx else {
-                return;
-            };
-            append_job_line(
-                &state_bg,
-                &jid_bg,
-                format!("Starting blind standalone seam audit on `{rel_bg}`..."),
-            );
-            match state_bg.cached_workspace().await {
-                Ok(cw) => {
-                    let ws = &cw.ws;
-                    let eff = crate::settings::load_effective_settings(ws);
-                    let resolved_driver = if driver_bg.trim().is_empty() {
-                        eff.default_referee_driver
-                            .clone()
-                            .unwrap_or_else(|| "claude-code".into())
-                    } else {
-                        driver_bg.trim().to_string()
-                    };
-                    let effort = effort_opt.unwrap_or(eff.default_referee_effort);
-                    let (log_tx, pump) =
-                        spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
-                    let res = verify_manuscript_with_options(
-                        ws,
-                        WORKSPACE_MANUSCRIPT_NAMESPACE,
-                        &rel_bg,
-                        VerifyManuscriptOptions {
-                            driver_name: &resolved_driver,
-                            model_override: model_bg.as_deref(),
-                            effort,
-                            skip_prechecks: false,
-                            evidence_lock: Some(&state_bg.evidence_lock),
-                            log_tx: Some(&log_tx),
-                            cancel_rx: Some(cancel_rx.clone()),
-                        },
-                    )
-                    .await;
-                    drop(log_tx);
-                    let _ = pump.await;
-                    if *cancel_rx.borrow() {
-                        append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-                        return;
-                    }
-                    match res {
-                        Ok((pre, rec, inv)) => {
-                            if let Some(ref inv) = inv {
-                                for w in &inv.warnings {
-                                    append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
-                                }
-                            }
-                            for w in &pre.warnings {
-                                append_job_line(
-                                    &state_bg,
-                                    &jid_bg,
-                                    format!("[precheck:warn:{}] {}", w.code, w.message),
-                                );
-                            }
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
-                            );
-                            for m in &rec.must_fix {
-                                append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
-                            }
-                            for ig in &rec.ignorable {
-                                append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
-                            }
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("[done] verdict={}", rec.verdict),
-                            );
-                        }
-                        Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-                    }
-                }
-                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-            }
+        ManuscriptVerifyJobReq {
+            namespace: WORKSPACE_MANUSCRIPT_NAMESPACE.to_string(),
+            rel_path,
+            driver: form.driver,
+            model,
+            effort: EffortLevel::parse(&form.effort),
+            start_msg,
         },
-    )
-    .into_parts();
+    );
 
     job_launch_response(
         &headers,
@@ -301,13 +322,7 @@ async fn run_slot_audit_job(
                 }
             };
             let eff = crate::settings::load_effective_settings(ws);
-            let resolved_driver = if driver_bg.trim().is_empty() {
-                eff.default_referee_driver
-                    .clone()
-                    .unwrap_or_else(|| "claude-code".into())
-            } else {
-                driver_bg.trim().to_string()
-            };
+            let resolved_driver = eff.resolve_referee_driver(&driver_bg);
             let drivers = match load_drivers(&ws.root) {
                 Ok(d) => d,
                 Err(e) => {

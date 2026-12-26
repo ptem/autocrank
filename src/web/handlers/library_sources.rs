@@ -475,30 +475,10 @@ pub async fn library_save_source_scope_handler(
     if !is_valid_slug(&source) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid source slug");
     }
-    let mut defaults = std::collections::BTreeMap::new();
-    for (idx, raw_line) in payload
-        .defaults_text
-        .replace("\r\n", "\n")
-        .lines()
-        .enumerate()
-    {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("Line {} in defaults must be `key = value`", idx + 1),
-            );
-        };
-        let kt = k.trim();
-        let vt = v.trim().trim_matches('"');
-        if let Err(e) = crate::conventions::validate_default_assignment(kt, vt, true) {
-            return json_error(StatusCode::BAD_REQUEST, format!("Line {}: {e}", idx + 1));
-        }
-        defaults.insert(kt.to_string(), vt.to_string());
-    }
+    let defaults = match crate::conventions::parse_defaults_lines(&payload.defaults_text) {
+        Ok(m) => m,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let sa_clean = payload.standing_assumptions.replace("\r\n", "\n");
     let sa_trimmed = sa_clean.trim();
     if !sa_trimmed.is_empty()
