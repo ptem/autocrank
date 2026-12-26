@@ -8,12 +8,26 @@ from pathlib import Path
 from qa.cdp import (
     SimpleCDPClient,
     check_cdp_errors as _check_errors,
-    drain_cdp_errors,
     eval_js,
     navigate_and_wait,
     wait_until,
 )
 from qa.interactive_library import check_library_static_export
+
+
+def _check_export_errors(
+    cdp: SimpleCDPClient,
+    export_uri: str,
+    suite_name: str,
+    load_err: str | None,
+    failures: list[str],
+) -> bool:
+    has_err = False
+    if load_err:
+        failures.append(f"{suite_name}: {load_err}")
+        print(f"[FAIL] {suite_name:34s} -> {load_err}")
+        has_err = True
+    return bool(_check_errors(cdp, export_uri, suite_name, failures)) or has_err
 
 
 def run_export_and_a11y_suites(
@@ -123,17 +137,13 @@ def run_export_and_a11y_suites(
                   };
                 })()""",
         ) or {}
-        suite8_net, suite8_js = drain_cdp_errors(cdp, export_dir.as_uri())
-        suite8_errs: list[str] = []
-        if not loaded or not ready:
-            suite8_errs.append(f"load failed (loaded={loaded}, ready={ready})")
-        if suite8_net:
-            suite8_errs.append(f"network errors: {suite8_net}")
-        if suite8_js:
-            suite8_errs.append(f"js errors: {suite8_js}")
-        for msg in suite8_errs:
-            failures.append(f"static-export-ledger: {msg}")
-            print(f"[FAIL] static-export-ledger               -> {msg}")
+        suite8_has_errs = _check_export_errors(
+            cdp,
+            export_dir.as_uri(),
+            "static-export-ledger",
+            f"load failed (loaded={loaded}, ready={ready})" if (not loaded or not ready) else None,
+            failures,
+        )
         if (
             not export_res.get("entries")
             or export_res.get("rootLinksScope")
@@ -143,7 +153,7 @@ def run_export_and_a11y_suites(
         ):
             failures.append(f"static-export-ledger: {export_res!r}")
             print(f"[FAIL] static-export-ledger               -> {export_res!r}")
-        elif not suite8_errs:
+        elif not suite8_has_errs:
             print(f"[PASS] static-export-ledger               -> {export_res['entries']} entries, 0 root-absolute links, 0 duplicate IDs in By paper mode")
 
         board_file = export_dir / "t" / "spectral-gap" / "graph" / "index.html"
@@ -171,17 +181,13 @@ def run_export_and_a11y_suites(
                   };
                 })()""",
         ) or {}
-        suite8b_net, suite8b_js = drain_cdp_errors(cdp, export_dir.as_uri())
-        suite8b_errs: list[str] = []
-        if not b_loaded or not b_ready:
-            suite8b_errs.append(f"load failed (loaded={b_loaded}, ready={b_ready})")
-        if suite8b_net:
-            suite8b_errs.append(f"network errors: {suite8b_net}")
-        if suite8b_js:
-            suite8b_errs.append(f"js errors: {suite8b_js}")
-        for msg in suite8b_errs:
-            failures.append(f"static-export-board: {msg}")
-            print(f"[FAIL] static-export-board                -> {msg}")
+        suite8b_has_errs = _check_export_errors(
+            cdp,
+            export_dir.as_uri(),
+            "static-export-board",
+            f"load failed (loaded={b_loaded}, ready={b_ready})" if (not b_loaded or not b_ready) else None,
+            failures,
+        )
         if (
             board_export_res.get("cardCount", 0) < 2
             or not board_export_res.get("selected")
@@ -191,7 +197,7 @@ def run_export_and_a11y_suites(
         ):
             failures.append(f"static-export-board: {board_export_res!r}")
             print(f"[FAIL] static-export-board                -> {board_export_res!r}")
-        elif not suite8b_errs:
+        elif not suite8b_has_errs:
             print(f"[PASS] static-export-board                -> {board_export_res['cardCount']} cards over file://, selection + inspector ok, 0 root-absolute links")
 
         ms_file = export_dir / "manuscript" / "sl2-spectral-gap" / "index.html"
@@ -214,17 +220,13 @@ def run_export_and_a11y_suites(
                   };
                 })()""",
         ) or {}
-        suite8c_net, suite8c_js = drain_cdp_errors(cdp, export_dir.as_uri())
-        suite8c_errs: list[str] = []
-        if not ms_loaded:
-            suite8c_errs.append("load failed")
-        if suite8c_net:
-            suite8c_errs.append(f"network errors: {suite8c_net}")
-        if suite8c_js:
-            suite8c_errs.append(f"js errors: {suite8c_js}")
-        for msg in suite8c_errs:
-            failures.append(f"static-export-manuscript: {msg}")
-            print(f"[FAIL] static-export-manuscript           -> {msg}")
+        suite8c_has_errs = _check_export_errors(
+            cdp,
+            export_dir.as_uri(),
+            "static-export-manuscript",
+            "load failed" if not ms_loaded else None,
+            failures,
+        )
         if (
             ms_export_res.get("slabs", 0) < 4
             or not ms_export_res.get("fullOk")
@@ -233,7 +235,7 @@ def run_export_and_a11y_suites(
         ):
             failures.append(f"static-export-manuscript: {ms_export_res!r}")
             print(f"[FAIL] static-export-manuscript           -> {ms_export_res!r}")
-        elif not suite8c_errs:
+        elif not suite8c_has_errs:
             print(f"[PASS] static-export-manuscript           -> {ms_export_res['slabs']} cards + Full Stream + Split PDF over file://, 0 root-absolute links")
 
         check_library_static_export(cdp, export_dir, failures)

@@ -235,6 +235,19 @@ def run_visual_qa(args: argparse.Namespace) -> int:
         _check_js_compile(cdp, REPO_ROOT, failures)
 
         pre_js = VOLATILE_MASK_JS if mask_volatile else None
+
+        def _record(tag: str, geom: dict[str, Any], page_fail: list[str]) -> None:
+            status_lbl = "PASS" if not page_fail else "FAIL"
+            print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
+            for f in page_fail:
+                print(f"       -> {f}")
+                failures.append(f"{tag}: {f}")
+            if not no_screenshots:
+                shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                png_path = out_dir / f"{tag}.png"
+                png_path.write_bytes(base64.b64decode(shot["data"]))
+                captured.append(str(png_path))
+
         if run_views:
             for theme in themes:
                 cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
@@ -250,17 +263,7 @@ def run_visual_qa(args: argparse.Namespace) -> int:
                             pre_capture_js=pre_js,
                             extra_wait_s=extra_wait if mask_volatile else (0.3 if extra_wait > 0 else 0.0),
                         )
-                        tag = f"{name}-{vp_name}-{theme}"
-                        status_lbl = "PASS" if not page_fail else "FAIL"
-                        print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
-                        for f in page_fail:
-                            print(f"       -> {f}")
-                            failures.append(f"{tag}: {f}")
-                        if not no_screenshots:
-                            shot = cdp.call("Page.captureScreenshot", {"format": "png"})
-                            png_path = out_dir / f"{tag}.png"
-                            png_path.write_bytes(base64.b64decode(shot["data"]))
-                            captured.append(str(png_path))
+                        _record(f"{name}-{vp_name}-{theme}", geom, page_fail)
 
         if run_balmer:
             cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1728, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
@@ -272,17 +275,7 @@ def run_visual_qa(args: argparse.Namespace) -> int:
                     ("balmer-library-sources", "/library", "localStorage.removeItem('autocrank_lib_sources_view'); document.documentElement.setAttribute('data-theme','balmer'); document.querySelector('[data-src-view=\"cards\"]')?.click()", "document.documentElement.getAttribute('data-theme') === 'balmer' && document.querySelectorAll('.lib-src-row').length >= 3"),
                 ]:
                     geom, page_fail = verify_view(cdp, base_url, bpath, after_js=bjs, ready_js=bready, pre_capture_js=pre_js)
-                    tag = f"{bname}-1728x1080-{theme}"
-                    status_lbl = "PASS" if not page_fail else "FAIL"
-                    print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
-                    for f in page_fail:
-                        print(f"       -> {f}")
-                        failures.append(f"{tag}: {f}")
-                    if not no_screenshots:
-                        shot = cdp.call("Page.captureScreenshot", {"format": "png"})
-                        png_path = out_dir / f"{tag}.png"
-                        png_path.write_bytes(base64.b64decode(shot["data"]))
-                        captured.append(str(png_path))
+                    _record(f"{bname}-1728x1080-{theme}", geom, page_fail)
 
         if run_interactive:
             # Clear accumulated screenshot captures so Chromium's 50-entry history cap never prunes interactive popstate tests.

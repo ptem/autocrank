@@ -345,65 +345,13 @@ def lower_prose_segment(
     label_to_tag: dict[str, str],
     item_tags: set[str],
     refs_out: list[tuple[str, str]],
-    footnotes: list[str],
 ) -> str:
-    """Lower prose-only TeX into Markdown while preserving nested inline math inside footnotes and groups."""
+    """Lower prose-only TeX links, citations, lists, and accents into Markdown."""
     out: list[str] = []
     i = 0
     n = len(seg)
     while i < n:
-        # Balanced {\it ...}, {\bf ...}, {\em ...}, {\rm ...}
-        if seg[i] == "{":
-            m_grp = re.match(r"\{\\(it|bf|em|sl|rm|sc)\b\s*", seg[i:])
-            if m_grp:
-                end_b = find_balanced_brace(seg, i)
-                inner_raw = seg[i + m_grp.end() : end_b]
-                inner_md = convert_mixed_body(inner_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
-                cmd = m_grp.group(1)
-                if cmd in ("it", "em", "sl"):
-                    out.append(f"*{inner_md}*" if inner_md else "")
-                elif cmd == "bf":
-                    out.append(f"**{inner_md}**" if inner_md else "")
-                else:
-                    out.append(inner_md)
-                i = end_b + 1
-                continue
-
         if seg[i] == "\\":
-            # Balanced \footnote{...}
-            if seg.startswith(r"\footnote{", i):
-                brace = i + len(r"\footnote")
-                end_b = find_balanced_brace(seg, brace)
-                fn_raw = seg[brace + 1 : end_b]
-                fn_md = convert_mixed_body(fn_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
-                fn_idx = len(footnotes) + 1
-                footnotes.append(fn_md)
-                out.append(f"[^{fn_idx}]")
-                i = end_b + 1
-                continue
-
-            # Balanced \emph{...}, \textit{...}, \textbf{...}, \texttt{...}, \text{...}, \url{...}
-            m_fmt = re.match(r"\\(emph|textit|textbf|texttt|text|textrm|url)\{", seg[i:])
-            if m_fmt:
-                cmd = m_fmt.group(1)
-                brace = i + m_fmt.end() - 1
-                end_b = find_balanced_brace(seg, brace)
-                inner_raw = seg[brace + 1 : end_b]
-                if cmd == "url":
-                    out.append(inner_raw.strip())
-                else:
-                    inner_md = convert_mixed_body(inner_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
-                    if cmd in ("emph", "textit"):
-                        out.append(f"*{inner_md}*" if inner_md else "")
-                    elif cmd == "textbf":
-                        out.append(f"**{inner_md}**" if inner_md else "")
-                    elif cmd == "texttt":
-                        out.append(f"`{inner_md}`" if inner_md else "")
-                    else:
-                        out.append(inner_md)
-                i = end_b + 1
-                continue
-
             # \hyperref[label]{text}
             if seg.startswith(r"\hyperref[", i):
                 close_br = seg.find("]", i + len(r"\hyperref["))
@@ -487,7 +435,7 @@ def convert_mixed_body(
         if prose_buf:
             chunk = "".join(prose_buf)
             prose_buf.clear()
-            out.append(lower_prose_segment(chunk, chapter, label_to_tag, item_tags, refs_out, footnotes))
+            out.append(lower_prose_segment(chunk, chapter, label_to_tag, item_tags, refs_out))
 
     while i < n:
         # Escaped dollar \$ stays in prose
