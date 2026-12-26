@@ -66,7 +66,26 @@ interface AutocrankDomKit {
       onReset?: (ev: MouseEvent, handle: HTMLElement) => void;
     }
   ): void;
+  bindPanZoom(opts: {
+    vp: HTMLElement;
+    stage: HTMLElement;
+    minScale?: number;
+    maxScale?: number;
+    panClass?: string;
+    zoomPctEl?: HTMLElement | null;
+    getZoomPctEl?: () => HTMLElement | null;
+    getState: () => { tx: number; ty: number; scale: number };
+    setState: (st: { tx: number; ty: number; scale: number }) => void;
+    isPanIgnored?: (ev: MouseEvent) => boolean;
+    isWheelIgnored?: (ev: WheelEvent) => boolean;
+    isWheelScrollBox?: (ev: WheelEvent) => boolean;
+  }): {
+    apply(): void;
+    zoomAt(factor: number, cx: number, cy: number): void;
+    wasDragged(): boolean;
+  };
   createLruCache<K = string, V = unknown>(maxEntries?: number): AutocrankLruCache<K, V>;
+  diffLines(oldText: unknown, newText: unknown): Array<{ kind: "eq" | "add" | "del"; text: string }>;
   csrf(): string;
   csrfHeaders(token?: string | null, extra?: Record<string, string>): Record<string, string>;
   extractHttpError(status: number, parsed: unknown, rawText: string): string;
@@ -103,6 +122,9 @@ interface AutocrankDomKit {
 interface AutocrankGlobal {
   shellConfig?: {
     macros: Record<string, string>;
+    symbolOrigins?: Record<string, string>;
+    acConventions?: Array<Record<string, unknown>>;
+    activeThread?: string;
     csrf: string;
     liveSync: boolean;
     swarmPoll: boolean;

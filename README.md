@@ -24,9 +24,9 @@ Plenty of mathematics work is routine enough to hand to scripts or an agent. `au
 
 An `autocrank` project is a standard git repository which splits claims, definitions, examples, and dead ends into plain Markdown files. Notes and scratch files are not hashed alongside statements and their dependencies or references.
 
-Verbatim excerpts of theorems are tied to their source pages from papers, PDFs, or offline reference packs (which we call spools). Human-only approval gates block automated source excerpt verification. To rigorously check a paper before using its results, you may unpack its results into cards to audit or reprove yourself (or with the assistance of an LLM).
+Verbatim excerpts of theorems are tied to their source pages from papers, PDFs, or offline reference packs (which we call spools). Human-only approval gates cover manual PDF excerpt verification and dismissing scan flags (exact arXiv `.tex` theorem matches verify automatically). To rigorously check a paper before using its results, you may unpack its results into cards to audit or reprove yourself (or with the assistance of an LLM).
 
-To prevent agents altering your work and weakening a claim needlessly, statements within cards can be locked. Every card type can have associated computational or formal checks (Python, Lean, etc.), and you can run blind referees which write to receipts bound to that card's current hash.
+To prevent agents altering your work and weakening a claim needlessly, statements within cards can be locked. Every thread card (`CLAIM`, `DEF`, `EX`, `DEAD`) can have associated computational or formal checks (Python, Lean, etc.), and you can run blind referees which write to receipts bound to that card's current hash.
 
 Until a scratch is worth being promoted into formal claims or definitions, exploratory work and scripts stay within your Lab notes.
 
