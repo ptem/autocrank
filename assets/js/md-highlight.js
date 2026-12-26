@@ -45,6 +45,57 @@
 
   // Scan inline prose (headings, paragraphs, bullets) for code, math ($/$$/\(/\[),
   // dropped unmatched $, [[wikilinks]], and figures/scripts markdown links.
+  function tryHighlightMathAt(text, i, end, clampSingleDollarParagraph) {
+    var ch = text[i];
+    if (ch === "\\" && i + 1 < end) {
+      var nxt = text[i + 1];
+      if (nxt === "(" || nxt === "[") {
+        var closeSeq = nxt === "(" ? "\\)" : "\\]";
+        var closeM = text.indexOf(closeSeq, i + 2);
+        if (closeM !== -1 && closeM + 2 <= end) {
+          return {
+            next: closeM + 2,
+            html: sp("ac-hl-mdelim", text.slice(i, i + 2))
+              + sp("ac-hl-math", text.slice(i + 2, closeM))
+              + sp("ac-hl-mdelim", closeSeq)
+          };
+        }
+        return { next: i + 2, html: sp("ac-hl-err", text.slice(i, i + 2)) };
+      }
+      return null;
+    }
+    if (ch === "$" && i + 1 < end && text[i + 1] === "$") {
+      var closeD = findClosingDoubleDollar(text, i + 2, end);
+      if (closeD !== -1) {
+        return {
+          next: closeD + 2,
+          html: sp("ac-hl-mdelim", "$$")
+            + sp("ac-hl-math", text.slice(i + 2, closeD))
+            + sp("ac-hl-mdelim", "$$")
+        };
+      }
+      return { next: i + 2, html: sp("ac-hl-err", "$$") };
+    }
+    if (ch === "$") {
+      var lim = end;
+      if (clampSingleDollarParagraph) {
+        var paraEnd = text.indexOf("\n\n", i + 1);
+        if (paraEnd !== -1 && paraEnd < lim) lim = paraEnd;
+      }
+      var closeS = findClosingSingleDollar(text, i + 1, lim);
+      if (closeS !== -1) {
+        return {
+          next: closeS + 1,
+          html: sp("ac-hl-mdelim", "$")
+            + sp("ac-hl-math", text.slice(i + 1, closeS))
+            + sp("ac-hl-mdelim", "$")
+        };
+      }
+      return { next: i + 1, html: sp("ac-hl-err", "$") };
+    }
+    return null;
+  }
+
   function renderInlineRange(text, start, end) {
     var out = "";
     var i = start;
@@ -67,56 +118,16 @@
         continue;
       }
 
-      // Escaped char (keep \$ from triggering inline math)
+      // Escaped char and math spans (\(...\), \[...\], $$...$$, $...$)
+      var mathHit = tryHighlightMathAt(text, i, end, false);
+      if (mathHit) {
+        out += mathHit.html;
+        i = mathHit.next;
+        continue;
+      }
       if (ch === "\\" && i + 1 < end) {
-        var nxt = text[i + 1];
-        if (nxt === "(" || nxt === "[") {
-          var closeSeq = nxt === "(" ? "\\)" : "\\]";
-          var closeM = text.indexOf(closeSeq, i + 2);
-          if (closeM !== -1 && closeM + 2 <= end) {
-            out += sp("ac-hl-mdelim", text.slice(i, i + 2))
-              + sp("ac-hl-math", text.slice(i + 2, closeM))
-              + sp("ac-hl-mdelim", closeSeq);
-            i = closeM + 2;
-            continue;
-          }
-          out += sp("ac-hl-err", text.slice(i, i + 2));
-          i += 2;
-          continue;
-        }
         out += esc(text.slice(i, i + 2));
         i += 2;
-        continue;
-      }
-
-      // Display $$...$$ on a single line or within range
-      if (ch === "$" && i + 1 < end && text[i + 1] === "$") {
-        var closeD = findClosingDoubleDollar(text, i + 2, end);
-        if (closeD !== -1) {
-          out += sp("ac-hl-mdelim", "$$")
-            + sp("ac-hl-math", text.slice(i + 2, closeD))
-            + sp("ac-hl-mdelim", "$$");
-          i = closeD + 2;
-          continue;
-        }
-        out += sp("ac-hl-err", "$$");
-        i += 2;
-        continue;
-      }
-
-      // Inline $...$ (or raw dropped $)
-      if (ch === "$") {
-        var closeS = findClosingSingleDollar(text, i + 1, end);
-        if (closeS !== -1) {
-          out += sp("ac-hl-mdelim", "$")
-            + sp("ac-hl-math", text.slice(i + 1, closeS))
-            + sp("ac-hl-mdelim", "$");
-          i = closeS + 1;
-          continue;
-        }
-        // Raw dropped $ with no closing match in this paragraph
-        out += sp("ac-hl-err", "$");
-        i += 1;
         continue;
       }
 
@@ -365,44 +376,14 @@
         i = end;
         continue;
       }
-      if (ch === "$" && i + 1 < len && text[i + 1] === "$") {
-        var closeD = findClosingDoubleDollar(text, i + 2, len);
-        if (closeD !== -1) {
-          out += sp("ac-hl-mdelim", "$$") + sp("ac-hl-math", text.slice(i + 2, closeD)) + sp("ac-hl-mdelim", "$$");
-          i = closeD + 2;
-          continue;
-        }
-        out += sp("ac-hl-err", "$$");
-        i += 2;
-        continue;
-      }
-      if (ch === "$") {
-        var lineEnd = text.indexOf("\n\n", i + 1);
-        var lim = lineEnd === -1 ? len : lineEnd;
-        var closeS = findClosingSingleDollar(text, i + 1, lim);
-        if (closeS !== -1) {
-          out += sp("ac-hl-mdelim", "$") + sp("ac-hl-math", text.slice(i + 1, closeS)) + sp("ac-hl-mdelim", "$");
-          i = closeS + 1;
-          continue;
-        }
-        out += sp("ac-hl-err", "$");
-        i += 1;
+      var texMath = tryHighlightMathAt(text, i, len, true);
+      if (texMath) {
+        out += texMath.html;
+        i = texMath.next;
         continue;
       }
       if (ch === "\\" && i + 1 < len) {
         var nxt = text[i + 1];
-        if (nxt === "(" || nxt === "[") {
-          var closeSeq = nxt === "(" ? "\\)" : "\\]";
-          var closeM = text.indexOf(closeSeq, i + 2);
-          if (closeM !== -1) {
-            out += sp("ac-hl-mdelim", text.slice(i, i + 2)) + sp("ac-hl-math", text.slice(i + 2, closeM)) + sp("ac-hl-mdelim", closeSeq);
-            i = closeM + 2;
-            continue;
-          }
-          out += sp("ac-hl-err", text.slice(i, i + 2));
-          i += 2;
-          continue;
-        }
         if (/[A-Za-z]/.test(nxt)) {
           var j = i + 2;
           while (j < len && /[A-Za-z*]/.test(text[j])) j++;

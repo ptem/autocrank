@@ -1,6 +1,20 @@
 (function () {
+  var esc = window.Autocrank.dom.esc;
+  function bridge() { return window.Autocrank.manuscript || null; }
+  function getSlug(shell) {
+    var b = bridge();
+    var el = shell || document.getElementById("ms-shell");
+    return (b && b.cfg && b.cfg.slug) || (el && el.getAttribute("data-ms-slug")) || "";
+  }
+  function notify(msg, isErr) {
+    var b = bridge();
+    if (b && typeof b.showToast === "function") b.showToast(msg, !!isErr);
+    else if (window.Autocrank && typeof window.Autocrank.toast === "function") {
+      window.Autocrank.toast(msg, !!isErr);
+    }
+  }
+
   function renderPlainTexFallback(raw) {
-    var esc = window.Autocrank.dom.esc;
     var trimmed = String(raw || "").replace(/\r\n/g, "\n").trim();
     if (!trimmed) return "";
     return "<p>" + esc(trimmed).replace(/\n\n+/g, "</p><p>").replace(/\n/g, "<br>") + "</p>";
@@ -30,9 +44,6 @@
   (function () {
     var shell = document.getElementById("ms-shell");
     if (!shell) return;
-
-    function bridge() { return window.Autocrank.manuscript || null; }
-    var esc = window.Autocrank.dom.esc;
 
     // ---- 1. Unified Ctrl/Cmd+S save across all Manuscript editors ----
     document.addEventListener("keydown", function (ev) {
@@ -468,12 +479,6 @@
     if (!shell) return;
     var lastActiveTa = null;
 
-    function bridge() { return window.Autocrank.manuscript || null; }
-    var esc = window.Autocrank.dom.esc;
-    function getSlug() {
-      var b = bridge();
-      return (b && b.cfg && b.cfg.slug) || shell.getAttribute("data-ms-slug") || "";
-    }
     function getSourceSha() {
       var b = bridge();
       return (b && b.cfg && b.cfg.sourceSha) || "";
@@ -485,11 +490,7 @@
     function ackVersion() {
       var b = bridge();
       if (b && typeof b.ackVersion === "function") b.ackVersion();
-      else if (typeof window.Autocrank.ackWorkspaceVersion === "function") window.Autocrank.ackWorkspaceVersion();
-    }
-    function notify(msg, isErr) {
-      var b = bridge();
-      if (b && typeof b.showToast === "function") b.showToast(msg, !!isErr);
+      else window.Autocrank.dom.ackVersion();
     }
     function redrawLoom() {
       var b = bridge();
@@ -644,7 +645,7 @@
           if (typeof renderAutocrankMath === "function") renderAutocrankMath(pane);
         }
         var blocks = [wantStmt ? stmtTex : "", wantProof ? proofTex : ""];
-        fetchServerTexPreview(getSlug(), blocks).then(function (res) {
+        fetchServerTexPreview(getSlug(shell), blocks).then(function (res) {
           if (isCanonical) pane._msCanonLoading = false;
           if (pane._msPrevSeq !== seq) return;
           var stmtHtml = wantStmt
@@ -823,7 +824,7 @@
       var slotId = host.getAttribute("data-ms-slab-editor-host") || slab.getAttribute("data-ms-slot") || "";
       var ckey = host.getAttribute("data-ms-container") || "";
       var idx = host.getAttribute("data-ms-idx") || "0";
-      var url = "/manuscript/" + encodeURIComponent(getSlug())
+      var url = "/manuscript/" + encodeURIComponent(getSlug(shell))
         + "/slot/editor?slot=" + encodeURIComponent(slotId)
         + "&container=" + encodeURIComponent(ckey)
         + "&index=" + encodeURIComponent(idx);
@@ -882,7 +883,7 @@
         editPayload.backing = backingInp.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
       }
 
-      postJson("/manuscript/" + encodeURIComponent(getSlug()) + "/slot/edit", editPayload).then(function (res) {
+      postJson("/manuscript/" + encodeURIComponent(getSlug(shell)) + "/slot/edit", editPayload).then(function (res) {
         if (!res.ok || !res.body || !res.body.ok) {
           if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save wording"; }
           notify((res.body && res.body.error) || "Failed to save slot wording.", true);
@@ -916,7 +917,7 @@
         });
         blocks.push(entry);
       });
-      postJson("/manuscript/" + encodeURIComponent(getSlug()) + "/section/save", {
+      postJson("/manuscript/" + encodeURIComponent(getSlug(shell)) + "/section/save", {
         sec_id: secId,
         blocks: blocks,
         expected_source_sha256: getSourceSha()
@@ -1033,7 +1034,7 @@
         var aInp = document.getElementById("ms-meta-authors");
         var absChk = document.getElementById("ms-meta-abs-en");
         saveMeta.disabled = true;
-        postJson("/manuscript/" + encodeURIComponent(getSlug()) + "/meta", {
+        postJson("/manuscript/" + encodeURIComponent(getSlug(shell)) + "/meta", {
           title: tInp ? tInp.value : undefined,
           authors: aInp ? aInp.value : undefined,
           abstract_enabled: absChk ? !!absChk.checked : undefined
@@ -1144,7 +1145,7 @@
         if (!spId) return;
         if (!window.confirm("Append the formatted proofs of attached backing helper cards into this slot's local proof wording?")) return;
         spliceBtn.disabled = true;
-        postJson("/manuscript/" + encodeURIComponent(getSlug()) + "/slot/splice-backing", {
+        postJson("/manuscript/" + encodeURIComponent(getSlug(shell)) + "/slot/splice-backing", {
           slot: spId,
           expected_source_sha256: getSourceSha()
         }).then(function (res) {
@@ -1237,16 +1238,6 @@
     var activeJobId = null;
     var refreshTimer = 0;
 
-    function bridge() {
-      return window.Autocrank.manuscript || null;
-    }
-
-    function getSlug() {
-      var b = bridge();
-      if (b && b.cfg && b.cfg.slug) return b.cfg.slug;
-      return shell.getAttribute("data-ms-slug") || "";
-    }
-
     function getCsrf() {
       return window.Autocrank.dom ? window.Autocrank.dom.csrf() : "";
     }
@@ -1281,7 +1272,6 @@
         box.id = "ms-live-job-box";
         seamPanel.appendChild(box);
       }
-      var esc = window.Autocrank.dom ? window.Autocrank.dom.esc : function (s) { return String(s || ""); };
       box.hidden = false;
       box.innerHTML =
         '<div class="ms-job-head">' +
@@ -1391,16 +1381,8 @@
         });
     }
 
-    function notify(msg, isErr) {
-      var b = bridge();
-      if (b && typeof b.showToast === "function") b.showToast(msg, isErr);
-      else if (window.Autocrank && typeof window.Autocrank.toast === "function") {
-        window.Autocrank.toast(msg, isErr);
-      }
-    }
-
     function openAuditReport(kind, slot) {
-      var slug = getSlug();
+      var slug = getSlug(shell);
       var dlg = document.getElementById("ms-ref-report-modal");
       if (!slug || !dlg || typeof window.Autocrank.openRefereeReportModal !== "function") return;
       var url = "/manuscript/" + encodeURIComponent(slug) + "/audit-report?kind=" + encodeURIComponent(kind || "seam");
@@ -1426,7 +1408,7 @@
       var form = ev.target && ev.target.closest ? ev.target.closest("[data-ms-seam-form]") : null;
       if (!form) return;
       ev.preventDefault();
-      var slug = getSlug();
+      var slug = getSlug(shell);
       if (!slug) return;
       var opts = readAuditOptions();
       launchAsyncPost(
@@ -1444,7 +1426,7 @@
       var fidSlot = btn.getAttribute("data-ms-slot-fidelity");
       if (fidSlot) {
         ev.preventDefault();
-        var slug = getSlug();
+        var slug = getSlug(shell);
         if (!slug) return;
         var opts = readAuditOptions();
         opts.slot = fidSlot;
@@ -1459,7 +1441,7 @@
       var proofSlot = btn.getAttribute("data-ms-slot-proof");
       if (proofSlot) {
         ev.preventDefault();
-        var slug2 = getSlug();
+        var slug2 = getSlug(shell);
         if (!slug2) return;
         var opts2 = readAuditOptions();
         opts2.slot = proofSlot;

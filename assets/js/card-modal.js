@@ -28,14 +28,7 @@
   } catch (_) {}
 
   function domApi() { return window.Autocrank.dom || {}; }
-  function escHtml(s) {
-    if (domApi().esc) return domApi().esc(s);
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
+  var escHtml = window.Autocrank.dom.esc;
 
   function getDialog() { return document.getElementById("card-modal"); }
   function getMount(dlg) { return dlg && dlg.querySelector(".cm-mount"); }
@@ -284,9 +277,7 @@
   function markMutated() {
     modalMutated = true;
     diffLoadedFor = null;
-    if (typeof window.Autocrank.ackWorkspaceVersion === "function") {
-      window.Autocrank.ackWorkspaceVersion();
-    }
+    window.Autocrank.dom.ackVersion();
     if (currentCard) {
       document.dispatchEvent(new CustomEvent("autocrank:card-mutated", {
         detail: { thread: currentCard.thread, card: currentCard.card }
@@ -970,7 +961,6 @@
     refreshCurrentCard: refreshCurrentCard,
     handleRunCheck: handleRunCheck,
     renderUnlockBannerHtml: renderUnlockBannerHtml,
-    escHtml: escHtml,
     domApi: domApi
   };
 

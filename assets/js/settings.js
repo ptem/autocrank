@@ -76,18 +76,6 @@
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   }
 
-  function readShellCsrf() {
-    var cfgEl = document.getElementById("autocrank-shell-config");
-    if (!cfgEl) return "";
-    try { var p = JSON.parse(cfgEl.textContent || "{}"); return typeof p.csrf === "string" ? p.csrf : ""; } catch (_) { return ""; }
-  }
-
-  function isTypingEl(el) {
-    if (!el || !el.tagName) return false;
-    var tag = el.tagName.toUpperCase();
-    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
-  }
-
   function closestIn(root, target, sel) {
     var hit = target && target.closest ? target.closest(sel) : null;
     return (hit && hit !== root && root.contains(hit)) ? hit : null;
@@ -129,17 +117,13 @@
   }
 
   function postFormJson(url, params) {
-    var headers = { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "Accept": "application/json" };
-    var csrf = params.get("csrf") || readShellCsrf();
-    if (csrf) headers["X-Autocrank-Csrf"] = csrf;
-    return fetch(url, { method: "POST", headers: headers, body: params.toString(), cache: "no-store" })
-      .then(function (resp) {
-        return resp.text().then(function (txt) {
-          var body = null;
-          try { body = txt ? JSON.parse(txt) : null; } catch (_) {}
-          return { ok: resp.ok, status: resp.status, body: body, raw: txt };
-        });
-      });
+    var dom = window.Autocrank.dom;
+    if (params instanceof URLSearchParams && !params.get("csrf")) {
+      params.set("csrf", dom.csrf());
+    }
+    return dom.postForm(url, params, { headers: { "Accept": "application/json" } }).then(function (res) {
+      return { ok: res.ok, status: res.status, body: res.data, error: res.error, raw: res.text };
+    });
   }
 
   function syncDriverKindFields(root) {
@@ -462,7 +446,7 @@
             setStatus(activeScope === "repo" ? "Saved to repo" : "Saved", "saved", 1800);
           } else {
             pendingNeedsRefresh = false;
-            setStatus((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
+            setStatus(res.error || (res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
           }
           if (saveQueued) { saveQueued = false; return flushLocalSave(); }
           resolveSaveWaiters();
@@ -716,7 +700,7 @@
             if (res.body.effective && typeof window.Autocrank.applyAppearance === "function") window.Autocrank.applyAppearance(res.body.effective);
             if (overlayCtx) overlayCtx.needsPageRefresh = true;
             reloadCurrentView("repo", activeSection, "Cleared overrides");
-          } else setStatus((res.body && res.body.error) || "Failed to clear overrides", "error", 0);
+          } else setStatus(res.error || (res.body && res.body.error) || "Failed to clear overrides", "error", 0);
         }).catch(function (e) { setStatus("Clear failed: " + (e.message || String(e)), "error", 0); });
         return;
       }
@@ -736,7 +720,7 @@
             if (res.body.effective && typeof window.Autocrank.applyAppearance === "function") window.Autocrank.applyAppearance(res.body.effective);
             if (overlayCtx) overlayCtx.needsPageRefresh = true;
             setStatus(res.body.message || "Saved", "saved", 2200);
-          } else setStatus((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
+          } else setStatus(res.error || (res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
         }).catch(function (e) { setStatus("Save failed: " + (e.message || String(e)), "error", 0); });
         return;
       }
@@ -747,7 +731,7 @@
           if (res.ok && res.body && res.body.ok) {
             if (overlayCtx) overlayCtx.needsPageRefresh = true;
             reloadCurrentView(activeScope, activeSection, res.body.message || "Saved");
-          } else setStatus((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
+          } else setStatus(res.error || (res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
         }).catch(function (e) { setStatus("Save failed: " + (e.message || String(e)), "error", 0); });
       }
     });
@@ -771,7 +755,7 @@
           }
           if (targetForm) targetForm.requestSubmit();
         }
-      } else if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isTypingEl(ev.target)) {
+      } else if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !window.Autocrank.dom.isTypingInput(ev.target)) {
         if (searchEl) { ev.preventDefault(); searchEl.focus(); searchEl.select(); }
       } else if (ev.key === "Escape") {
         if (searchEl && searchEl.value) {
@@ -809,7 +793,7 @@
     if (pageRoot) {
       pageController = initSettingsRoot(pageRoot, null);
       document.addEventListener("keydown", function (ev) {
-        if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isTypingEl(ev.target) && !document.querySelector("dialog[open]")) {
+        if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !window.Autocrank.dom.isTypingInput(ev.target) && !document.querySelector("dialog[open]")) {
           ev.preventDefault();
           if (pageController) pageController.focusSearch();
         }

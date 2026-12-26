@@ -65,11 +65,7 @@
     try { state.stagedPreview = JSON.parse(meta.staged_preview_json); } catch (_) {}
   }
 
-  function ackVersion() {
-    if (typeof window.Autocrank.ackWorkspaceVersion === "function") {
-      window.Autocrank.ackWorkspaceVersion();
-    }
-  }
+  function ackVersion() { window.Autocrank.dom.ackVersion(); }
 
   function slugify(s) {
     return String(s || "")
@@ -1131,6 +1127,37 @@
     });
   }
 
+  function postTrailStatusUpdate(extraFields, opts) {
+    var el = opts.controlEl;
+    if (el) el.disabled = true;
+    var payload = Object.assign({ file: activeFile, expected_sha256: state.noteSha }, extraFields || {});
+    if (editor && window.Autocrank.dirty) payload.raw_trail_buffer = editor.value;
+    dom.postJson("/t/" + encThread + "/notes/status", payload).then(function (res) {
+      if (el) el.disabled = false;
+      if (res.status === 409) {
+        var b = res.body || {};
+        openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
+        if (typeof window.Autocrank.toast === "function") {
+          window.Autocrank.toast(opts.conflictMsg, true);
+        }
+        return;
+      }
+      if (!res.ok || !res.body) return;
+      opts.onSuccess(res.body);
+      if (editor && typeof res.body.raw_text === "string") {
+        editor.value = res.body.raw_text;
+        if (editor.__acHlSync) editor.__acHlSync();
+        window.Autocrank.dirtyScope("notes", false);
+      }
+      if (res.body.sha256) {
+        state.noteSha = res.body.sha256;
+        if (shaInput) shaInput.value = res.body.sha256;
+      }
+      ackVersion();
+      if (opts.refreshPreview) triggerPreviewRefresh();
+    }).catch(function () { if (el) el.disabled = false; });
+  }
+
   // ---------- Editable Trail Goal (hunch) ----------
   var goalInp = document.getElementById("lab-goal-inp");
   var goalSaved = document.getElementById("lab-goal-saved");
@@ -1139,38 +1166,19 @@
     var saveGoal = function () {
       var val = goalInp.value.trim();
       if (val === goalOrig) return;
-      goalInp.disabled = true;
-      var payload = { file: activeFile, hunch: val, expected_sha256: state.noteSha };
-      if (editor && window.Autocrank.dirty) payload.raw_trail_buffer = editor.value;
-      dom.postJson("/t/" + encThread + "/notes/status", payload).then(function (res) {
-        goalInp.disabled = false;
-        if (res.status === 409) {
-          var b = res.body || {};
-          openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
-          if (typeof window.Autocrank.toast === "function") {
-            window.Autocrank.toast("Goal not saved: file changed on disk. Resolve conflict and retry.", true);
+      postTrailStatusUpdate({ hunch: val }, {
+        controlEl: goalInp,
+        conflictMsg: "Goal not saved: file changed on disk. Resolve conflict and retry.",
+        refreshPreview: true,
+        onSuccess: function (body) {
+          goalOrig = (body.hunch || "").trim();
+          goalInp.value = goalOrig;
+          if (goalSaved) {
+            goalSaved.textContent = "Saved";
+            setTimeout(function () { if (goalSaved) goalSaved.textContent = ""; }, 1600);
           }
-          return;
         }
-        if (!res.ok || !res.body) return;
-        goalOrig = (res.body.hunch || "").trim();
-        goalInp.value = goalOrig;
-        if (goalSaved) {
-          goalSaved.textContent = "Saved";
-          setTimeout(function () { if (goalSaved) goalSaved.textContent = ""; }, 1600);
-        }
-        if (editor && typeof res.body.raw_text === "string") {
-          editor.value = res.body.raw_text;
-          if (editor.__acHlSync) editor.__acHlSync();
-          window.Autocrank.dirtyScope("notes", false);
-        }
-        if (res.body.sha256) {
-          state.noteSha = res.body.sha256;
-          if (shaInput) shaInput.value = res.body.sha256;
-        }
-        ackVersion();
-        triggerPreviewRefresh();
-      }).catch(function () { goalInp.disabled = false; });
+      });
     };
     goalInp.addEventListener("blur", saveGoal);
     goalInp.addEventListener("keydown", function (ev) {
@@ -1261,39 +1269,14 @@
     statusBtn.addEventListener("click", function () {
       var cur = statusBtn.getAttribute("data-trail-status") || "active";
       var next = cycle[cur] || "active";
-      statusBtn.disabled = true;
-      var payload = {
-        file: activeFile,
-        status: next,
-        expected_sha256: state.noteSha,
-      };
-      if (editor && window.Autocrank.dirty) {
-        payload.raw_trail_buffer = editor.value;
-      }
-      dom.postJson("/t/" + encThread + "/notes/status", payload).then(function (res) {
-        statusBtn.disabled = false;
-        if (res.status === 409) {
-          var b = res.body || {};
-          openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
-          if (typeof window.Autocrank.toast === "function") {
-            window.Autocrank.toast("Status not updated: file changed on disk. Resolve conflict and retry.", true);
-          }
-          return;
+      postTrailStatusUpdate({ status: next }, {
+        controlEl: statusBtn,
+        conflictMsg: "Status not updated: file changed on disk. Resolve conflict and retry.",
+        onSuccess: function (body) {
+          statusBtn.setAttribute("data-trail-status", body.status);
+          statusBtn.textContent = body.status;
         }
-        if (!res.ok || !res.body) return;
-        statusBtn.setAttribute("data-trail-status", res.body.status);
-        statusBtn.textContent = res.body.status;
-        if (editor && typeof res.body.raw_text === "string") {
-          editor.value = res.body.raw_text;
-          if (editor.__acHlSync) editor.__acHlSync();
-          window.Autocrank.dirtyScope("notes", false);
-        }
-        if (res.body.sha256) {
-          state.noteSha = res.body.sha256;
-          if (shaInput) shaInput.value = res.body.sha256;
-        }
-        ackVersion();
-      }).catch(function () { statusBtn.disabled = false; });
+      });
     });
   }
 

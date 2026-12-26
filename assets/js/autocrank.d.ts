@@ -44,7 +44,9 @@ interface AutocrankDomKit {
     attrs?: Record<string, unknown> | null,
     children?: Node | string | number | Array<Node | string | number | false | null | undefined> | null
   ): HTMLElement;
-  isTypingInput(el: Element | null): boolean;
+  isTypingInput(el: EventTarget | Element | null): boolean;
+  ackVersion(): void;
+  substituteArgBullets(tex: string): string;
   copyText(text: string): Promise<void>;
   bindDialog(
     dlg: HTMLDialogElement | null,
@@ -77,7 +79,7 @@ interface AutocrankDomKit {
   ): Promise<AutocrankJsonResult<T>>;
   postForm<T = Record<string, unknown>>(
     url: string,
-    params?: Record<string, unknown>,
+    params?: Record<string, unknown> | URLSearchParams | FormData,
     opts?: { csrf?: string; headers?: Record<string, string>; signal?: AbortSignal }
   ): Promise<AutocrankFormResult<T>>;
   createLogAppender(
@@ -122,7 +124,6 @@ interface AutocrankGlobal {
     opts?: { atTop?: boolean; eagerCount?: number; eagerMargin?: number; rootMargin?: string; onTypeset?: (el: Element) => void }
   ): void;
   copyText(btn: HTMLElement | null, text: string, copiedLabel?: string, ms?: number): Promise<void>;
-  parseJsonResponse?: <T = Record<string, unknown>>(r: Response) => Promise<AutocrankJsonResult<T>>;
   fmtElapsed?: (ms: number) => string;
   ensureLiveChip?: (sw: Element | null, stageCode?: string) => void;
   toast?: (msg: string, isError?: boolean) => void;

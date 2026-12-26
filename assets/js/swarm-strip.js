@@ -169,35 +169,34 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     if (metaEl) metaEl.textContent = msg || "Request failed.";
   }
+  function runStripAction(btn, url, label, useResponseRun) {
+    btn.disabled = true;
+    window.Autocrank.dom.postJson(url)
+      .then(function (res) {
+        btn.disabled = false;
+        if (!res.ok) {
+          showStripError((res.body && res.body.error) || (label + " failed (HTTP " + res.status + ")"));
+          return;
+        }
+        if (useResponseRun && !res.body) return;
+        var next = useResponseRun ? res.body : null;
+        if (typeof window.Autocrank.boardOnSwarmUpdate === "function") {
+          window.Autocrank.boardOnSwarmUpdate(next);
+        } else {
+          window.Autocrank.syncSwarmIndicator(next);
+        }
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        showStripError(label + " failed: " + err);
+      });
+  }
   var stripCancel = document.getElementById("swarm-strip-cancel");
   if (stripCancel) {
     stripCancel.addEventListener("click", function () {
       var run = window.Autocrank.lastSwarmRun;
       if (!run || !run.id) return;
-      stripCancel.disabled = true;
-      fetch("/api/swarm/" + encodeURIComponent(run.id) + "/cancel", {
-        method: "POST",
-        headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" }
-      })
-        .then(window.Autocrank.parseJsonResponse)
-        .then(function (res) {
-          stripCancel.disabled = false;
-          if (!res.ok) {
-            showStripError((res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")"));
-            return;
-          }
-          if (res.body) {
-            if (typeof window.Autocrank.boardOnSwarmUpdate === "function") {
-              window.Autocrank.boardOnSwarmUpdate(res.body);
-            } else {
-              window.Autocrank.syncSwarmIndicator(res.body);
-            }
-          }
-        })
-        .catch(function (err) {
-          stripCancel.disabled = false;
-          showStripError("Cancel failed: " + err);
-        });
+      runStripAction(stripCancel, "/api/swarm/" + encodeURIComponent(run.id) + "/cancel", "Cancel", true);
     });
   }
   var stripRefresh = document.getElementById("swarm-strip-refresh");
@@ -213,28 +212,7 @@ document.addEventListener("DOMContentLoaded", function () {
   var stripDismiss = document.getElementById("swarm-strip-dismiss");
   if (stripDismiss) {
     stripDismiss.addEventListener("click", function () {
-      stripDismiss.disabled = true;
-      fetch("/api/swarm/dismiss", {
-        method: "POST",
-        headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" }
-      })
-        .then(window.Autocrank.parseJsonResponse)
-        .then(function (res) {
-          stripDismiss.disabled = false;
-          if (!res.ok) {
-            showStripError((res.body && res.body.error) || ("Dismiss failed (HTTP " + res.status + ")"));
-            return;
-          }
-          if (typeof window.Autocrank.boardOnSwarmUpdate === "function") {
-            window.Autocrank.boardOnSwarmUpdate(null);
-          } else {
-            window.Autocrank.syncSwarmIndicator(null);
-          }
-        })
-        .catch(function (err) {
-          stripDismiss.disabled = false;
-          showStripError("Dismiss failed: " + err);
-        });
+      runStripAction(stripDismiss, "/api/swarm/dismiss", "Dismiss", false);
     });
   }
 });

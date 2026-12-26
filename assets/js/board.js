@@ -2519,19 +2519,72 @@
       cardsListEl.appendChild(empty);
       return;
     }
+    function buildDrawerCardRow(opts) {
+      var row = document.createElement("div");
+      row.className = opts.rowClass;
+      row.setAttribute("data-drawer-id", opts.drawerId);
+      var main = document.createElement(opts.mainTag);
+      main.className = "cb-card-row-main";
+      if (opts.mainTag === "a") {
+        main.setAttribute("href", opts.href);
+      } else {
+        main.type = "button";
+        main.addEventListener("click", function (ev) { opts.onMainClick(ev, row); });
+      }
+      var top = document.createElement("span");
+      top.className = "cb-card-row-top";
+      var kindEl = document.createElement("span");
+      kindEl.className = "c-kind";
+      kindEl.textContent = opts.kindText;
+      top.appendChild(kindEl);
+      opts.topExtras.forEach(function (el) { top.appendChild(el); });
+      var titleEl = document.createElement("span");
+      titleEl.className = "cb-card-row-title";
+      titleEl.textContent = opts.title;
+      var slugEl = document.createElement("span");
+      slugEl.className = "cb-card-row-slug mono";
+      slugEl.textContent = DATA.isWorkspace ? (opts.thread + "/" + opts.slug) : opts.slug;
+      main.appendChild(top);
+      main.appendChild(titleEl);
+      main.appendChild(slugEl);
+      row.appendChild(main);
+      var editA = document.createElement("a");
+      editA.className = "cb-card-row-edit";
+      editA.href = opts.href;
+      if (!DATA.staticExport) {
+        editA.setAttribute("data-card-modal", opts.thread + "/" + opts.slug);
+        editA.addEventListener("click", function (ev) {
+          if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          if (typeof window.Autocrank.openCardModal === "function") {
+            ev.preventDefault();
+            window.Autocrank.openCardModal(opts.thread, opts.slug);
+          }
+        });
+      }
+      editA.title = "Inspect card (Ctrl/middle-click opens full editor)";
+      editA.setAttribute("aria-label", "Inspect " + opts.title);
+      editA.textContent = "\u2197";
+      row.appendChild(editA);
+      return row;
+    }
+
     var frag = document.createDocumentFragment();
     items.forEach(function (it) {
       if (cardsFilter === "archived") {
-        var row = document.createElement("div");
-        row.className = "cb-card-row is-archived" + (cardsHighlightId === it.id ? " is-selected" : "");
-        row.setAttribute("data-drawer-id", it.id);
-        var main = document.createElement(DATA.staticExport ? "a" : "button");
-        main.className = "cb-card-row-main";
-        if (DATA.staticExport) {
-          main.setAttribute("href", it.href);
-        } else {
-          main.type = "button";
-          main.addEventListener("click", function () {
+        var lifeEl = document.createElement("span");
+        lifeEl.className = "mono small muted";
+        lifeEl.textContent = it.lifecycle;
+        frag.appendChild(buildDrawerCardRow({
+          rowClass: "cb-card-row is-archived" + (cardsHighlightId === it.id ? " is-selected" : ""),
+          drawerId: it.id,
+          mainTag: DATA.staticExport ? "a" : "button",
+          href: it.href,
+          kindText: it.kindCode || "CARD",
+          topExtras: [lifeEl],
+          title: it.title,
+          thread: it.thread,
+          slug: it.slug,
+          onMainClick: function () {
             cardsHighlightId = it.id;
             renderCardsDrawer();
             if (typeof window.Autocrank.openCardModal === "function") {
@@ -2539,111 +2592,45 @@
             } else {
               window.location = it.href;
             }
-          });
-        }
-        var top = document.createElement("span");
-        top.className = "cb-card-row-top";
-        var kindEl = document.createElement("span");
-        kindEl.className = "c-kind";
-        kindEl.textContent = it.kindCode || "CARD";
-        var lifeEl = document.createElement("span");
-        lifeEl.className = "mono small muted";
-        lifeEl.textContent = it.lifecycle;
-        top.appendChild(kindEl);
-        top.appendChild(lifeEl);
-        var titleEl = document.createElement("span");
-        titleEl.className = "cb-card-row-title";
-        titleEl.textContent = it.title;
-        var slugEl = document.createElement("span");
-        slugEl.className = "cb-card-row-slug mono";
-        slugEl.textContent = DATA.isWorkspace ? (it.thread + "/" + it.slug) : it.slug;
-        main.appendChild(top);
-        main.appendChild(titleEl);
-        main.appendChild(slugEl);
-        row.appendChild(main);
-        var editA = document.createElement("a");
-        editA.className = "cb-card-row-edit";
-        editA.href = it.href;
-        if (!DATA.staticExport) {
-          editA.setAttribute("data-card-modal", it.thread + "/" + it.slug);
-          editA.addEventListener("click", function (ev) {
-            if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-            if (typeof window.Autocrank.openCardModal === "function") {
-              ev.preventDefault();
-              window.Autocrank.openCardModal(it.thread, it.slug);
-            }
-          });
-        }
-        editA.title = "Inspect card (Ctrl/middle-click opens full editor)";
-        editA.setAttribute("aria-label", "Inspect " + it.title);
-        editA.textContent = "\u2197";
-        row.appendChild(editA);
-        frag.appendChild(row);
+          }
+        }));
         return;
       }
       var id = it.id;
       var n = it.info;
-      var rowEl = document.createElement("div");
-      rowEl.className = "cb-card-row st-" + (n.statusTone || "mute") + (pinnedId === id ? " is-selected" : "");
-      rowEl.setAttribute("data-drawer-id", id);
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "cb-card-row-main";
-      btn.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        if (overlays && !DATA.staticExport && !overlays.getPreviewOpen()) {
-          overlays.setPreviewOpen(true);
-        }
-        focusNode(id);
-        cardsListEl.querySelectorAll(".cb-card-row.is-selected").forEach(function (r) {
-          r.classList.remove("is-selected");
-        });
-        rowEl.classList.add("is-selected");
-      });
-      var topLine = document.createElement("span");
-      topLine.className = "cb-card-row-top";
-      var kSpan = document.createElement("span");
-      kSpan.className = "c-kind";
-      kSpan.textContent = n.kindCode || (n.cardKind === "definition" ? "DEF" : n.cardKind === "example" ? "EX" : n.cardKind === "dead_end" ? "DEAD" : "CLAIM");
-      topLine.appendChild(kSpan);
+      var topExtras = [];
       if (n.frontierRank != null) {
         var fSpan = document.createElement("span");
         fSpan.className = "mono small cb-card-row-rank";
         fSpan.textContent = "#" + n.frontierRank;
-        topLine.appendChild(fSpan);
+        topExtras.push(fSpan);
       }
       var stSpan = document.createElement("span");
       stSpan.className = "mono small cb-card-row-st st-" + (n.statusTone || "mute");
       stSpan.textContent = n.quietCode || n.headerCode || n.state || "";
-      topLine.appendChild(stSpan);
-      var tSpan = document.createElement("span");
-      tSpan.className = "cb-card-row-title";
-      tSpan.textContent = n.title;
-      var sSpan = document.createElement("span");
-      sSpan.className = "cb-card-row-slug mono";
-      sSpan.textContent = DATA.isWorkspace ? (n.thread + "/" + n.slug) : n.slug;
-      btn.appendChild(topLine);
-      btn.appendChild(tSpan);
-      btn.appendChild(sSpan);
-      rowEl.appendChild(btn);
-      var openLink = document.createElement("a");
-      openLink.className = "cb-card-row-edit";
-      openLink.href = resolveCardEditHref(id, n);
-      if (!DATA.staticExport) {
-        openLink.setAttribute("data-card-modal", n.thread + "/" + n.slug);
-        openLink.addEventListener("click", function (ev) {
-          if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-          if (typeof window.Autocrank.openCardModal === "function") {
-            ev.preventDefault();
-            window.Autocrank.openCardModal(n.thread, n.slug);
+      topExtras.push(stSpan);
+      frag.appendChild(buildDrawerCardRow({
+        rowClass: "cb-card-row st-" + (n.statusTone || "mute") + (pinnedId === id ? " is-selected" : ""),
+        drawerId: id,
+        mainTag: "button",
+        href: resolveCardEditHref(id, n),
+        kindText: n.kindCode || (n.cardKind === "definition" ? "DEF" : n.cardKind === "example" ? "EX" : n.cardKind === "dead_end" ? "DEAD" : "CLAIM"),
+        topExtras: topExtras,
+        title: n.title,
+        thread: n.thread,
+        slug: n.slug,
+        onMainClick: function (ev, rowEl) {
+          ev.stopPropagation();
+          if (overlays && !DATA.staticExport && !overlays.getPreviewOpen()) {
+            overlays.setPreviewOpen(true);
           }
-        });
-      }
-      openLink.title = "Inspect card (Ctrl/middle-click opens full editor)";
-      openLink.setAttribute("aria-label", "Inspect " + n.title);
-      openLink.textContent = "\u2197";
-      rowEl.appendChild(openLink);
-      frag.appendChild(rowEl);
+          focusNode(id);
+          cardsListEl.querySelectorAll(".cb-card-row.is-selected").forEach(function (r) {
+            r.classList.remove("is-selected");
+          });
+          rowEl.classList.add("is-selected");
+        }
+      }));
     });
     cardsListEl.appendChild(frag);
   }
@@ -2714,7 +2701,7 @@
       if (res.ok && res.data && res.data.ok && res.data.card) {
         newCardTitle.value = "";
         setCardsDrawerOpen(false);
-        if (typeof window.Autocrank.ackWorkspaceVersion === "function") window.Autocrank.ackWorkspaceVersion();
+        window.Autocrank.dom.ackVersion();
         if (typeof window.Autocrank.openCardModal === "function") {
           window.Autocrank.openCardModal(res.data.thread || targetThread, res.data.card, { openEdit: true, hostNeedsRefresh: true });
         }

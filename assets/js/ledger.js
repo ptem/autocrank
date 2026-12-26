@@ -21,14 +21,12 @@
   };
 
   var esc = window.Autocrank.dom.esc;
+  var substituteArgBullets = window.Autocrank.dom.substituteArgBullets;
 
   function totalUses(it) {
     return (it.cards ? it.cards.length : 0)
       + (it.excerpts ? it.excerpts.length : 0)
       + (it.used_by_conventions ? it.used_by_conventions.length : 0);
-  }
-  function substituteArgBullets(tex) {
-    return String(tex || "").replace(/(\\[#\\]|##)|#[1-9]/g, function (m, keep) { return keep || "{\\bullet}"; });
   }
   function countMacroArity(exp) {
     var s = String(exp || ""), maxArg = 0;
@@ -599,7 +597,7 @@
       : "";
     var expandedLineHtml = cur.expanded_tex
       ? '<div class="conv-det-sec"><div class="conv-det-label">Expanded notation</div><div class="conv-det-exp">$' +
-        esc(cur.expanded_tex.replace(/(\\[#\\]|##)|#[1-9]/g, function (m, keep) { return keep || "{\\bullet}"; })) + '$</div><div class="xs mono muted"><code>' +
+        esc(substituteArgBullets(cur.expanded_tex)) + '$</div><div class="xs mono muted"><code>' +
         esc(cur.expanded_tex) + '</code></div></div>'
       : "";
     var typstLineHtml = (cur.typst || cur.expanded_typst)
@@ -1416,8 +1414,7 @@
   document.addEventListener("keydown", function (ev) {
     if (document.querySelector("dialog[open]")) return;
     var t = ev.target;
-    var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
-    var typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable);
+    var typing = window.Autocrank.dom.isTypingInput(t);
 
     if (ev.key === "Escape") {
       if (state.sliceOpen) { closeSliceMenu(); return; }

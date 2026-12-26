@@ -184,8 +184,20 @@
 
   function isTypingInput(el) {
     if (!el) return false;
-    var tag = el.tagName;
+    var tag = el.tagName ? el.tagName.toUpperCase() : "";
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
+  }
+
+  function ackVersion() {
+    if (typeof window.Autocrank.ackWorkspaceVersion === "function") {
+      window.Autocrank.ackWorkspaceVersion();
+    }
+  }
+
+  function substituteArgBullets(tex) {
+    return String(tex || "").replace(/(\\[#\\]|##)|#[1-9]/g, function (m, keep) {
+      return keep || "{\\bullet}";
+    });
   }
 
   function fallbackCopyText(text) {
@@ -517,6 +529,8 @@
     byId: byId,
     el: el,
     isTypingInput: isTypingInput,
+    ackVersion: ackVersion,
+    substituteArgBullets: substituteArgBullets,
     copyText: copyText,
     bindDialog: bindDialog,
     bindDragHandle: bindDragHandle,

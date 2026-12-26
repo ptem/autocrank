@@ -6,15 +6,7 @@
   if (typeof document === "undefined" || typeof window === "undefined") return;
   window.Autocrank = window.Autocrank || {};
 
-  function escHtml(s) {
-    if (window.Autocrank.dom && window.Autocrank.dom.esc) return window.Autocrank.dom.esc(s);
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
+  var escHtml = window.Autocrank.dom.esc;
 
   // ---- 1. Undo-safe textarea insertion (preserves native browser Ctrl/Cmd+Z stack) ----
   function insertTextareaText(ta, start, end, text, cursorBack) {
@@ -501,34 +493,55 @@
       el._timer = setTimeout(function () { el.hidden = true; }, 6000);
     }
 
+    function postAdoptSymbol(th, payload, opts) {
+      var o = opts || {};
+      return window.Autocrank.dom.postJson(
+        "/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol",
+        payload
+      ).then(function (r) {
+        var data = r.body || {};
+        if (o.allowConflict && r.status === 409 && data.conflict) {
+          return { _conflict: true, data: data };
+        }
+        if (!r.ok || !data.ok) {
+          throw new Error(data.error || o.fallbackErr || "Could not adopt symbol");
+        }
+        if (data.tex) {
+          window.Autocrank.macros = window.Autocrank.macros || {};
+          window.Autocrank.macros["\\" + data.key] = data.tex;
+          var cfg = window.Autocrank.shellConfig || {};
+          if (cfg.symbolOrigins) {
+            cfg.symbolOrigins["\\" + data.key] = {
+              key: data.key,
+              tex: data.tex,
+              definition: data.definition || o.fallbackDef || "",
+              origin: data.origin || ""
+            };
+          }
+          if (o.dispatchInput && o.ta && o.ta.isConnected) {
+            try { o.ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+          }
+        }
+        return data;
+      });
+    }
+
     function adoptSymbolInBackground(ta, it, startPos, insertedText, aliasOverride) {
-      var cfg = window.Autocrank.shellConfig || {};
       var mode = detectEditorMode(ta);
       var th = activeThreadFor(ta);
       if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
       var payload = { mount: it.mount, stem: it.stem };
       if (aliasOverride) payload.alias = aliasOverride;
-      fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Autocrank-Csrf": window.Autocrank.csrf
-        },
-        body: JSON.stringify(payload)
-      }).then(function (r) {
-        return r.json().catch(function () { return {}; }).then(function (data) {
-          if (r.status === 409 && data && data.conflict) {
-            return { _conflict: true, data: data };
-          }
-          if (!r.ok || !data || !data.ok) {
-            throw new Error((data && data.error) || ("Could not adopt \\" + it.stem));
-          }
-          return data;
-        });
+      postAdoptSymbol(th, payload, {
+        allowConflict: true,
+        dispatchInput: true,
+        ta: ta,
+        fallbackDef: it.spoolDef || it.sub || "",
+        fallbackErr: "Could not adopt \\" + it.stem
       }).then(function (data) {
         if (data && data._conflict) {
           var cd = data.data || {};
-          var alias = cd.suggested_alias || suggestCamelAlias(it.mount, it.stem);
+          var alias = cd.suggested_alias || "";
           var conflictKey = cd.key || it.stem;
           showAcToast(
             ta,
@@ -546,18 +559,6 @@
             "Adopt as \\" + alias
           );
           return;
-        }
-        if (data.tex) {
-          window.Autocrank.macros = window.Autocrank.macros || {};
-          window.Autocrank.macros["\\" + data.key] = data.tex;
-          if (cfg.symbolOrigins) {
-            cfg.symbolOrigins["\\" + data.key] = {
-              key: data.key, tex: data.tex, definition: data.definition || it.spoolDef || it.sub || "", origin: data.origin || ""
-            };
-          }
-          if (ta && ta.isConnected) {
-            try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
-          }
         }
         showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to threads/" + th + "/conventions.toml", function () {
           var undoRaw = mode === "typst" ? it.typst : it.tex;
@@ -582,6 +583,7 @@
                   );
                 }
                 if (window.Autocrank.macros) delete window.Autocrank.macros["\\" + data.key];
+                var cfg = window.Autocrank.shellConfig || {};
                 if (cfg.symbolOrigins) delete cfg.symbolOrigins["\\" + data.key];
                 if (ta && ta.isConnected) {
                   try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
@@ -656,7 +658,7 @@
             adoptionStatus: s.adoption_status || (s.already_adopted ? "matched" : "none"),
             localTex: s.local_tex || "",
             localDef: s.local_definition || "",
-            suggestedAlias: s.suggested_alias || suggestCamelAlias(s.mount || "spool", s.stem),
+            suggestedAlias: s.suggested_alias || "",
             cursorBack: insObj.cursorBack
           });
         });
@@ -796,26 +798,12 @@
       state.conflictMode = false;
     }
 
-    function suggestCamelAlias(mount, stem) {
-      var parts = String(mount || "").split(/[^A-Za-z]+/).filter(Boolean);
-      var prefix = "";
-      parts.forEach(function (part, idx) {
-        var low = part.toLowerCase();
-        prefix += idx === 0 ? low : (low.charAt(0).toUpperCase() + low.slice(1));
-      });
-      if (!prefix) prefix = "spool";
-      var stemLetters = String(stem || "").replace(/[^A-Za-z]+/g, "");
-      if (!stemLetters) return prefix + "Sym";
-      return prefix + stemLetters.charAt(0).toUpperCase() + stemLetters.slice(1);
-    }
-
     function openSymbolConflictChooser(ta, it, startPos, endPos) {
       ensureMounted(ta);
       state.conflictMode = true;
       var mode = detectEditorMode(ta);
-      var cfg = window.Autocrank.shellConfig || {};
       var th = activeThreadFor(ta);
-      var defAlias = it.suggestedAlias || suggestCamelAlias(it.mount, it.stem);
+      var defAlias = it.suggestedAlias || "";
       var localDesc = it.localTex || it.localDef || "(custom local definition)";
       var spoolDesc = it.tex || it.spoolDef || ("\\" + it.stem);
       var destNote = th ? ("Saves to <code>threads/" + escHtml(th) + "/conventions.toml</code>") : "";
@@ -862,30 +850,12 @@
         }
         if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
         if (bAlias) { bAlias.disabled = true; bAlias.textContent = "Adopting…"; }
-        fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Autocrank-Csrf": window.Autocrank.csrf
-          },
-          body: JSON.stringify({ mount: it.mount, stem: it.stem, alias: raw })
-        }).then(function (r) {
-          return r.json().catch(function () { return {}; }).then(function (data) {
-            if (!r.ok || !data || !data.ok) {
-              throw new Error((data && data.error) || ("Could not adopt \\" + raw));
-            }
-            return data;
-          });
+        postAdoptSymbol(th, { mount: it.mount, stem: it.stem, alias: raw }, {
+          allowConflict: false,
+          dispatchInput: false,
+          fallbackDef: it.spoolDef || it.sub || "",
+          fallbackErr: "Could not adopt \\" + raw
         }).then(function (data) {
-          if (data.tex) {
-            window.Autocrank.macros = window.Autocrank.macros || {};
-            window.Autocrank.macros["\\" + data.key] = data.tex;
-            if (cfg.symbolOrigins) {
-              cfg.symbolOrigins["\\" + data.key] = {
-                key: data.key, tex: data.tex, definition: data.definition || it.spoolDef || it.sub || "", origin: data.origin || ""
-              };
-            }
-          }
           close();
           insertTextareaText(ta, startPos, endPos, insObj.insert, insObj.cursorBack);
           showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to threads/" + th + "/conventions.toml");

@@ -1,15 +1,8 @@
 (function () {
   "use strict";
 
-  var dom = window.Autocrank.dom || {};
-  var esc = dom.esc || function (s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  };
+  var dom = window.Autocrank.dom;
+  var esc = dom.esc;
 
   function byId(id) { return document.getElementById(id); }
   function exKey(sid, slug) { return sid + "#" + slug; }
@@ -957,7 +950,7 @@
         } else if (typeof L.renderChrome === "function") {
           L.renderChrome();
         }
-        if (typeof window.Autocrank.ackWorkspaceVersion === "function") window.Autocrank.ackWorkspaceVersion();
+        dom.ackVersion();
         return true;
       })
       .catch(function () { return false; });
@@ -2119,8 +2112,7 @@
       if (cmDlg && cmDlg.open) return;
       var st = L.state;
       if (!st) return;
-      var tag = (ev.target && ev.target.tagName || "").toLowerCase();
-      var inInput = tag === "input" || tag === "textarea" || tag === "select" || !!(ev.target && ev.target.isContentEditable);
+      var inInput = dom.isTypingInput(ev.target);
 
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
         var f1 = document.querySelector("form.lib-hash-editor");
@@ -2198,8 +2190,11 @@
           st.previewSourceId = vis[idx < 0 ? 0 : Math.max(0, idx - 1)];
           L.patchSourcesPreviewInPlace();
           var r2 = document.querySelector('[data-src-row="' + CSS.escape(st.previewSourceId) + '"]'); if (r2) r2.scrollIntoView({ block: "nearest" });
-        } else if (ev.key === "Enter" && st.previewSourceId && tag !== "button" && tag !== "a") {
-          ev.preventDefault(); L.openInReader(st.previewSourceId, null, null, false);
+        } else if (ev.key === "Enter" && st.previewSourceId) {
+          var tag = (ev.target && ev.target.tagName || "").toLowerCase();
+          if (tag !== "button" && tag !== "a") {
+            ev.preventDefault(); L.openInReader(st.previewSourceId, null, null, false);
+          }
         }
       } else if (st.tab === "verify") {
         L.handleVerifyKeydown(ev);

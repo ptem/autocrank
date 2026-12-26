@@ -625,10 +625,6 @@ document.addEventListener("change", function (ev) {
   }
 });
 
-window.Autocrank.parseJsonResponse = function (r) {
-  return window.Autocrank.dom.parseJsonResponse(r);
-};
-
 window.Autocrank.fmtElapsed = function (ms) {
   var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   return s < 60 ? (s + "s") : (Math.floor(s / 60) + "m " + (s % 60) + "s");
@@ -901,9 +897,7 @@ document.addEventListener("keydown", function (e) {
   }
   var isShiftE = e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && (e.code === "KeyE" || (e.key && e.key.toLowerCase() === "e"));
   if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "[" || e.key === "]" || isShiftE)) {
-    var t = e.target;
-    var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) {
+    if (window.Autocrank.dom.isTypingInput(e.target)) {
       return;
     }
     if (isShiftE) {
@@ -1462,15 +1456,6 @@ document.addEventListener("DOMContentLoaded", function () {
     return symPop;
   }
 
-  function fallbackEsc(s) {
-    return String(s || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
   function pickAnchorRect(el, ev) {
     if (el && typeof el.getClientRects === "function" && ev && typeof ev.clientX === "number" && typeof ev.clientY === "number") {
       var rects = el.getClientRects();
@@ -1526,25 +1511,6 @@ document.addEventListener("DOMContentLoaded", function () {
     return "/t/" + encodeURIComponent(thread) + "/ledger#" + anchor;
   }
 
-  function substitutePlaceholders(tex) {
-    var s = String(tex || ""), out = "";
-    for (var i = 0; i < s.length; i++) {
-      if (s.charAt(i) === "\\" && i + 1 < s.length) {
-        out += s.slice(i, i + 2);
-        i++;
-      } else if (s.charAt(i) === "#" && i + 1 < s.length && s.charAt(i + 1) === "#") {
-        out += "##";
-        i++;
-      } else if (s.charAt(i) === "#" && i + 1 < s.length && /[1-9]/.test(s.charAt(i + 1))) {
-        out += "{\\bullet}";
-        i++;
-      } else {
-        out += s.charAt(i);
-      }
-    }
-    return out;
-  }
-
   function hasNestedExpandable(expandedTex, selfCmd, origins) {
     if (!expandedTex) return false;
     var cmds = scanTexCommands(expandedTex);
@@ -1576,14 +1542,14 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!el || !entry || !entry.tex || !window.katex || typeof window.katex.render !== "function") return;
     try {
       var plain = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: false, mode: "compact" });
-      window.katex.render(substitutePlaceholders(entry.tex), el, {
+      window.katex.render(window.Autocrank.dom.substituteArgBullets(entry.tex), el, {
         macros: plain.macros, displayMode: false, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false
       });
     } catch (_) {}
   }
 
   function renderSymPopEntry(pop, item, lockSide) {
-    var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || fallbackEsc;
+    var esc = window.Autocrank.dom.esc;
     var cmd = item.cmd;
     var entry = item.entry;
     var ctx = popContext || { baseMacros: window.Autocrank.macros || {}, extraOrigins: null };
@@ -1631,7 +1597,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (entry.expanded_tex && window.katex && typeof window.katex.render === "function") {
       var expEl = pop.querySelector(".ac-sym-pop-exp");
       if (expEl) {
-        var previewTex = substitutePlaceholders(entry.expanded_tex);
+        var previewTex = window.Autocrank.dom.substituteArgBullets(entry.expanded_tex);
         var expMode = popFullExpand ? "expanded" : "compact";
         var ok = false;
         try {
@@ -1780,7 +1746,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!t || !t.closest) return;
     if (t.closest(".ac-sym-pop")) return;
     if (popPinned) return;
-    var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || fallbackEsc;
+    var esc = window.Autocrank.dom.esc;
 
     var spoolA = t.closest("a.wikilink[data-spool-ref]");
     if (spoolA && !spoolA.closest("#lib-spools-detail")) {
@@ -1888,7 +1854,7 @@ document.addEventListener("DOMContentLoaded", function () {
         pop2.querySelectorAll("[data-row-exp]").forEach(function (el) {
           var rawE = el.getAttribute("data-row-exp") || "";
           try {
-            window.katex.render(substitutePlaceholders(rawE), el, {
+            window.katex.render(window.Autocrank.dom.substituteArgBullets(rawE), el, {
               macros: plainRow.macros, displayMode: false, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false
             });
           } catch (_) { el.textContent = rawE; }

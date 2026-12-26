@@ -5051,17 +5051,22 @@ button:disabled,
   height: 2px;
   background: var(--live);
 }
-.cb-tab-dot {
+.cb-tab-dot,
+.cb-swarm-worker-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--live);
   flex-shrink: 0;
 }
-.cb-tab-dot.tone-success { background: var(--success); }
-.cb-tab-dot.tone-warning { background: var(--warning); }
-.cb-tab-dot.tone-error   { background: var(--error); }
-.cb-tab-dot.tone-muted   { background: var(--muted); }
+.cb-tab-dot.tone-success,
+.cb-swarm-worker-dot.tone-success { background: var(--success); }
+.cb-tab-dot.tone-warning,
+.cb-swarm-worker-dot.tone-warning { background: var(--warning); }
+.cb-tab-dot.tone-error,
+.cb-swarm-worker-dot.tone-error   { background: var(--error); }
+.cb-tab-dot.tone-muted,
+.cb-swarm-worker-dot.tone-muted   { background: var(--muted); }
 .cb-tab-count {
   font-family: var(--mono);
   font-size: 11px;
@@ -5165,17 +5170,6 @@ button:disabled,
   min-width: 0;
   flex: 1 1 auto;
 }
-.cb-swarm-worker-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--live);
-}
-.cb-swarm-worker-dot.tone-success { background: var(--success); }
-.cb-swarm-worker-dot.tone-warning { background: var(--warning); }
-.cb-swarm-worker-dot.tone-error   { background: var(--error); }
-.cb-swarm-worker-dot.tone-muted   { background: var(--muted); }
 .cb-swarm-worker-slug {
   font-family: var(--mono);
   font-size: 12px;
@@ -6827,16 +6821,6 @@ button:disabled,
   color: var(--primary);
   background: color-mix(in srgb, var(--primary) 10%, transparent);
 }
-.btn.warn-quiet {
-  border-color: color-mix(in srgb, var(--warning) 55%, var(--border));
-  color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 10%, var(--card));
-}
-.btn.err-quiet {
-  border-color: color-mix(in srgb, var(--error) 55%, var(--border));
-  color: var(--error);
-  background: color-mix(in srgb, var(--error) 10%, var(--card));
-}
 
 .ms-txt-act {
   display: inline-flex;
@@ -6858,17 +6842,20 @@ button:disabled,
 }
 .ms-txt-act:hover { color: var(--fg); background: var(--card-hover); border-color: var(--border-strong); }
 .ms-txt-act.is-on,
-.ms-txt-act.is-primary-act {
+.ms-txt-act.is-primary-act,
+.ms-split-tog.is-on {
   color: var(--primary);
   border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
   background: color-mix(in srgb, var(--primary) 10%, var(--surface));
   font-weight: 600;
 }
+.btn.warn-quiet,
 .ms-txt-act.warn {
   color: var(--warning);
   border-color: color-mix(in srgb, var(--warning) 55%, var(--border));
   background: color-mix(in srgb, var(--warning) 10%, var(--card));
 }
+.btn.err-quiet,
 .ms-txt-act.err {
   color: var(--error);
   border-color: color-mix(in srgb, var(--error) 55%, var(--border));
@@ -7697,7 +7684,8 @@ button:disabled,
   box-shadow: inset 2px 0 0 0 var(--primary);
   cursor: default;
 }
-.ms-focused-head {
+.ms-focused-head,
+.ms-edit-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -7906,15 +7894,6 @@ button:disabled,
 
 /* Stage-3 Edit LaTeX & Structured Section TeX */
 .ms-slab-editor { background: var(--card); }
-.ms-edit-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
 .ms-edit-topbar-left,
 .ms-edit-topbar-right { display: flex; align-items: center; gap: 6px; }
 .ms-sym-status { font-size: 11px; }
@@ -7944,12 +7923,6 @@ button:disabled,
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   font-size: 11px;
-}
-.ms-split-tog.is-on {
-  color: var(--primary);
-  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
-  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
-  font-weight: 600;
 }
 .ms-inbeat-grid {
   display: grid;

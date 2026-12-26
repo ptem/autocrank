@@ -1370,6 +1370,49 @@
     });
   };
 
+  function bindAjaxForm(form, opts) {
+    if (!form) return;
+    var o = opts || {};
+    var onSubmit = function (ev) {
+      ev.preventDefault();
+      var eb = o.errEl || form.querySelector("[data-dlg-err]");
+      if (eb) { eb.hidden = true; eb.textContent = ""; }
+      var sub = o.submitEl || form.querySelector('button[type="submit"]');
+      var origLbl = sub ? sub.textContent : "";
+      if (sub) { sub.disabled = true; if (o.busyLabel) sub.textContent = o.busyLabel; }
+      var fd = new FormData(form);
+      var params = { csrf: dom.csrf(), t: (L.state && L.state.activeThread) || "" };
+      fd.forEach(function (v, k) { params[k] = String(v); });
+      if (typeof o.beforeSubmit === "function") o.beforeSubmit(params);
+      var postUrl = o.url || form.getAttribute("action");
+      var showErr = function (msg) {
+        if (eb) { eb.hidden = false; eb.textContent = msg; }
+        else L.showToast(msg);
+      };
+      dom.postForm(postUrl, params, { headers: { "Accept": "application/json" } }).then(function (res) {
+        var body = res.data || {};
+        if (res.ok && body.ok !== false) {
+          if (sub && o.restoreOnSuccess !== false) { sub.disabled = false; sub.textContent = origLbl; }
+          if (typeof o.closeFn === "function") o.closeFn();
+          if (typeof o.onSuccess === "function") {
+            o.onSuccess(body);
+          } else {
+            L.showToast(body.message || o.okMsg || "Saved");
+            L.fetchSnapshotState({ force: true });
+          }
+        } else {
+          if (sub) { sub.disabled = false; sub.textContent = origLbl; }
+          showErr(res.error || body.error || o.failMsg || "Request failed");
+        }
+      }).catch(function () {
+        if (sub) { sub.disabled = false; sub.textContent = origLbl; }
+        showErr(o.netMsg || "Network error");
+      });
+    };
+    if (o.replaceHandler) form.onsubmit = onSubmit;
+    else form.addEventListener("submit", onSubmit);
+  }
+
   /* ---------- Add Excerpt Modal ---------- */
   L.openAddExcerptModal = function (sid, defaultPage) {
     var st = L.state;
@@ -1421,29 +1464,22 @@
         if (bIn) bIn.value = picked.body || picked.preview || "";
         if (modalMdScope) modalMdScope.syncAll();
       };
-      if (form) form.onsubmit = function (ev) {
-        ev.preventDefault();
-        var sub = L.byId("lib-nex-submit"); if (sub) sub.disabled = true;
-        var fd = new FormData(form);
-        var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: st.activeThread || "" };
-        fd.forEach(function (v, k) { params[k] = String(v); });
-        if (pgVal) params.page_start = pgVal;
-        dom.postForm("/library/" + encodeURIComponent(sid) + "/excerpts/new", params, { headers: { "Accept": "application/json" } }).then(function (res) {
-          var body = res.data || {};
-          if (res.ok && body.ok !== false) {
-            L.closeGenericModal();
-            if (body.excerpt) st.activeExSlug = body.excerpt;
-            L.showToast("Added excerpt");
-            L.fetchSnapshotState({ force: true });
-          } else {
-            var eb = L.byId("lib-nex-err"); if (eb) { eb.hidden = false; eb.textContent = body.error || res.error || "Failed to add excerpt."; }
-            if (sub) sub.disabled = false;
-          }
-        }).catch(function () {
-          var eb = L.byId("lib-nex-err"); if (eb) { eb.hidden = false; eb.textContent = "Network error while adding excerpt."; }
-          if (sub) sub.disabled = false;
-        });
-      };
+      if (form) bindAjaxForm(form, {
+        replaceHandler: true,
+        url: "/library/" + encodeURIComponent(sid) + "/excerpts/new",
+        submitEl: L.byId("lib-nex-submit"),
+        errEl: L.byId("lib-nex-err"),
+        closeFn: L.closeGenericModal,
+        restoreOnSuccess: false,
+        failMsg: "Failed to add excerpt.",
+        netMsg: "Network error while adding excerpt.",
+        beforeSubmit: function (params) { if (pgVal) params.page_start = pgVal; },
+        onSuccess: function (body) {
+          if (body.excerpt) st.activeExSlug = body.excerpt;
+          L.showToast("Added excerpt");
+          L.fetchSnapshotState({ force: true });
+        }
+      });
     });
   };
 
@@ -1467,27 +1503,20 @@
     L.openGenericModal("Audit excerpt as claim", '<code class="mono small muted">' + esc(exKey) + "</code>", body, foot, function () {
       var cBtn = L.byId("lib-aud-cancel"); if (cBtn) cBtn.onclick = L.closeGenericModal;
       var form = L.byId("lib-audit-form");
-      if (form) form.onsubmit = function (ev) {
-        ev.preventDefault();
-        var sub = L.byId("lib-aud-submit"); if (sub) sub.disabled = true;
-        var fd = new FormData(form);
-        var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: st.activeThread || "" };
-        fd.forEach(function (v, k) { params[k] = String(v); });
-        dom.postForm("/library/" + encodeURIComponent(src.id) + "/e/" + encodeURIComponent(ex.slug) + "/audit", params, { headers: { "Accept": "application/json" } }).then(function (res) {
-          var body = res.data || {};
-          if (res.ok && body.ok !== false) {
-            L.closeGenericModal();
-            L.showToast(body.message || ("Created audit claim " + (body.card || "")));
-            L.fetchSnapshotState({ force: true });
-          } else {
-            var eb = L.byId("lib-aud-err"); if (eb) { eb.hidden = false; eb.textContent = body.error || res.error || "Failed to create audit claim."; }
-            if (sub) sub.disabled = false;
-          }
-        }).catch(function () {
-          var eb = L.byId("lib-aud-err"); if (eb) { eb.hidden = false; eb.textContent = "Network error while creating audit claim."; }
-          if (sub) sub.disabled = false;
-        });
-      };
+      if (form) bindAjaxForm(form, {
+        replaceHandler: true,
+        url: "/library/" + encodeURIComponent(src.id) + "/e/" + encodeURIComponent(ex.slug) + "/audit",
+        submitEl: L.byId("lib-aud-submit"),
+        errEl: L.byId("lib-aud-err"),
+        closeFn: L.closeGenericModal,
+        restoreOnSuccess: false,
+        failMsg: "Failed to create audit claim.",
+        netMsg: "Network error while creating audit claim.",
+        onSuccess: function (body) {
+          L.showToast(body.message || ("Created audit claim " + (body.card || "")));
+          L.fetchSnapshotState({ force: true });
+        }
+      });
     });
   };
 
@@ -1835,32 +1864,11 @@
       else L.showToast(msg);
     };
 
-    var bindAjaxForm = function (form, dlgId, okMsg, busyLabel) {
-      if (!form) return;
-      form.addEventListener("submit", function (ev) {
-        ev.preventDefault();
-        var eb = form.querySelector("[data-dlg-err]");
-        if (eb) { eb.hidden = true; eb.textContent = ""; }
-        var sub = form.querySelector('button[type="submit"]');
-        var origLbl = sub ? sub.textContent : "";
-        if (sub) { sub.disabled = true; if (busyLabel) sub.textContent = busyLabel; }
-        var fd = new FormData(form);
-        var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: (L.state && L.state.activeThread) || "" };
-        fd.forEach(function (v, k) { params[k] = String(v); });
-        dom.postForm(form.getAttribute("action"), params, { headers: { "Accept": "application/json" } }).then(function (res) {
-          if (sub) { sub.disabled = false; sub.textContent = origLbl; }
-          var body = res.data || {};
-          if (res.ok && body.ok !== false) {
-            closeDialogEl(L.byId(dlgId));
-            L.showToast(body.message || okMsg);
-            L.fetchSnapshotState({ force: true });
-          } else {
-            showFormErr(form, body.error || res.error || "Request failed");
-          }
-        }).catch(function () {
-          if (sub) { sub.disabled = false; sub.textContent = origLbl; }
-          showFormErr(form, "Network error");
-        });
+    var bindDialogForm = function (form, dlgId, okMsg, busyLabel) {
+      bindAjaxForm(form, {
+        closeFn: function () { closeDialogEl(L.byId(dlgId)); },
+        okMsg: okMsg,
+        busyLabel: busyLabel
       });
     };
 
@@ -2052,12 +2060,12 @@
     if (addDlg) {
       addDlg.querySelectorAll("form").forEach(function (f) {
         if (f.getAttribute("data-lib-add-panel") === "spool") return;
-        bindAjaxForm(f, "lib-add-dialog", "Added source", "Adding…");
+        bindDialogForm(f, "lib-add-dialog", "Added source", "Adding…");
       });
     }
-    bindAjaxForm(L.byId("lib-edit-form"), "lib-edit-dialog", "Saved metadata");
-    bindAjaxForm(L.byId("lib-suspect-form"), "lib-suspect-dialog", "Updated suspect flag");
-    bindAjaxForm(L.byId("lib-erratum-form"), "lib-erratum-dialog", "Updated erratum");
+    bindDialogForm(L.byId("lib-edit-form"), "lib-edit-dialog", "Saved metadata");
+    bindDialogForm(L.byId("lib-suspect-form"), "lib-suspect-dialog", "Updated suspect flag");
+    bindDialogForm(L.byId("lib-erratum-form"), "lib-erratum-dialog", "Updated erratum");
   };
 
   /* ---------- Popovers & Excerpt Mutations ---------- */

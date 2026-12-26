@@ -23,13 +23,7 @@
     { lead: "/conjecture", sub: "Conjecture heading", key: "SEC", insert: "### Conjecture\n\n", cursorBack: 0 }
   ];
 
-  function escAttr(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/"/g, "&quot;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-  }
+  var escAttr = window.Autocrank.dom.esc;
 
   function autoGrowTextarea(ta) {
     if (!ta) return;

@@ -93,16 +93,7 @@
   if (initialDrawer && !initialDrawer.hidden) ui.gatesOpen = true;
 
   var csrf = function () { return window.Autocrank.dom.csrf(); };
-  function isTypingEl(el) {
-    if (!el) return false;
-    var tag = el.tagName ? el.tagName.toUpperCase() : "";
-    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
-  }
-  function ackVersion() {
-    if (typeof window.Autocrank.ackWorkspaceVersion === "function") {
-      window.Autocrank.ackWorkspaceVersion();
-    }
-  }
+  function ackVersion() { window.Autocrank.dom.ackVersion(); }
   function showToast(msg, isErr, opts) {
     var host = document.getElementById("ms-center");
     if (!host) return;
@@ -895,16 +886,7 @@
             if (typeof renderAutocrankMath === "function") renderAutocrankMath(ren);
           }
           if (closeAfter) {
-            if (ta.__acHlCtrl && typeof ta.__acHlCtrl.destroy === "function") {
-              try { ta.__acHlCtrl.destroy(); } catch (_) {}
-            }
-            blk.classList.remove("is-editing");
-            var row = blk.querySelector(".ms-prose-row");
-            var wrap = blk.querySelector(".ms-prose-edit-wrap");
-            if (row) row.hidden = false;
-            if (wrap) wrap.hidden = true;
-            window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
-            ctx.redrawBrackets();
+            closeProseEditor(proseId, false, { restoreFocus: false, clearTimers: false });
           }
         } else {
           if (stEl) stEl.textContent = "save failed";
@@ -916,8 +898,12 @@
       });
     }
 
-    function closeProseEditor(proseId, saveFirst) {
-      if (proseSaveTimers[proseId]) { clearTimeout(proseSaveTimers[proseId]); delete proseSaveTimers[proseId]; }
+    function closeProseEditor(proseId, saveFirst, opts) {
+      var o = opts || {};
+      if (o.clearTimers !== false && proseSaveTimers[proseId]) {
+        clearTimeout(proseSaveTimers[proseId]);
+        delete proseSaveTimers[proseId];
+      }
       if (saveFirst) { saveProseBlock(proseId, true); return; }
       var blk = shell.querySelector('.ms-prose-block[data-ms-prose-id="' + CSS.escape(proseId) + '"]');
       if (!blk) return;
@@ -931,8 +917,10 @@
       if (row) row.hidden = false;
       if (wrap) wrap.hidden = true;
       window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
-      var editBtn = blk.querySelector('button[data-ms-open-prose]');
-      if (editBtn) editBtn.focus();
+      if (o.restoreFocus !== false) {
+        var editBtn = blk.querySelector('button[data-ms-open-prose]');
+        if (editBtn) editBtn.focus();
+      }
       ctx.redrawBrackets();
     }
 
@@ -1958,7 +1946,7 @@
   // Global keyboard shortcuts: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y, /, Escape
   document.addEventListener("keydown", function (ev) {
     if (document.querySelector("dialog[open]")) return;
-    var typing = isTypingEl(ev.target);
+    var typing = window.Autocrank.dom.isTypingInput(ev.target);
     if ((ev.ctrlKey || ev.metaKey) && !typing) {
       var k = (ev.key || "").toLowerCase();
       if (k === "z") {

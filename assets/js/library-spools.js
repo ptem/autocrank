@@ -7,15 +7,8 @@
   window.Autocrank = window.Autocrank || {};
   var L = window.Autocrank.lib = window.Autocrank.lib || {};
 
-  function esc(s) {
-    if (window.Autocrank.dom && window.Autocrank.dom.esc) return window.Autocrank.dom.esc(s);
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
+  var dom = window.Autocrank.dom;
+  var esc = dom.esc;
 
   var searchAbort = null;
   var itemAbort = null;
@@ -24,26 +17,10 @@
   var searchSeq = 0;
   var facetsSeq = 0;
   var itemSeq = 0;
-  var searchCache = new Map();
-  var facetsCache = new Map();
-  var itemCache = new Map();
+  var searchCache = dom.createLruCache(40);
+  var facetsCache = dom.createLruCache(40);
+  var itemCache = dom.createLruCache(30);
   var cacheSig = "";
-
-  function lruGet(map, key) {
-    if (!map.has(key)) return undefined;
-    var val = map.get(key);
-    map.delete(key);
-    map.set(key, val);
-    return val;
-  }
-
-  function lruSet(map, key, val, maxSize) {
-    if (map.has(key)) map.delete(key);
-    map.set(key, val);
-    while (map.size > maxSize) {
-      map.delete(map.keys().next().value);
-    }
-  }
 
   function clearSpoolCaches() {
     searchCache.clear();
@@ -60,19 +37,6 @@
     return ((st.snap && st.snap.spools) || []).map(function (m) {
       return m.mount + ":" + (m.hydrated ? "1" : "0") + ":" + m.trust + ":" + m.file_sha256;
     }).join("|");
-  }
-
-  function suggestSpoolAlias(mount, stem) {
-    var parts = String(mount || "").split(/[^A-Za-z]+/).filter(Boolean);
-    var prefix = "";
-    parts.forEach(function (part, idx) {
-      var low = part.toLowerCase();
-      prefix += idx === 0 ? low : (low.charAt(0).toUpperCase() + low.slice(1));
-    });
-    if (!prefix) prefix = "spool";
-    var stemLetters = String(stem || "").replace(/[^A-Za-z]+/g, "");
-    if (!stemLetters) return prefix + "Sym";
-    return prefix + stemLetters.charAt(0).toUpperCase() + stemLetters.slice(1);
   }
 
   function convLedgerHref(st, key, isShared) {
@@ -150,23 +114,31 @@
   }
 
   function postFormJson(url, fields) {
-    var body = new URLSearchParams();
-    body.set("csrf", window.Autocrank.csrf || "");
-    Object.keys(fields || {}).forEach(function (k) {
-      if (fields[k] != null) body.set(k, String(fields[k]));
+    return dom.postForm(
+      url,
+      Object.assign({ csrf: dom.csrf() }, fields || {}),
+      { headers: { "Accept": "application/json" } }
+    ).then(function (res) {
+      if (!res.ok) {
+        throw new Error(res.error || (res.data && res.data.error) || ("Request failed (" + res.status + ")"));
+      }
+      return res.data || {};
     });
-    return fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json"
-      },
-      body: body.toString()
-    }).then(function (r) {
-      return r.json().catch(function () { return {}; }).then(function (data) {
-        if (!r.ok) throw new Error((data && data.error) || ("Request failed (" + r.status + ")"));
-        return data;
-      });
+  }
+
+  function adoptSpoolSymbol(st, payload, opts) {
+    var o = opts || {};
+    return dom.postJson(
+      "/t/" + encodeURIComponent(st.activeThread) + "/conventions/adopt-symbol",
+      payload
+    ).then(function (r) {
+      var res = r.body || {};
+      if (!r.ok || !res.ok) throw new Error(res.error || "Failed to adopt symbol");
+      if (o.onBeforeToast) o.onBeforeToast(res);
+      registerAdoptedMacro(res);
+      if (typeof L.showToast === "function") L.showToast("Adopted \\" + res.key + " into thread conventions");
+      if (o.refreshRef) fetchSpoolItem(st, o.refreshRef, { replaceHistory: true, preserveView: true });
+      return res;
     });
   }
 
@@ -181,7 +153,7 @@
       chapters: (data && Array.isArray(data.chapters)) ? data.chapters : [],
       chaptersByMount: (data && data.chapters_by_mount && typeof data.chapters_by_mount === "object") ? data.chapters_by_mount : {}
     };
-    lruSet(facetsCache, cacheSig + "|" + key, parsed, 40);
+    facetsCache.set(cacheSig + "|" + key, parsed);
     ui.facets = {
       cacheKey: key,
       kinds: parsed.kinds,
@@ -211,7 +183,7 @@
       return;
     }
     if (ui.facets.cacheKey === key) return;
-    var cachedFacets = lruGet(facetsCache, cacheSig + "|" + key);
+    var cachedFacets = facetsCache.get(cacheSig + "|" + key);
     if (cachedFacets) {
       ui.facets = {
         cacheKey: key,
@@ -264,7 +236,7 @@
     var reqOffset = append ? ui.hits.length : 0;
     var sCacheKey = cacheSig + "|" + (ui.activeMount || "__all__") + "|" + (ui.query || "") + "|" + (ui.kindFilter || "") + "|" + (ui.chapterFilter || "");
     if (!append) {
-      var cached = lruGet(searchCache, sCacheKey);
+      var cached = searchCache.get(sCacheKey);
       if (cached) {
         searchSeq += 1;
         ui.loadingSearch = false;
@@ -310,12 +282,12 @@
       ui.hasMore = !!(data && data.has_more);
       ui.offset = ui.hits.length;
       if (!append) {
-        lruSet(searchCache, sCacheKey, {
+        searchCache.set(sCacheKey, {
           hits: ui.hits.slice(),
           total: ui.total,
           cappedTotal: ui.cappedTotal,
           hasMore: ui.hasMore
-        }, 40);
+        });
       }
       patchSummaryBar(st);
       patchResultsColumn(st, append);
@@ -364,7 +336,7 @@
     pushTrail(ui, refStr, opts);
     var iCacheKey = cacheSig + "|" + (st.activeThread || "") + "|" + refStr;
     if (!preserveView) {
-      var cachedItem = lruGet(itemCache, iCacheKey);
+      var cachedItem = itemCache.get(iCacheKey);
       if (cachedItem) {
         itemSeq += 1;
         ui.loadingItem = false;
@@ -394,7 +366,7 @@
       });
     }).then(function (data) {
       if (myItemSeq !== itemSeq) return;
-      lruSet(itemCache, iCacheKey, data, 30);
+      itemCache.set(iCacheKey, data);
       ui.loadingItem = false;
       ui.itemDetail = data;
       ui.itemError = "";
@@ -782,7 +754,7 @@
     }
     if (conflictingUsedSyms.length) {
       topConflicts += conflictingUsedSyms.map(function (s) {
-        var alias = s.suggested_alias || suggestSpoolAlias(d.mount, s.stem);
+        var alias = s.suggested_alias || "";
         var localHref = convLedgerHref(st, s.adopted_key || s.stem, !!s.adopted_shared);
         var stemCode = localHref
           ? ('<a class="lib-txt-link mono" href="' + esc(localHref) + '">\\' + esc(s.stem) + "</a>")
@@ -822,7 +794,7 @@
                 ? ('<a class="lib-txt-link mono small" href="' + esc(cHref) + '">' + esc(lbl) + "</a>")
                 : ('<span class="mono small muted">' + esc(lbl) + "</span>");
             } else if (stKind === "conflict") {
-              var alias = s.suggested_alias || suggestSpoolAlias(d.mount, s.stem);
+              var alias = s.suggested_alias || "";
               symBtn = '<button type="button" class="ctrl-xs warn-b" data-spool-adopt-sym="1" data-mount="' + esc(d.mount)
                 + '" data-stem="' + esc(s.stem) + '" data-conflict="1" data-suggested-alias="' + esc(alias)
                 + '" title="Local \\' + esc(s.stem) + " differs (" + esc(s.local_tex || s.local_definition || "custom") + ')">Conflict &middot; Adopt as \\' + esc(alias) + "</button>";
@@ -1253,23 +1225,9 @@
           return;
         }
         if (sub) sub.disabled = true;
-        fetch("/t/" + encodeURIComponent(st.activeThread) + "/conventions/adopt-symbol", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Autocrank-Csrf": window.Autocrank.csrf || ""
-          },
-          body: JSON.stringify({ mount: d.mount, stem: sym.stem, alias: chosen })
-        }).then(function (r) {
-          return r.json().catch(function () { return {}; }).then(function (res) {
-            if (!r.ok || !res.ok) throw new Error((res && res.error) || "Failed to adopt symbol");
-            return res;
-          });
-        }).then(function (res) {
-          L.closeGenericModal();
-          registerAdoptedMacro(res);
-          if (typeof L.showToast === "function") L.showToast("Adopted \\" + res.key + " into thread conventions");
-          fetchSpoolItem(st, d.ref, { replaceHistory: true, preserveView: true });
+        adoptSpoolSymbol(st, { mount: d.mount, stem: sym.stem, alias: chosen }, {
+          onBeforeToast: L.closeGenericModal,
+          refreshRef: d.ref
         }).catch(function (err) {
           var eb = document.getElementById("lib-spool-alias-err");
           if (eb) { eb.hidden = false; eb.textContent = (err && err.message) || "Failed to adopt alias."; }
@@ -1702,7 +1660,7 @@
           var symStem = adoptSymBtn.getAttribute("data-stem");
           var isConflict = adoptSymBtn.getAttribute("data-conflict") === "1";
           if (isConflict && ui.itemDetail) {
-            var defAlias = adoptSymBtn.getAttribute("data-suggested-alias") || suggestSpoolAlias(symM, symStem);
+            var defAlias = adoptSymBtn.getAttribute("data-suggested-alias") || "";
             var symsArr = (ui.itemDetail.scope && Array.isArray(ui.itemDetail.scope.symbols)) ? ui.itemDetail.scope.symbols : [];
             var symObj = symsArr.find(function (x) { return x.stem === symStem; }) || { stem: symStem };
             openAdoptAliasModal(st, ui.itemDetail, symObj, defAlias);
@@ -1711,22 +1669,8 @@
           var th = st.activeThread || "";
           if (!th) return;
           adoptSymBtn.disabled = true;
-          fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-Autocrank-Csrf": window.Autocrank.csrf || ""
-            },
-            body: JSON.stringify({ mount: symM, stem: symStem, alias: "" })
-          }).then(function (r) {
-            return r.json().catch(function () { return {}; }).then(function (d) {
-              if (!r.ok || !d.ok) throw new Error((d && d.error) || "Failed to adopt symbol");
-              return d;
-            });
-          }).then(function (d) {
-            registerAdoptedMacro(d);
-            if (typeof L.showToast === "function") L.showToast("Adopted \\" + d.key + " into thread conventions");
-            if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true, preserveView: true });
+          adoptSpoolSymbol(st, { mount: symM, stem: symStem, alias: "" }, {
+            refreshRef: ui.selectedRef || ""
           }).catch(function (err) {
             adoptSymBtn.disabled = false;
             if (typeof L.showToast === "function") L.showToast(err.message);
