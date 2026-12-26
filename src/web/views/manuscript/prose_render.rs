@@ -1,6 +1,7 @@
-use crate::bibtex::extract_bibtex_cite_keys;
+use super::collect_manuscript_cite_targets;
 use crate::manuscript::{CardRenderMode, ManuscriptInspection};
 use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::tex_scan::consume_math_span;
 use crate::web::types::AccessMode;
 use crate::workspace::Workspace;
 use std::collections::BTreeMap;
@@ -107,48 +108,19 @@ impl CanvasRefMap {
             }
         }
 
-        // Library sources (by both BibTeX cite key and source ID) and excerpts (`source#slug`).
-        for (sid, src) in &ws.library.index.sources {
-            let cite_key = src
-                .bibtex
-                .as_deref()
-                .and_then(|b| extract_bibtex_cite_keys(b).into_iter().next())
-                .unwrap_or_else(|| sid.clone());
+        // Library sources (by both BibTeX cite key and source ID) and mounted spools.
+        for tgt in collect_manuscript_cite_targets(ws) {
             let entry = CanvasCiteTarget {
-                source_id: sid.clone(),
-                cite_key: cite_key.clone(),
-                title: src.citation.clone(),
-                is_spool: false,
+                source_id: tgt.source_id.clone(),
+                cite_key: tgt.cite_key.clone(),
+                title: tgt.title,
+                is_spool: tgt.is_spool,
             };
-            map.by_cite.insert(sid.clone(), entry.clone());
-            map.by_cite.insert(cite_key, entry);
-        }
-        for (mount, m) in &ws.spools.config.spools {
-            let (cite_key, title) =
-                if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
-                    let mf = reader.manifest();
-                    let t = mf
-                        .citation
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("@{} ({} v{})", mount, m.pack_name, m.version));
-                    (mf.effective_cite_key(), t)
-                } else {
-                    (
-                        format!("spool-{}", m.pack_name),
-                        format!("@{} ({} v{})", mount, m.pack_name, m.version),
-                    )
-                };
-            let entry = CanvasCiteTarget {
-                source_id: mount.clone(),
-                cite_key: cite_key.clone(),
-                title,
-                is_spool: true,
-            };
-            map.by_cite.insert(mount.clone(), entry.clone());
-            map.by_cite
-                .insert(format!("spool-{}", m.pack_name), entry.clone());
-            map.by_cite.insert(cite_key, entry);
+            map.by_cite.insert(tgt.source_id, entry.clone());
+            if let Some(fb) = tgt.fallback_cite_key {
+                map.by_cite.insert(fb, entry.clone());
+            }
+            map.by_cite.insert(tgt.cite_key, entry);
         }
         for (sid, ex_map) in &ws.library.excerpts {
             for (ex_slug, ex_doc) in ex_map {
@@ -764,61 +736,6 @@ fn try_consume_inline_cmd(
             out.push_str(delim);
             return Some(cmd.len() + end_brace + 1);
         }
-    }
-    None
-}
-
-fn consume_math_span(input: &str, start: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    if start + 1 < bytes.len()
-        && bytes[start] == b'$'
-        && bytes[start + 1] == b'$'
-        && !crate::tex_scan::is_escaped_by_backslashes(bytes, start)
-    {
-        let mut i = start + 2;
-        while i + 1 < bytes.len() {
-            if bytes[i] == b'$'
-                && bytes[i + 1] == b'$'
-                && !crate::tex_scan::is_escaped_by_backslashes(bytes, i)
-            {
-                return Some(i + 2);
-            }
-            i += input[i..].chars().next().map_or(1, char::len_utf8);
-        }
-        return Some(bytes.len());
-    }
-    if bytes[start] == b'$' && !crate::tex_scan::is_escaped_by_backslashes(bytes, start) {
-        let mut i = start + 1;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                let next_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
-                i += 1 + next_len;
-                continue;
-            }
-            if bytes[i] == b'$' {
-                return Some(i + 1);
-            }
-            i += input[i..].chars().next().map_or(1, char::len_utf8);
-        }
-        return Some(bytes.len());
-    }
-    if bytes[start] == b'\\'
-        && start + 1 < bytes.len()
-        && (bytes[start + 1] == b'(' || bytes[start + 1] == b'[')
-        && !crate::tex_scan::is_escaped_by_backslashes(bytes, start)
-    {
-        let close = if bytes[start + 1] == b'(' { b')' } else { b']' };
-        let mut i = start + 2;
-        while i + 1 < bytes.len() {
-            if bytes[i] == b'\\'
-                && bytes[i + 1] == close
-                && !crate::tex_scan::is_escaped_by_backslashes(bytes, i)
-            {
-                return Some(i + 2);
-            }
-            i += input[i..].chars().next().map_or(1, char::len_utf8);
-        }
-        return Some(bytes.len());
     }
     None
 }

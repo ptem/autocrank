@@ -17,6 +17,16 @@ pub struct SyncConflictView {
 
 pub use crate::web::types::SyncWebReport;
 
+fn sync_finish_label(status: &crate::sync::SyncStatus) -> &'static str {
+    if !status.has_origin {
+        "Finish merge"
+    } else if status.paused_pull_only {
+        "Finish pull"
+    } else {
+        "Finish sync &amp; push"
+    }
+}
+
 pub(super) fn render_inline_code(s: &str) -> String {
     let parts: Vec<&str> = s.split('`').collect();
     if parts.len() < 3 || parts.len().is_multiple_of(2) {
@@ -121,18 +131,11 @@ fn render_sync_bar(
     let bar_actions = if !status.is_git_repo {
         String::new()
     } else if status.in_merge_conflict {
-        let (finish_label, pull_only_hidden) = if !status.has_origin {
-            (
-                "Finish merge",
-                r#"<input type="hidden" name="pull_only" value="1" />"#,
-            )
-        } else if status.paused_pull_only {
-            (
-                "Finish pull",
-                r#"<input type="hidden" name="pull_only" value="1" />"#,
-            )
+        let finish_label = sync_finish_label(status);
+        let pull_only_hidden = if !status.has_origin || status.paused_pull_only {
+            r#"<input type="hidden" name="pull_only" value="1" />"#
         } else {
-            ("Finish sync &amp; push", "")
+            ""
         };
         format!(
             r#"<div class="sync-actions">
@@ -476,13 +479,7 @@ git push -u origin main</pre>
             .to_string()
     } else if status.in_merge_conflict {
         let is_feature_branch = status.branch.as_deref() != status.default_branch.as_deref();
-        let finish_label = if !status.has_origin {
-            "Finish merge"
-        } else if status.paused_pull_only {
-            "Finish pull"
-        } else {
-            "Finish sync &amp; push"
-        };
+        let finish_label = sync_finish_label(status);
         conflicts::render_sync_conflicts_body(&conflicts::SyncConflictsCtx {
             br: &br,
             is_feature_branch,

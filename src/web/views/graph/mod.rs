@@ -3,7 +3,9 @@ mod modals;
 mod nodes;
 mod signoff;
 
-pub(super) use drawer::{collect_card_blockers, collect_card_dead_ends, collect_card_downstream};
+pub(super) use drawer::{
+    collect_card_blockers, collect_card_dead_ends, collect_card_downstream, spool_ref_dot_tone,
+};
 pub use drawer::{
     render_card_preview_drawer, render_excerpt_preview_drawer, render_source_preview_drawer,
 };

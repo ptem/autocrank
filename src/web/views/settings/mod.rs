@@ -12,6 +12,38 @@ use crate::settings::{
 };
 use crate::workspace::{ThreadData, Workspace};
 
+pub(super) fn render_driver_select_options(
+    drivers: &[crate::settings::DriverProbe],
+    selected: Option<&str>,
+    empty_label: &str,
+) -> String {
+    let mut opts = format!(
+        r#"<option value=""{}>{}</option>"#,
+        if selected.is_none() { " selected" } else { "" },
+        escape_html(empty_label)
+    );
+    let mut found_selected = selected.is_none();
+    for d in drivers {
+        let is_sel = selected == Some(d.name.as_str());
+        if is_sel {
+            found_selected = true;
+        }
+        let sel = if is_sel { " selected" } else { "" };
+        opts.push_str(&format!(
+            r#"<option value="{n}"{sel}>{n} ({st})</option>"#,
+            n = escape_html(&d.name),
+            st = escape_html(&d.status_label)
+        ));
+    }
+    if !found_selected && let Some(sel_name) = selected {
+        opts.push_str(&format!(
+            r#"<option value="{n}" selected>{n} (configured)</option>"#,
+            n = escape_html(sel_name)
+        ));
+    }
+    opts
+}
+
 pub fn normalize_settings_section(raw: &str) -> &'static str {
     match raw.trim() {
         "drivers" => "drivers",

@@ -1,11 +1,12 @@
 use super::model::{CardEnvKind, CardRenderMode, ManuscriptEngine};
 use super::render_md::{
-    RenderLinkContext, WikilinkResolveScope, consume_math_span, convert_card_markdown,
-    escape_tex_plain_chunk, find_matching_tex_bracket, make_proof_sketch,
+    RenderLinkContext, WikilinkResolveScope, convert_card_markdown, escape_tex_plain_chunk,
+    find_matching_tex_bracket, make_proof_sketch,
 };
 use crate::merkle::sha256_bytes;
 use crate::model::ClaimDoc;
 use crate::proof_file::resolve_proof_file;
+use crate::tex_scan::consume_math_span;
 use crate::workspace::ThreadData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

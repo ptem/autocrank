@@ -227,27 +227,50 @@ fn render_swarm_strip(
         return String::new();
     }
     let pan_svg = render_cooking_pan_svg();
-    let Some(info) = summary else {
-        return format!(
-            r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false" hidden>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,
-        );
-    };
     let on_board = active_tab == "graph";
-    let churn_cls = if info.churning { " is-churning" } else { "" };
-    let open_hid = if on_board { " hidden" } else { "" };
-    let logs_hid = if on_board { "" } else { " hidden" };
-    let cancel_hid = if info.churning { "" } else { " hidden" };
-    let refresh_hid = if info.churning || !on_board || info.tone == "muted" {
-        " hidden"
-    } else {
-        ""
+    let (
+        extra_cls,
+        strip_hid,
+        title,
+        meta,
+        open_hid,
+        logs_hid,
+        cancel_hid,
+        refresh_hid,
+        dismiss_hid,
+    ) = match summary {
+        None => (
+            String::new(),
+            " hidden",
+            String::new(),
+            String::new(),
+            " hidden",
+            " hidden",
+            " hidden",
+            " hidden",
+            " hidden",
+        ),
+        Some(info) => {
+            let churn_cls = if info.churning { " is-churning" } else { "" };
+            (
+                format!(" tone-{}{churn_cls}", info.tone),
+                "",
+                escape_html(&info.title),
+                escape_html(&info.meta),
+                if on_board { " hidden" } else { "" },
+                if on_board { "" } else { " hidden" },
+                if info.churning { "" } else { " hidden" },
+                if info.churning || !on_board || info.tone == "muted" {
+                    " hidden"
+                } else {
+                    ""
+                },
+                if info.churning { " hidden" } else { "" },
+            )
+        }
     };
-    let dismiss_hid = if info.churning { " hidden" } else { "" };
     format!(
-        r##"<div id="swarm-strip" class="swarm-strip tone-{tone}{churn_cls}" role="status" aria-live="polite"><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title">{title}</span><span id="swarm-strip-meta" class="swarm-strip-meta tabular">{meta}</span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph"{open_hid}>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false"{logs_hid}>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn"{cancel_hid}>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn"{refresh_hid}>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn"{dismiss_hid}>Dismiss</button></div></div>"##,
-        tone = info.tone,
-        title = escape_html(&info.title),
-        meta = escape_html(&info.meta),
+        r##"<div id="swarm-strip" class="swarm-strip{extra_cls}" role="status" aria-live="polite"{strip_hid}><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title">{title}</span><span id="swarm-strip-meta" class="swarm-strip-meta tabular">{meta}</span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph"{open_hid}>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false"{logs_hid}>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn"{cancel_hid}>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn"{refresh_hid}>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn"{dismiss_hid}>Dismiss</button></div></div>"##,
     )
 }
 

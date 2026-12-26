@@ -83,97 +83,65 @@ pub(super) fn render_custom_theme_panel(
     };
     let mut dark_low = 0usize;
     let mut light_low = 0usize;
-    let dark_rows = [
-        (
-            "custom_dark_live",
-            "Live / Accent",
-            active_dark.live.as_deref(),
-            res_dark.live.as_str(),
-        ),
-        (
-            "custom_dark_success",
-            "Clean / Verified",
-            active_dark.success.as_deref(),
-            res_dark.success.as_str(),
-        ),
-        (
-            "custom_dark_warning",
-            "Attention / Stale",
-            active_dark.warning.as_deref(),
-            res_dark.warning.as_str(),
-        ),
-        (
-            "custom_dark_error",
-            "Error / Suspect",
-            active_dark.error.as_deref(),
-            res_dark.error.as_str(),
-        ),
-        (
-            "custom_dark_brand",
-            "Brand mark",
-            active_dark.brand.as_deref(),
-            res_dark.brand.as_str(),
-        ),
-    ]
-    .into_iter()
-    .map(|(f, lbl, saved, fb)| {
-        render_hex_item(
-            "dark",
-            CUSTOM_THEME_DARK_REF_BG,
-            f,
-            lbl,
-            saved,
-            fb,
-            &mut dark_low,
-        )
-    })
-    .collect::<String>();
-
-    let light_rows = [
-        (
-            "custom_light_live",
-            "Live / Accent",
-            active_light.live.as_deref(),
-            res_light.live.as_str(),
-        ),
-        (
-            "custom_light_success",
-            "Clean / Verified",
-            active_light.success.as_deref(),
-            res_light.success.as_str(),
-        ),
-        (
-            "custom_light_warning",
-            "Attention / Stale",
-            active_light.warning.as_deref(),
-            res_light.warning.as_str(),
-        ),
-        (
-            "custom_light_error",
-            "Error / Suspect",
-            active_light.error.as_deref(),
-            res_light.error.as_str(),
-        ),
-        (
-            "custom_light_brand",
-            "Brand mark",
-            active_light.brand.as_deref(),
-            res_light.brand.as_str(),
-        ),
-    ]
-    .into_iter()
-    .map(|(f, lbl, saved, fb)| {
-        render_hex_item(
-            "light",
-            CUSTOM_THEME_LIGHT_REF_BG,
-            f,
-            lbl,
-            saved,
-            fb,
-            &mut light_low,
-        )
-    })
-    .collect::<String>();
+    let render_palette_rows = |scheme: &str,
+                               ref_bg: &str,
+                               active: &crate::settings::CustomThemeColors,
+                               res: &crate::settings::ResolvedCustomTheme,
+                               low_out: &mut usize|
+     -> String {
+        [
+            (
+                "live",
+                "Live / Accent",
+                active.live.as_deref(),
+                res.live.as_str(),
+            ),
+            (
+                "success",
+                "Clean / Verified",
+                active.success.as_deref(),
+                res.success.as_str(),
+            ),
+            (
+                "warning",
+                "Attention / Stale",
+                active.warning.as_deref(),
+                res.warning.as_str(),
+            ),
+            (
+                "error",
+                "Error / Suspect",
+                active.error.as_deref(),
+                res.error.as_str(),
+            ),
+            (
+                "brand",
+                "Brand mark",
+                active.brand.as_deref(),
+                res.brand.as_str(),
+            ),
+        ]
+        .into_iter()
+        .map(|(slot, lbl, saved, fb)| {
+            let field = format!("custom_{scheme}_{slot}");
+            render_hex_item(scheme, ref_bg, &field, lbl, saved, fb, low_out)
+        })
+        .collect()
+    };
+    let dark_rows = render_palette_rows(
+        "dark",
+        CUSTOM_THEME_DARK_REF_BG,
+        &active_dark,
+        &res_dark,
+        &mut dark_low,
+    );
+    let light_rows = render_palette_rows(
+        "light",
+        CUSTOM_THEME_LIGHT_REF_BG,
+        &active_light,
+        &res_light,
+        &mut light_low,
+    );
 
     let initial_low = dark_low + light_low;
     let (summary_hidden, summary_txt) = if initial_low > 0 {

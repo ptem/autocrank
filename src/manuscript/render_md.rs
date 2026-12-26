@@ -2,52 +2,12 @@ use super::model::{CardRenderMode, ManuscriptEngine, PaperManifest};
 use crate::bibtex::extract_bibtex_cite_keys;
 use crate::library::parse_source_ref;
 use crate::merkle::parse_card_ref;
+use crate::tex_scan::consume_math_span;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MASK_OPEN: char = '\u{E000}';
 const MASK_CLOSE: char = '\u{E001}';
-
-pub(super) fn consume_math_span(input: &str, i: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
-        let mut j = i + 2;
-        while j + 1 < bytes.len() && !(bytes[j] == b'$' && bytes[j + 1] == b'$') {
-            j += 1;
-        }
-        return Some((j + 2).min(bytes.len()));
-    }
-    if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
-        let mut j = i + 1;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                let next_len = input[j + 1..].chars().next().map_or(0, char::len_utf8);
-                j += 1 + next_len;
-                continue;
-            }
-            if bytes[j] == b'$' {
-                j += 1;
-                break;
-            }
-            let ch_len = input[j..].chars().next().map_or(1, char::len_utf8);
-            j += ch_len;
-        }
-        return Some(j);
-    }
-    if bytes[i] == b'\\' && i + 1 < bytes.len() && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[') {
-        let close = if bytes[i + 1] == b'(' { b')' } else { b']' };
-        let mut j = i + 2;
-        while j + 1 < bytes.len() {
-            if bytes[j] == b'\\' && bytes[j + 1] == close {
-                return Some(j + 2);
-            }
-            let ch_len = input[j..].chars().next().map_or(1, char::len_utf8);
-            j += ch_len;
-        }
-        return Some(bytes.len());
-    }
-    None
-}
 
 pub(super) fn consume_raw_tex_env(input: &str, i: usize) -> Option<usize> {
     const RAW_ENVS: &[&str] = &[

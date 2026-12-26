@@ -28,7 +28,7 @@ struct ConvExcerptRef {
 }
 
 #[derive(Serialize)]
-struct ConvShadowedShared {
+struct ConvCoreFields {
     raw_symbol_tex: String,
     symbol_tex: String,
     symbol_html: String,
@@ -45,26 +45,16 @@ struct ConvShadowedShared {
     origin: Option<String>,
 }
 
+type ConvShadowedShared = ConvCoreFields;
+
 #[derive(Serialize)]
 struct ConvItemPayload {
     key: String,
     /// `"shared"` | `"thread"` | `"override"`
     scope: &'static str,
     anchor: String,
-    raw_symbol_tex: String,
-    symbol_tex: String,
-    symbol_html: String,
-    definition_tex: String,
-    definition_html: String,
-    source_notation_tex: String,
-    source_notation_html: String,
-    macro_cmd: Option<String>,
-    macro_exp: Option<String>,
-    tex: Option<String>,
-    expanded_tex: Option<String>,
-    typst: Option<String>,
-    expanded_typst: Option<String>,
-    origin: Option<String>,
+    #[serde(flatten)]
+    core: ConvCoreFields,
     shadowed_shared: Option<ConvShadowedShared>,
     cards: Vec<ConvCardRef>,
     excerpts: Vec<ConvExcerptRef>,
@@ -158,13 +148,13 @@ fn short_source_title(citation: &str, id: &str) -> String {
     format!("{prefix}...")
 }
 
-fn build_shadowed(
+fn build_conv_core_fields(
     key: &str,
     cv: &Convention,
     ws: &Workspace,
     thread_slug: &str,
     is_static: bool,
-) -> ConvShadowedShared {
+) -> ConvCoreFields {
     let maybe_rewrite = |html: String| -> String {
         if is_static {
             crate::markdown::rewrite_html_links(&html, 3)
@@ -185,7 +175,7 @@ fn build_shadowed(
     };
     let disp_sym = cv.display_symbol(key);
     let eff_mac = cv.effective_tex_macro(key);
-    ConvShadowedShared {
+    ConvCoreFields {
         raw_symbol_tex: cv.symbol.clone(),
         symbol_tex: disp_sym,
         symbol_html: render_convention_entry_symbol_html(cv, key),
@@ -219,6 +209,7 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
     }
 
     let macro_html = it
+        .core
         .macro_cmd
         .as_deref()
         .map(|cmd| {
@@ -254,7 +245,7 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
         format!(r#"<span class="conv-flag {flag_cls}">{flag_code}</span>"#)
     };
 
-    let origin_cue = origin_mount_name(it.origin.as_deref())
+    let origin_cue = origin_mount_name(it.core.origin.as_deref())
         .map(|m| {
             format!(
                 r#"<span class="conv-entry-origin">from @{}</span>"#,
@@ -299,16 +290,17 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
         "conv-entry-usage"
     };
 
-    let src_line = if it.source_notation_html.is_empty() {
+    let src_line = if it.core.source_notation_html.is_empty() {
         String::new()
     } else {
         format!(
             r#"<div class="conv-rosetta-line">{}</div>"#,
-            it.source_notation_html
+            it.core.source_notation_html
         )
     };
 
     let exp_line = it
+        .core
         .expanded_tex
         .as_deref()
         .map(str::trim)
@@ -337,8 +329,8 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
     {exp_line}{src_line}
   </div>
 </div>"#,
-        sym = it.symbol_html,
-        def = it.definition_html,
+        sym = it.core.symbol_html,
+        def = it.core.definition_html,
     )
 }
 
@@ -480,55 +472,20 @@ fn build_ledger_items_and_sources(
         });
 
         let excerpts = excerpts_by_key.remove(&key).unwrap_or_default();
-        let src_tex = cv
-            .source_notation
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let maybe_rewrite = |html: String| -> String {
-            if is_static {
-                crate::markdown::rewrite_html_links(&html, 3)
-            } else {
-                html
-            }
-        };
-        let src_html = if src_tex.is_empty() {
-            String::new()
-        } else {
-            maybe_rewrite(render_markdown_in_workspace(&src_tex, ws, &td.slug))
-        };
         let anchor = if scope == "shared" {
             format!("shared-conv-{key}")
         } else {
             format!("conv-{key}")
         };
 
-        let disp_sym = cv.display_symbol(&key);
-        let eff_mac = cv.effective_tex_macro(&key);
+        let core = build_conv_core_fields(&key, cv, ws, &td.slug, is_static);
         items.push(ConvItemPayload {
             key: key.clone(),
             scope,
             anchor,
-            raw_symbol_tex: cv.symbol.clone(),
-            symbol_tex: disp_sym,
-            symbol_html: render_convention_entry_symbol_html(cv, &key),
-            definition_tex: cv.definition.clone(),
-            definition_html: maybe_rewrite(render_markdown_in_workspace(
-                &cv.definition,
-                ws,
-                &td.slug,
-            )),
-            source_notation_tex: src_tex,
-            source_notation_html: src_html,
-            macro_cmd: eff_mac.as_ref().map(|(k, _)| k.clone()),
-            macro_exp: eff_mac.as_ref().map(|(_, v)| v.clone()),
-            tex: cv.tex.clone(),
-            expanded_tex: cv.expanded_tex.clone(),
-            typst: cv.typst.clone(),
-            expanded_typst: cv.expanded_typst.clone(),
-            origin: cv.origin.clone(),
-            shadowed_shared: shadowed.map(|s| build_shadowed(&key, s, ws, &td.slug, is_static)),
+            core,
+            shadowed_shared: shadowed
+                .map(|s| build_conv_core_fields(&key, s, ws, &td.slug, is_static)),
             cards,
             excerpts,
             used_by_conventions: rev_expanded_refs.remove(&key).unwrap_or_default(),
@@ -1274,7 +1231,7 @@ pub fn render_ledger_page(
                 .any(|e| e.status_tone == "err" || e.status_tone == "warn")
         })
         .count();
-    let macro_count = items.iter().filter(|i| i.macro_cmd.is_some()).count();
+    let macro_count = items.iter().filter(|i| i.core.macro_cmd.is_some()).count();
 
     let initial_index_html = render_initial_ledger_index(&slug, &items, &ambient, read_only);
     let legacy_sources_html = render_legacy_thread_sources(td, &slug, mode);
@@ -1385,7 +1342,7 @@ pub fn render_ledger_page(
 
     let mut spool_map: BTreeMap<String, SourceSummary> = BTreeMap::new();
     for it in &items {
-        if let Some(mount) = origin_mount_name(it.origin.as_deref()) {
+        if let Some(mount) = origin_mount_name(it.core.origin.as_deref()) {
             spool_map
                 .entry(mount.to_string())
                 .or_insert_with(|| SourceSummary {

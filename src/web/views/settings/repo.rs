@@ -103,34 +103,16 @@ pub(super) fn render_workspace_panel(
             None
         ),
     );
-    let build_ws_drv_opts = |sel_name: Option<&str>| -> String {
-        let mut out = format!(
-            r#"<option value=""{}>None</option>"#,
-            if sel_name.is_none() { " selected" } else { "" }
-        );
-        let mut found = sel_name.is_none();
-        for d in drivers {
-            let is_sel = sel_name == Some(d.name.as_str());
-            if is_sel {
-                found = true;
-            }
-            let sel = if is_sel { " selected" } else { "" };
-            out.push_str(&format!(
-                r#"<option value="{n}"{sel}>{n} ({st})</option>"#,
-                n = escape_html(&d.name),
-                st = escape_html(&d.status_label)
-            ));
-        }
-        if !found && let Some(n) = sel_name {
-            out.push_str(&format!(
-                r#"<option value="{n}" selected>{n} (configured)</option>"#,
-                n = escape_html(n)
-            ));
-        }
-        out
-    };
-    let ws_dev_opts = build_ws_drv_opts(ws.config.default_dev_driver.as_deref());
-    let ws_ref_opts = build_ws_drv_opts(ws.config.default_referee_driver.as_deref());
+    let ws_dev_opts = super::render_driver_select_options(
+        drivers,
+        ws.config.default_dev_driver.as_deref(),
+        "None",
+    );
+    let ws_ref_opts = super::render_driver_select_options(
+        drivers,
+        ws.config.default_referee_driver.as_deref(),
+        "None",
+    );
     let build_ws_effort = |field: &str, cur: Option<EffortLevel>| -> String {
         let eff_cur = cur.unwrap_or(EffortLevel::High);
         let radios: String = [

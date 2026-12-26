@@ -328,6 +328,28 @@ fn card_tone_str(tone: BadgeTone) -> &'static str {
     }
 }
 
+fn make_card_ref_item(
+    eval: &WorkspaceEvaluation,
+    thread: &str,
+    card_id: &str,
+    title: &str,
+    href: String,
+) -> CardRefItem {
+    let (tone, state_label) = eval
+        .card(thread, card_id)
+        .map(|st| (card_tone_str(st.tone).to_string(), st.label.clone()))
+        .unwrap_or_else(|| ("mute".to_string(), String::new()));
+    CardRefItem {
+        key: format!("{thread}/{card_id}"),
+        thread: thread.to_string(),
+        card: card_id.to_string(),
+        title: title.to_string(),
+        href,
+        tone,
+        state_label,
+    }
+}
+
 fn collect_reverse_citation_maps(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
@@ -339,19 +361,13 @@ fn collect_reverse_citation_maps(
             if cdoc.frontmatter.lifecycle != Lifecycle::Active {
                 continue;
             }
-            let (tone, state_label) = eval
-                .card(t_slug, c_id)
-                .map(|st| (card_tone_str(st.tone).to_string(), st.label.clone()))
-                .unwrap_or_else(|| ("mute".to_string(), String::new()));
-            let cref = CardRefItem {
-                key: format!("{t_slug}/{c_id}"),
-                thread: t_slug.clone(),
-                card: c_id.clone(),
-                title: cdoc.frontmatter.title.clone(),
-                href: card_href(t_slug, c_id),
-                tone,
-                state_label,
-            };
+            let cref = make_card_ref_item(
+                eval,
+                t_slug,
+                c_id,
+                &cdoc.frontmatter.title,
+                card_href(t_slug, c_id),
+            );
             let is_dead = cdoc.frontmatter.kind == CardKind::DeadEnd;
             for raw in &cdoc.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw);
@@ -860,25 +876,8 @@ fn build_spools_snapshot_data(
             if doc.frontmatter.lifecycle != Lifecycle::Active {
                 continue;
             }
-            let st = eval.card(th, cid);
-            let card_item = CardRefItem {
-                key: format!("{th}/{cid}"),
-                thread: th.clone(),
-                card: cid.clone(),
-                title: doc.frontmatter.title.clone(),
-                href: card_href(th, cid),
-                tone: st
-                    .map(|s| match s.tone {
-                        BadgeTone::Success => "ok",
-                        BadgeTone::Primary => "primary",
-                        BadgeTone::Warning => "warn",
-                        BadgeTone::Error => "err",
-                        BadgeTone::Muted => "muted",
-                    })
-                    .unwrap_or("muted")
-                    .to_string(),
-                state_label: st.map(|s| s.label.clone()).unwrap_or_default(),
-            };
+            let card_item =
+                make_card_ref_item(eval, th, cid, &doc.frontmatter.title, card_href(th, cid));
             let mut seen = BTreeSet::new();
             for raw in doc
                 .frontmatter

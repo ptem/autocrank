@@ -2,7 +2,7 @@ use super::loom_beat::{BeatRenderCtx, DRAG_GRIP_SVG, render_card_beat, render_pr
 use super::prose_render::CanvasRefMap;
 use super::slab_editor::render_paper_header_block;
 use super::tex::render_tex_view;
-use crate::bibtex::extract_bibtex_cite_keys;
+use super::{collect_manuscript_cite_targets, render_ms_flash};
 use crate::manuscript::{
     CardRenderMode, CardSyncState, ManuscriptHistorySummary, ManuscriptInspection,
     ManuscriptSummary, PaperItem, ProseStashFile, SlotAuditEval, compute_page_geometry,
@@ -129,41 +129,21 @@ pub(super) fn build_loom_graph_json(
         }
     }
 
-    let mut cite_keys: Vec<serde_json::Value> = Vec::new();
-    for (sid, src) in &ws.library.index.sources {
-        let key = src
-            .bibtex
-            .as_deref()
-            .and_then(|b| extract_bibtex_cite_keys(b).into_iter().next())
-            .unwrap_or_else(|| sid.clone());
-        cite_keys.push(serde_json::json!({
-            "key": key,
-            "sourceId": sid,
-            "title": src.citation,
-        }));
-    }
-    for (mount, m) in &ws.spools.config.spools {
-        let (key, title) =
-            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
-                let mf = reader.manifest();
-                let t = mf
-                    .citation
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("@{} ({} v{})", mount, m.pack_name, m.version));
-                (mf.effective_cite_key(), t)
+    let cite_keys: Vec<serde_json::Value> = collect_manuscript_cite_targets(ws)
+        .into_iter()
+        .map(|tgt| {
+            let source_id = if tgt.is_spool {
+                format!("@{}", tgt.source_id)
             } else {
-                (
-                    format!("spool-{}", m.pack_name),
-                    format!("@{} ({} v{})", mount, m.pack_name, m.version),
-                )
+                tgt.source_id
             };
-        cite_keys.push(serde_json::json!({
-            "key": key,
-            "sourceId": format!("@{mount}"),
-            "title": title,
-        }));
-    }
+            serde_json::json!({
+                "key": tgt.cite_key,
+                "sourceId": source_id,
+                "title": tgt.title,
+            })
+        })
+        .collect();
 
     serde_json::json!({
         "sections": sections,
@@ -270,17 +250,7 @@ pub(super) fn render_loom_workspace(
             .to_string()
     };
 
-    let banner_html = match (ctx.err, ctx.msg) {
-        (Some(e), _) if !e.is_empty() => format!(
-            r#"<div class="ms-flash is-err" role="alert">{}</div>"#,
-            escape_html(e)
-        ),
-        (_, Some(m)) if !m.is_empty() => format!(
-            r#"<div class="ms-flash is-ok" role="status">{}</div>"#,
-            escape_html(m)
-        ),
-        _ => String::new(),
-    };
+    let banner_html = render_ms_flash(ctx.err, ctx.msg);
 
     let missing_ct = insp
         .unplaced_pool

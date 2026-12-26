@@ -621,31 +621,7 @@ fn build_driver_select_opts(
         (SettingsScope::Global, Some(d)) => format!("Workspace default ({d})"),
         (SettingsScope::Global, None) => "Workspace default".to_string(),
     };
-    let mut opts = format!(
-        r#"<option value=""{}>{}</option>"#,
-        if selected.is_none() { " selected" } else { "" },
-        escape_html(&inherit_lbl)
-    );
-    let mut found_selected = selected.is_none();
-    for d in drivers {
-        let is_sel = selected == Some(d.name.as_str());
-        if is_sel {
-            found_selected = true;
-        }
-        let sel = if is_sel { " selected" } else { "" };
-        opts.push_str(&format!(
-            r#"<option value="{n}"{sel}>{n} ({st})</option>"#,
-            n = escape_html(&d.name),
-            st = escape_html(&d.status_label)
-        ));
-    }
-    if !found_selected && let Some(sel_name) = selected {
-        opts.push_str(&format!(
-            r#"<option value="{n}" selected>{n} (configured)</option>"#,
-            n = escape_html(sel_name)
-        ));
-    }
-    opts
+    super::render_driver_select_options(drivers, selected, &inherit_lbl)
 }
 
 fn build_effort_radios(

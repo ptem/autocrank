@@ -8,7 +8,7 @@ use crate::model::{
 };
 use crate::web::urls;
 use crate::web::views::graph::{
-    collect_card_blockers, collect_card_dead_ends, collect_card_downstream,
+    collect_card_blockers, collect_card_dead_ends, collect_card_downstream, spool_ref_dot_tone,
 };
 use crate::web::views::referee_report::{RefereeReportPayload, render_referee_report_inline_html};
 use crate::web::views::ui::render_driver_options;
@@ -621,14 +621,7 @@ fn render_spool_chip(
 ) -> String {
     let is_suspect = ws.spools.get_suspect(mount, item_id).is_some();
     let mounted = ws.spools.get_mount(mount).is_some();
-    let pinned = ws.spools.get_pin(mount, item_id).is_some();
-    let tone = if !mounted || is_suspect {
-        "err"
-    } else if pinned {
-        "ok"
-    } else {
-        "warn"
-    };
+    let tone = spool_ref_dot_tone(ws, mount, item_id);
     let susp_cls = if is_suspect { " is-suspect" } else { "" };
     if !mounted {
         return format!(

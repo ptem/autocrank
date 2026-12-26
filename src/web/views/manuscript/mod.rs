@@ -364,16 +364,63 @@ pub fn render_manuscript_page(
     page_shell(ws, active_thread, "manuscript", &title, chrome, &body)
 }
 
-fn render_empty_manuscript_page(
-    ws: &Workspace,
-    active_thread: &ThreadData,
-    summaries: &[ManuscriptSummary],
-    msg: Option<&str>,
-    err: Option<&str>,
-    chrome: PageChrome<'_>,
-) -> String {
-    let mode = chrome.mode;
-    let flash = match (err, msg) {
+pub(super) struct ManuscriptCiteTarget {
+    pub(super) source_id: String,
+    pub(super) cite_key: String,
+    pub(super) fallback_cite_key: Option<String>,
+    pub(super) title: String,
+    pub(super) is_spool: bool,
+}
+
+pub(super) fn collect_manuscript_cite_targets(ws: &Workspace) -> Vec<ManuscriptCiteTarget> {
+    let mut out = Vec::new();
+    for (sid, src) in &ws.library.index.sources {
+        let cite_key = src
+            .bibtex
+            .as_deref()
+            .and_then(|b| {
+                crate::bibtex::extract_bibtex_cite_keys(b)
+                    .into_iter()
+                    .next()
+            })
+            .unwrap_or_else(|| sid.clone());
+        out.push(ManuscriptCiteTarget {
+            source_id: sid.clone(),
+            cite_key,
+            fallback_cite_key: None,
+            title: src.citation.clone(),
+            is_spool: false,
+        });
+    }
+    for (mount, m) in &ws.spools.config.spools {
+        let default_key = format!("spool-{}", m.pack_name);
+        let default_title = format!("@{} ({} v{})", mount, m.pack_name, m.version);
+        let (cite_key, title) =
+            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+                let mf = reader.manifest();
+                let t = mf
+                    .citation
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default_title);
+                (mf.effective_cite_key(), t)
+            } else {
+                (default_key.clone(), default_title)
+            };
+        let fallback_cite_key = (cite_key != default_key).then_some(default_key);
+        out.push(ManuscriptCiteTarget {
+            source_id: mount.clone(),
+            cite_key,
+            fallback_cite_key,
+            title,
+            is_spool: true,
+        });
+    }
+    out
+}
+
+pub(super) fn render_ms_flash(err: Option<&str>, msg: Option<&str>) -> String {
+    match (err, msg) {
         (Some(e), _) if !e.is_empty() => format!(
             r#"<div class="ms-flash is-err" role="alert">{}</div>"#,
             escape_html(e)
@@ -383,7 +430,19 @@ fn render_empty_manuscript_page(
             escape_html(m)
         ),
         _ => String::new(),
-    };
+    }
+}
+
+fn render_empty_manuscript_page(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    summaries: &[ManuscriptSummary],
+    msg: Option<&str>,
+    err: Option<&str>,
+    chrome: PageChrome<'_>,
+) -> String {
+    let mode = chrome.mode;
+    let flash = render_ms_flash(err, msg);
     let existing_html = if summaries.is_empty() {
         String::new()
     } else {

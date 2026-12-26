@@ -553,6 +553,61 @@ pub fn detect_tex_macro_arity(expansion: &str) -> u8 {
     max_arg
 }
 
+/// Consume a TeX math span starting at byte offset `start` (`$$...$$`, `$...$`, `\(...\)`, or
+/// `\[...\]`), honoring backslash escape parity (`\\$` starts math, `\$` does not; `\\[2pt]` is
+/// not display math) and stepping by UTF-8 character width. Returns the exclusive end byte offset.
+pub(crate) fn consume_math_span(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    if start + 1 < bytes.len()
+        && bytes[start] == b'$'
+        && bytes[start + 1] == b'$'
+        && !is_escaped_by_backslashes(bytes, start)
+    {
+        let mut i = start + 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'$' && bytes[i + 1] == b'$' && !is_escaped_by_backslashes(bytes, i) {
+                return Some(i + 2);
+            }
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return Some(bytes.len());
+    }
+    if bytes[start] == b'$' && !is_escaped_by_backslashes(bytes, start) {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let next_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + next_len;
+                continue;
+            }
+            if bytes[i] == b'$' {
+                return Some(i + 1);
+            }
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return Some(bytes.len());
+    }
+    if bytes[start] == b'\\'
+        && start + 1 < bytes.len()
+        && (bytes[start + 1] == b'(' || bytes[start + 1] == b'[')
+        && !is_escaped_by_backslashes(bytes, start)
+    {
+        let close = if bytes[start + 1] == b'(' { b')' } else { b']' };
+        let mut i = start + 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'\\' && bytes[i + 1] == close && !is_escaped_by_backslashes(bytes, i) {
+                return Some(i + 2);
+            }
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return Some(bytes.len());
+    }
+    None
+}
+
 /// Extract all LaTeX control sequences (`\foo` with 1+ ASCII letters) present in `text`,
 /// skipping unescaped `%` comments and `\\` line breaks so `\\foo` does not match `\foo`.
 pub fn collect_tex_control_sequences(text: &str, out: &mut std::collections::BTreeSet<String>) {
@@ -577,5 +632,33 @@ pub fn collect_tex_control_sequences(text: &str, out: &mut std::collections::BTr
                 i += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::consume_math_span;
+
+    #[test]
+    fn consume_math_span_honors_backslash_escape_parity() {
+        // `\\$x$` has an even number of backslashes before `$`, so `$x$` starts math.
+        let s1 = r"\\$x$";
+        assert_eq!(consume_math_span(s1, 2), Some(s1.len()));
+
+        // `\$x$` is an escaped dollar sign, not inline math.
+        assert_eq!(consume_math_span(r"\$x$", 1), None);
+
+        // `\\[2pt]` is a TeX line break with optional spacing, not `\[...\]` display math.
+        assert_eq!(consume_math_span(r"\\[2pt] foo", 1), None);
+
+        // `\\(a)` has an escaped backslash before `(`, not `\(...\)` inline math.
+        assert_eq!(consume_math_span(r"\\(a)", 1), None);
+
+        // `$$a\$$b$$` must not close on the escaped `\$` inside `$$...$$`.
+        let s5 = r"$$a\$$b$$";
+        assert_eq!(consume_math_span(s5, 0), Some(s5.len()));
+
+        // Out-of-bounds start returns None safely.
+        assert_eq!(consume_math_span("$x$", 99), None);
     }
 }

@@ -5,7 +5,7 @@ use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
 
-fn spool_ref_dot_tone(ws: &Workspace, mount: &str, item_id: &str) -> &'static str {
+pub(crate) fn spool_ref_dot_tone(ws: &Workspace, mount: &str, item_id: &str) -> &'static str {
     if ws.spools.get_mount(mount).is_none() || ws.spools.get_suspect(mount, item_id).is_some() {
         "err"
     } else if ws.spools.get_pin(mount, item_id).is_some() {
