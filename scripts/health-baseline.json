@@ -48,11 +48,10 @@
     "src/bibtex.rs::clean_tex_text": 127,
     "src/cli/sync.rs::run_sync_command": 86,
     "src/harness.rs::collect_stale_post_warnings": 98,
-    "src/katex_lint.rs::MathLintState<'a>::handle_control_seq": 96,
+    "src/katex_lint.rs::MathLintState<'a>::handle_control_seq": 89,
     "src/lean.rs::collect_card_lean_advisories_cached": 112,
     "src/lean.rs::parse_lakefile_src_dirs_from_texts": 82,
     "src/lean.rs::strip_lean_comments": 134,
-    "src/manuscript/fences.rs::parse_fenced_manuscript": 87,
     "src/refactor/refactor_rewrite.rs::rewrite_manuscript_card_refs": 90,
     "src/referee/prompt.rs::render_check_modified_section": 86,
     "src/web/views/manuscript/loom.rs::render_loom_document": 96,
@@ -70,6 +69,6 @@
     "unused_tokens": 0,
     "unused_classes": 0,
     "far_duplicate_selectors": 0,
-    "important_count": 13
+    "important_count": 12
   }
 }
