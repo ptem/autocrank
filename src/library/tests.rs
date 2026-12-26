@@ -237,24 +237,10 @@ fn verbatim_tex_match_auto_verifies_opened_tex_environments_and_rejects_slices()
     idx.sources.insert(
         "arxiv-test".into(),
         LibrarySource {
-            citation: "Test arXiv Paper".into(),
-            provenance: SourceProvenance::OpenedTex,
             kind: Some(SourceKind::Arxiv),
             arxiv_id: Some("1709.06187".into()),
-            doi: None,
-            url: None,
-            pdf_url: None,
-            identifier: None,
-            bibtex: None,
-            ref_note: String::new(),
-            pdf_blob: None,
             tex_dir: Some("blobs/arxiv-test-src".into()),
-            text_cache: None,
-            transcript: None,
-            sha256: None,
-            scan_flags: Vec::new(),
-            standing_assumptions: None,
-            defaults: BTreeMap::new(),
+            ..test_source("Test arXiv Paper", SourceProvenance::OpenedTex)
         },
     );
     save_library_index(dir.path(), &idx).unwrap();
@@ -563,24 +549,8 @@ fn non_arxiv_parsers_locators_and_ssrf_guard() {
 
     // Generalized locator parsing
     let mk_src = |url: &str| LibrarySource {
-        citation: "Ref".into(),
-        kind: None,
-        provenance: SourceProvenance::ExternalRef,
-        arxiv_id: None,
-        doi: None,
         url: Some(url.into()),
-        pdf_url: None,
-        identifier: None,
-        bibtex: None,
-        transcript: None,
-        pdf_blob: None,
-        sha256: None,
-        tex_dir: None,
-        text_cache: None,
-        ref_note: String::new(),
-        scan_flags: Vec::new(),
-        standing_assumptions: None,
-        defaults: BTreeMap::new(),
+        ..test_source("Ref", SourceProvenance::ExternalRef)
     };
     let stacks_src = mk_src("https://stacks.math.columbia.edu");
     let kerodon_src = mk_src("https://kerodon.net");
@@ -929,24 +899,13 @@ fn edit_library_source_migrates_legacy_pdf_url_guards_hosts_and_parse_errors() {
     idx.sources.insert(
         "legacy-pdf".to_string(),
         LibrarySource {
-            provenance: SourceProvenance::LocalPdf,
-            kind: None,
-            citation: "Old Citation (2020)".to_string(),
-            arxiv_id: None,
-            doi: None,
             url: Some("https://example.org/paper.pdf".to_string()),
-            pdf_url: None,
             identifier: Some("ISBN-OLD".to_string()),
             pdf_blob: Some("blobs/legacy-pdf.pdf".to_string()),
             sha256: Some("deadbeef".to_string()),
-            tex_dir: None,
-            text_cache: None,
             transcript: Some("transcripts/legacy-pdf.md".to_string()),
-            bibtex: None,
             ref_note: "old note".to_string(),
-            scan_flags: Vec::new(),
-            standing_assumptions: None,
-            defaults: BTreeMap::new(),
+            ..test_source("Old Citation (2020)", SourceProvenance::LocalPdf)
         },
     );
     save_library_index(root, &idx).unwrap();
@@ -1384,24 +1343,10 @@ async fn library_ssrf_guard_rejects_private_and_non_https_urls() {
             "add_url_pdf must reject {bad} at SSRF guard, got: {add_err}"
         );
         let src = LibrarySource {
-            citation: "Bad".into(),
-            provenance: SourceProvenance::LocalPdf,
             kind: Some(SourceKind::Pdf),
-            arxiv_id: None,
-            doi: None,
-            url: None,
             pdf_url: Some(bad.into()),
-            identifier: None,
-            bibtex: None,
-            ref_note: String::new(),
             pdf_blob: Some("blobs/bad.pdf".into()),
-            tex_dir: None,
-            text_cache: None,
-            transcript: None,
-            sha256: None,
-            scan_flags: Vec::new(),
-            standing_assumptions: None,
-            defaults: BTreeMap::new(),
+            ..test_source("Bad", SourceProvenance::LocalPdf)
         };
         let hyd_err = hydrate_url_pdf(root, "bad-src", &src)
             .await
@@ -1504,24 +1449,12 @@ async fn library_index_confinement_strict_writers_ssrf_and_safe_arxiv_unpack() {
     )
     .unwrap();
     let hostile_arxiv = LibrarySource {
-        citation: "Hostile".into(),
-        provenance: SourceProvenance::OpenedTex,
         kind: Some(SourceKind::Arxiv),
         arxiv_id: Some("2401.00001".into()),
-        doi: None,
-        url: None,
-        pdf_url: None,
-        identifier: None,
-        bibtex: None,
-        ref_note: String::new(),
         pdf_blob: Some("index.toml".into()),
         tex_dir: Some("excerpts".into()),
         text_cache: Some("index.toml".into()),
-        transcript: None,
-        sha256: None,
-        scan_flags: Vec::new(),
-        standing_assumptions: None,
-        defaults: BTreeMap::new(),
+        ..test_source("Hostile", SourceProvenance::OpenedTex)
     };
     assert!(
         hydrate_arxiv_source(root, "hostile", &hostile_arxiv)
@@ -1922,24 +1855,10 @@ fn opened_tex_exact_filters_conjecture_overrides_remark_names_and_comment_blocks
     idx.sources.insert(
         "p-filter".into(),
         LibrarySource {
-            citation: "Filter Test Paper".into(),
-            provenance: SourceProvenance::OpenedTex,
             kind: Some(SourceKind::Arxiv),
             arxiv_id: Some("2501.00001".into()),
-            doi: None,
-            url: None,
-            pdf_url: None,
-            identifier: None,
-            bibtex: None,
-            ref_note: String::new(),
-            pdf_blob: None,
             tex_dir: Some("blobs/p-filter-src".into()),
-            text_cache: None,
-            transcript: None,
-            sha256: None,
-            scan_flags: Vec::new(),
-            standing_assumptions: None,
-            defaults: BTreeMap::new(),
+            ..test_source("Filter Test Paper", SourceProvenance::OpenedTex)
         },
     );
     save_library_index(root, &idx).unwrap();
@@ -2084,24 +2003,9 @@ fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_do
         "C. Brennan, A. Knopfmacher, and S. Wagner, Three Authors Paper (2025, arXiv:2505.00001)"
     );
     let src3 = LibrarySource {
-        citation: cite3.clone(),
-        provenance: SourceProvenance::OpenedTex,
         kind: Some(SourceKind::Arxiv),
         arxiv_id: Some("2505.00001".into()),
-        doi: None,
-        url: None,
-        pdf_url: None,
-        identifier: None,
-        bibtex: None,
-        ref_note: String::new(),
-        pdf_blob: None,
-        tex_dir: None,
-        text_cache: None,
-        transcript: None,
-        sha256: None,
-        scan_flags: Vec::new(),
-        standing_assumptions: None,
-        defaults: BTreeMap::new(),
+        ..test_source(&cite3, SourceProvenance::OpenedTex)
     };
     let meta3 = super::meta::parse_source_meta("s3", &src3);
     assert_eq!(meta3.authors, "C. Brennan, A. Knopfmacher & S. Wagner");
@@ -2139,26 +2043,7 @@ fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_do
     let mut idx = LibraryIndex::default();
     idx.sources.insert(
         "p1".into(),
-        LibrarySource {
-            citation: "Paper 1".into(),
-            provenance: SourceProvenance::LocalPdf,
-            kind: None,
-            arxiv_id: None,
-            doi: None,
-            url: None,
-            pdf_url: None,
-            identifier: None,
-            bibtex: None,
-            ref_note: String::new(),
-            pdf_blob: None,
-            tex_dir: None,
-            text_cache: None,
-            transcript: None,
-            sha256: None,
-            scan_flags: Vec::new(),
-            standing_assumptions: None,
-            defaults: BTreeMap::new(),
-        },
+        test_source("Paper 1", SourceProvenance::LocalPdf),
     );
     save_library_index(root, &idx).unwrap();
     fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
@@ -2201,26 +2086,7 @@ fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_do
 fn p0_verify_all_skips_flagged_search_uses_effective_status_and_evidence_skips_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let make_src = |cit: &str| LibrarySource {
-        citation: cit.into(),
-        provenance: SourceProvenance::LocalPdf,
-        kind: None,
-        arxiv_id: None,
-        doi: None,
-        url: None,
-        pdf_url: None,
-        identifier: None,
-        bibtex: None,
-        ref_note: String::new(),
-        pdf_blob: None,
-        tex_dir: None,
-        text_cache: None,
-        transcript: None,
-        sha256: None,
-        scan_flags: Vec::new(),
-        standing_assumptions: None,
-        defaults: BTreeMap::new(),
-    };
+    let make_src = |cit: &str| test_source(cit, SourceProvenance::LocalPdf);
     mutate_library_index(root, |idx| {
         idx.sources.insert("p1".into(), make_src("Paper 1"));
         Ok(())
@@ -2438,24 +2304,8 @@ async fn merge_sources_preserves_artifacts_dedups_refs_and_fails_closed_on_confl
         idx.sources.insert(
             "dst-ref".into(),
             LibrarySource {
-                citation: "Author (2025), Merge Paper".into(),
-                provenance: SourceProvenance::AbstractOnly,
-                kind: None,
-                arxiv_id: None,
-                doi: None,
-                url: None,
-                pdf_url: None,
-                identifier: None,
-                bibtex: None,
-                ref_note: String::new(),
-                pdf_blob: None,
-                tex_dir: None,
-                text_cache: None,
-                transcript: None,
-                sha256: None,
-                scan_flags: Vec::new(),
-                standing_assumptions: None,
                 defaults: dst_defaults,
+                ..test_source("Author (2025), Merge Paper", SourceProvenance::AbstractOnly)
             },
         );
         Ok(())
@@ -2557,48 +2407,15 @@ async fn merge_sources_preserves_artifacts_dedups_refs_and_fails_closed_on_confl
         idx.sources.insert(
             "src-custom".into(),
             LibrarySource {
-                citation: "Custom Blob".into(),
-                provenance: SourceProvenance::LocalPdf,
                 kind: Some(SourceKind::Pdf),
-                arxiv_id: None,
-                doi: None,
-                url: None,
-                pdf_url: None,
-                identifier: None,
-                bibtex: None,
-                ref_note: String::new(),
                 pdf_blob: Some("blobs/custom-name.pdf".into()),
-                tex_dir: None,
-                text_cache: None,
-                transcript: None,
                 sha256: Some(custom_sha.clone()),
-                scan_flags: Vec::new(),
-                standing_assumptions: None,
-                defaults: BTreeMap::new(),
+                ..test_source("Custom Blob", SourceProvenance::LocalPdf)
             },
         );
         idx.sources.insert(
             "dst-custom".into(),
-            LibrarySource {
-                citation: "Custom Blob".into(),
-                provenance: SourceProvenance::AbstractOnly,
-                kind: None,
-                arxiv_id: None,
-                doi: None,
-                url: None,
-                pdf_url: None,
-                identifier: None,
-                bibtex: None,
-                ref_note: String::new(),
-                pdf_blob: None,
-                tex_dir: None,
-                text_cache: None,
-                transcript: None,
-                sha256: None,
-                scan_flags: Vec::new(),
-                standing_assumptions: None,
-                defaults: BTreeMap::new(),
-            },
+            test_source("Custom Blob", SourceProvenance::AbstractOnly),
         );
         Ok(())
     })

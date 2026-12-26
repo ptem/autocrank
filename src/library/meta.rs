@@ -1113,26 +1113,7 @@ mod tests {
     use crate::model::{LibrarySource, SourceProvenance};
 
     fn dummy_src(citation: &str) -> LibrarySource {
-        LibrarySource {
-            citation: citation.to_string(),
-            provenance: SourceProvenance::ExternalRef,
-            kind: None,
-            arxiv_id: None,
-            doi: None,
-            url: None,
-            pdf_url: None,
-            identifier: None,
-            bibtex: None,
-            ref_note: String::new(),
-            pdf_blob: None,
-            tex_dir: None,
-            text_cache: None,
-            transcript: None,
-            sha256: None,
-            scan_flags: Vec::new(),
-            standing_assumptions: None,
-            defaults: std::collections::BTreeMap::new(),
-        }
+        super::super::test_source(citation, SourceProvenance::ExternalRef)
     }
 
     #[test]

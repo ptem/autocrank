@@ -415,12 +415,7 @@ pub(crate) fn install_spool_file_into_store_in(
             drop(tmp);
             return Ok((sha, dest));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
-        }
-        let _ = fs::remove_file(&dest);
+        let _ = remove_readonly_blob(&dest);
     }
     let parent = dest
         .parent()
@@ -477,12 +472,7 @@ pub async fn download_spool_url_into_store(
         return Ok((sha, dest));
     }
     if dest.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
-        }
-        let _ = fs::remove_file(&dest);
+        let _ = remove_readonly_blob(&dest);
     }
     fs::rename(&staged, &dest).with_context(|| format!("move spool into {}", dest.display()))?;
     set_readonly_blob_mode(&dest);

@@ -275,19 +275,7 @@ where
                 } else if matched_mounts.len() > 1 {
                     single_hits = None;
                 }
-                let mut tier_ranks = [0usize; 5];
-                for h in page.hits {
-                    let ti = usize::from(h.match_tier.min(4));
-                    let tr = tier_ranks[ti];
-                    tier_ranks[ti] += 1;
-                    let rrf = if h.match_tier == 0 {
-                        -1000.0
-                    } else {
-                        -(1.0 / (60.0 + tr as f64))
-                    };
-                    let norm_deg = normalized_degree(h.in_degree, max_deg);
-                    fused.push((rrf, norm_deg, h));
-                }
+                push_rrf_hits(&mut fused, page.hits, max_deg);
             }
         });
     }
@@ -355,6 +343,49 @@ where
     }
 }
 
+fn push_rrf_hits(
+    fused: &mut Vec<(f64, f64, SpoolSearchHit)>,
+    hits: Vec<SpoolSearchHit>,
+    max_deg: usize,
+) {
+    let mut tier_ranks = [0usize; 5];
+    for h in hits {
+        let ti = usize::from(h.match_tier.min(4));
+        let tr = tier_ranks[ti];
+        tier_ranks[ti] += 1;
+        let rrf = if h.match_tier == 0 {
+            -1000.0
+        } else {
+            -(1.0 / (60.0 + tr as f64))
+        };
+        let norm_deg = normalized_degree(h.in_degree, max_deg);
+        fused.push((rrf, norm_deg, h));
+    }
+}
+
+fn interleave_hit_buckets(
+    buckets: &mut [std::collections::VecDeque<SpoolSearchHit>],
+    cap: usize,
+) -> Vec<SpoolSearchHit> {
+    let mut out = Vec::new();
+    while out.len() < cap {
+        let mut pushed = false;
+        for b in buckets.iter_mut() {
+            if let Some(h) = b.pop_front() {
+                out.push(h);
+                pushed = true;
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        if !pushed {
+            break;
+        }
+    }
+    out
+}
+
 fn browse_multi_spools_with<F>(
     hydrated_mounts: &[(&String, &crate::model::SpoolMount)],
     filters: &SpoolSearchFilters,
@@ -383,22 +414,7 @@ where
             }
         });
     }
-    let mut interleaved = Vec::new();
-    loop {
-        let mut pushed = false;
-        for b in &mut buckets {
-            if let Some(h) = b.pop_front() {
-                interleaved.push(h);
-                pushed = true;
-                if interleaved.len() >= MULTI_BROWSE_CAP {
-                    break;
-                }
-            }
-        }
-        if !pushed || interleaved.len() >= MULTI_BROWSE_CAP {
-            break;
-        }
-    }
+    let interleaved = interleave_hit_buckets(&mut buckets, MULTI_BROWSE_CAP);
     let reachable = interleaved.len();
     let hits: Vec<SpoolSearchHit> = interleaved.into_iter().skip(offset).take(lim).collect();
     let has_more = offset.saturating_add(hits.len()) < reachable;
@@ -462,43 +478,14 @@ where
                 }
             });
         }
-        let mut out = Vec::new();
-        while out.len() < lim {
-            let mut pushed = false;
-            for b in &mut buckets {
-                if let Some(h) = b.pop_front() {
-                    out.push(h);
-                    pushed = true;
-                    if out.len() >= lim {
-                        break;
-                    }
-                }
-            }
-            if !pushed {
-                break;
-            }
-        }
-        return out;
+        return interleave_hit_buckets(&mut buckets, lim);
     }
 
     let mut fused: Vec<(f64, f64, SpoolSearchHit)> = Vec::new();
     for &(mount, m) in &hydrated_mounts {
         with_reader(mount, m, &mut |reader| {
             if let Ok(hits) = reader.suggest_fts(mount, query, lim.max(25)) {
-                let max_deg = reader.max_in_degree();
-                let mut tier_ranks = [0usize; 5];
-                for h in hits {
-                    let ti = usize::from(h.match_tier.min(4));
-                    let tr = tier_ranks[ti];
-                    tier_ranks[ti] += 1;
-                    let rrf = if h.match_tier == 0 {
-                        -1000.0
-                    } else {
-                        -(1.0 / (60.0 + tr as f64))
-                    };
-                    let norm_deg = normalized_degree(h.in_degree, max_deg);
-                    fused.push((rrf, norm_deg, h));
-                }
+                push_rrf_hits(&mut fused, hits, reader.max_in_degree());
             }
         });
     }

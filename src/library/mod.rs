@@ -799,27 +799,17 @@ pub fn resolve_local_pdf_blob(root: &Path, slug: &str, src: &LibrarySource) -> R
     let pdf_rel = src.effective_pdf_blob(slug).ok_or_else(|| {
         anyhow!("source `{slug}` has no cached PDF blob (run `autocrank source fetch` or `autocrank source attach`)")
     })?;
-    let rel_path = Path::new(&pdf_rel);
-    if rel_path.is_absolute() {
-        bail!("invalid pdf_blob path `{pdf_rel}`: must be relative under blobs/");
-    }
-    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in rel_path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::Normal(seg) => normals.push(seg),
-            _ => bail!("invalid pdf_blob path `{pdf_rel}`: path traversal is not allowed"),
-        }
-    }
-    if normals.len() < 2 || normals[0] != "blobs" {
+    let rel_under_blobs = validate_library_subpath(&pdf_rel, "blobs")?;
+    let segs: Vec<&str> = rel_under_blobs.split('/').collect();
+    let Some((&leaf, parents)) = segs.split_last() else {
         bail!("invalid pdf_blob path `{pdf_rel}`: must reside strictly inside library/blobs/");
-    }
+    };
     let blobs_c = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     if !blobs_c.is_dir() {
         bail!("library/blobs missing");
     }
     let mut entry_path = blobs_c.clone();
-    for seg in &normals[1..normals.len() - 1] {
+    for seg in parents {
         entry_path.push(seg);
         let meta = fs::symlink_metadata(&entry_path)
             .with_context(|| format!("PDF blob parent missing: {}", entry_path.display()))?;
@@ -827,7 +817,7 @@ pub fn resolve_local_pdf_blob(root: &Path, slug: &str, src: &LibrarySource) -> R
             bail!("intermediate symlink inside library/blobs is not allowed: `{pdf_rel}`");
         }
     }
-    entry_path.push(normals[normals.len() - 1]);
+    entry_path.push(leaf);
     let _entry_meta = fs::symlink_metadata(&entry_path)
         .with_context(|| format!("PDF blob missing at {}", entry_path.display()))?;
     if !entry_path
@@ -895,8 +885,12 @@ pub fn parse_grouped_ref_target(raw: &str) -> Option<(GroupedRefTarget, &'static
     None
 }
 
-/// Parse `stacks:004Z` or `https://stacks.math.columbia.edu/tag/004Z` (never matches PDF download URLs).
-pub fn parse_stacks_tag(input: &str) -> Option<String> {
+fn parse_grouped_four_char_tag(
+    input: &str,
+    scheme_prefix: &str,
+    https_prefix: &str,
+    http_prefix: &str,
+) -> Option<String> {
     let s = input.trim();
     let no_qf = s
         .split(['?', '#'])
@@ -904,43 +898,35 @@ pub fn parse_stacks_tag(input: &str) -> Option<String> {
         .unwrap_or(s)
         .trim_end_matches('/');
     let low = no_qf.to_ascii_lowercase();
-    let raw_tag = if let Some(rest) = low.strip_prefix("stacks:") {
+    let raw_tag = if let Some(rest) = low.strip_prefix(scheme_prefix) {
         rest.trim()
     } else {
-        low.strip_prefix("https://stacks.math.columbia.edu/tag/")
-            .or_else(|| low.strip_prefix("http://stacks.math.columbia.edu/tag/"))?
+        low.strip_prefix(https_prefix)
+            .or_else(|| low.strip_prefix(http_prefix))?
             .trim()
     };
     let tag = raw_tag.strip_prefix("tag ").unwrap_or(raw_tag).trim();
-    if is_four_char_tag(tag) {
-        Some(tag.to_ascii_uppercase())
-    } else {
-        None
-    }
+    is_four_char_tag(tag).then(|| tag.to_ascii_uppercase())
+}
+
+/// Parse `stacks:004Z` or `https://stacks.math.columbia.edu/tag/004Z` (never matches PDF download URLs).
+pub fn parse_stacks_tag(input: &str) -> Option<String> {
+    parse_grouped_four_char_tag(
+        input,
+        "stacks:",
+        "https://stacks.math.columbia.edu/tag/",
+        "http://stacks.math.columbia.edu/tag/",
+    )
 }
 
 /// Parse `kerodon:0003` or `https://kerodon.net/tag/0003`.
 pub fn parse_kerodon_tag(input: &str) -> Option<String> {
-    let s = input.trim();
-    let no_qf = s
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(s)
-        .trim_end_matches('/');
-    let low = no_qf.to_ascii_lowercase();
-    let raw_tag = if let Some(rest) = low.strip_prefix("kerodon:") {
-        rest.trim()
-    } else {
-        low.strip_prefix("https://kerodon.net/tag/")
-            .or_else(|| low.strip_prefix("http://kerodon.net/tag/"))?
-            .trim()
-    };
-    let tag = raw_tag.strip_prefix("tag ").unwrap_or(raw_tag).trim();
-    if is_four_char_tag(tag) {
-        Some(tag.to_ascii_uppercase())
-    } else {
-        None
-    }
+    parse_grouped_four_char_tag(
+        input,
+        "kerodon:",
+        "https://kerodon.net/tag/",
+        "http://kerodon.net/tag/",
+    )
 }
 
 /// Parse `mathlib:Nat.prime_def_lt`, `mathlib:Module#Decl`, or a `mathlib4_docs` HTML anchor URL
@@ -1039,6 +1025,15 @@ pub(super) fn is_mathlib_source(src: &LibrarySource) -> bool {
     src.url.as_deref().is_some_and(is_mathlib_docs_url)
 }
 
+fn grouped_tag_canonical_url(base_url: &str, loc: &str) -> Option<String> {
+    let tag = loc
+        .strip_prefix("Tag ")
+        .or_else(|| loc.strip_prefix("tag "))
+        .unwrap_or(loc)
+        .trim();
+    is_four_char_tag(tag).then(|| format!("{base_url}{}", tag.to_ascii_uppercase()))
+}
+
 /// Deterministic canonical external link for an excerpt when available (Stacks/Kerodon tag URL,
 /// Mathlib docs anchor/search URL, DOI link, or validated source `url`). Zero scraping.
 pub fn excerpt_canonical_url(src: &LibrarySource, ex: &ExcerptFrontmatter) -> Option<String> {
@@ -1048,31 +1043,16 @@ pub fn excerpt_canonical_url(src: &LibrarySource, ex: &ExcerptFrontmatter) -> Op
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if is_stacks_source(src) {
-            let tag = loc
-                .strip_prefix("Tag ")
-                .or_else(|| loc.strip_prefix("tag "))
-                .unwrap_or(loc)
-                .trim();
-            if is_four_char_tag(tag) {
-                return Some(format!(
-                    "https://stacks.math.columbia.edu/tag/{}",
-                    tag.to_ascii_uppercase()
-                ));
-            }
+        if is_stacks_source(src)
+            && let Some(url) =
+                grouped_tag_canonical_url("https://stacks.math.columbia.edu/tag/", loc)
+        {
+            return Some(url);
         }
-        if is_kerodon_source(src) {
-            let tag = loc
-                .strip_prefix("Tag ")
-                .or_else(|| loc.strip_prefix("tag "))
-                .unwrap_or(loc)
-                .trim();
-            if is_four_char_tag(tag) {
-                return Some(format!(
-                    "https://kerodon.net/tag/{}",
-                    tag.to_ascii_uppercase()
-                ));
-            }
+        if is_kerodon_source(src)
+            && let Some(url) = grouped_tag_canonical_url("https://kerodon.net/tag/", loc)
+        {
+            return Some(url);
         }
         if is_mathlib_source(src) && !loc.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             if let Some((module, decl)) = loc.split_once('#') {
@@ -2240,6 +2220,30 @@ pub fn set_excerpt_status(
         remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn test_source(citation: &str, provenance: SourceProvenance) -> LibrarySource {
+    LibrarySource {
+        citation: citation.to_string(),
+        provenance,
+        kind: None,
+        arxiv_id: None,
+        doi: None,
+        url: None,
+        pdf_url: None,
+        identifier: None,
+        bibtex: None,
+        ref_note: String::new(),
+        pdf_blob: None,
+        tex_dir: None,
+        text_cache: None,
+        transcript: None,
+        sha256: None,
+        scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
+    }
 }
 
 #[cfg(test)]

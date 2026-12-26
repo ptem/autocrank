@@ -430,36 +430,42 @@ fn extract_page_num_from_pages(raw: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
-fn extract_explicit_page_num_from_locator(raw: &str) -> Option<u32> {
+/// Yield byte-offset `(start, end)` digit spans for every explicit `p. N` / `pp. N` page reference
+/// in `raw`, honoring a non-alphanumeric boundary before `p`/`P`.
+pub(crate) fn explicit_page_spans(raw: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if prev_ok && matches!(bytes[i], b'p' | b'P') {
-            let mut j = i + 1;
-            if j < bytes.len() && matches!(bytes[j], b'p' | b'P') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'.' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok && matches!(bytes[i], b'p' | b'P') {
+                let mut j = i + 1;
+                if j < bytes.len() && matches!(bytes[j], b'p' | b'P') {
                     j += 1;
                 }
-                let start = j;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                if j < bytes.len() && bytes[j] == b'.' {
                     j += 1;
-                }
-                if j > start
-                    && let Ok(n) = raw[start..j].parse::<u32>()
-                    && n > 0
-                {
-                    return Some(n);
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > start {
+                        i = j;
+                        return Some((start, j));
+                    }
                 }
             }
+            i += 1;
         }
-        i += 1;
-    }
-    None
+        None
+    })
+}
+
+fn extract_explicit_page_num_from_locator(raw: &str) -> Option<u32> {
+    explicit_page_spans(raw).find_map(|(s, e)| raw[s..e].parse::<u32>().ok().filter(|&n| n > 0))
 }
 
 #[derive(Debug, Clone)]

@@ -198,36 +198,12 @@ pub(super) fn sync_excerpt_page_and_locator(
 }
 
 fn replace_explicit_page_in_locator(raw: &str, new_page: u32) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if prev_ok && matches!(bytes[i], b'p' | b'P') {
-            let mut j = i + 1;
-            if j < bytes.len() && matches!(bytes[j], b'p' | b'P') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'.' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let start = j;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > start {
-                    let mut out = String::with_capacity(raw.len() + 4);
-                    out.push_str(&raw[..start]);
-                    out.push_str(&new_page.to_string());
-                    out.push_str(&raw[j..]);
-                    return Some(out);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+    let (start, end) = crate::model::explicit_page_spans(raw).next()?;
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push_str(&raw[..start]);
+    out.push_str(&new_page.to_string());
+    out.push_str(&raw[end..]);
+    Some(out)
 }
 
 /// Replace an excerpt's `verbatim_body` with an explicit theorem environment (`selector` = `\label`
