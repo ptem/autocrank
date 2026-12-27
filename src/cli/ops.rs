@@ -130,26 +130,33 @@ pub(crate) fn run_next_command(
                     .as_deref()
                     .map(|r| format!("reason: {r}"))
                     .unwrap_or_else(|| "human review required".into())
-            } else {
-                let count = s.direct_count.max(s.suspect_excerpts.len());
-                let refs: Vec<String> = if s.is_suspect && !s.suspect_excerpts.is_empty() {
-                    s.suspect_excerpts
-                        .iter()
-                        .take(3)
-                        .map(|(src, ex)| format!("{src}#{ex}"))
-                        .collect()
+            } else if s.is_suspect && !s.suspect_excerpts.is_empty() {
+                let total_suspect = s.suspect_excerpts.len();
+                let refs: Vec<String> = s
+                    .suspect_excerpts
+                    .iter()
+                    .take(3)
+                    .map(|(src, ex)| format!("{src}#{ex}"))
+                    .collect();
+                let suffix = if total_suspect > refs.len() {
+                    ", …"
                 } else {
-                    s.direct_excerpts
-                        .iter()
-                        .take(3)
-                        .map(|(src, ex)| format!("{src}#{ex}"))
-                        .collect()
+                    ""
                 };
+                format!("{total_suspect} suspect ({}{suffix})", refs.join(", "))
+            } else {
+                let total_ex = s.direct_excerpts.len();
+                let refs: Vec<String> = s
+                    .direct_excerpts
+                    .iter()
+                    .take(3)
+                    .map(|(src, ex)| format!("{src}#{ex}"))
+                    .collect();
                 if refs.is_empty() {
-                    format!("{count} direct")
+                    format!("{} direct", s.direct_count)
                 } else {
-                    let suffix = if count > refs.len() { ", …" } else { "" };
-                    format!("{count} direct ({}{suffix})", refs.join(", "))
+                    let suffix = if total_ex > refs.len() { ", …" } else { "" };
+                    format!("{} direct ({}{suffix})", s.direct_count, refs.join(", "))
                 }
             };
             println!(

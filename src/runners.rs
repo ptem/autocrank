@@ -742,6 +742,10 @@ pub async fn execute_bound_check_with_options(
             let (bin, args) = cmd_parts
                 .split_first()
                 .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
+            ensure_executable_available(
+                bin,
+                &format!("failed to spawn runner `{bin}` for {}", spec.path),
+            )?;
 
             let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
             let thread_dir_canon = thread
@@ -1510,6 +1514,10 @@ async fn compile_lean_target_olean(
         sandbox_override: input.sandbox_override,
         cook_worker: input.cook_worker,
     };
+    ensure_executable_available(
+        input.bin,
+        &format!("failed to spawn Lean runner `{}`", input.bin),
+    )?;
     let (prepared_compile, _compile_tmp) =
         prepare_lean_sandboxed_cmd(&step_ctx, input.bin, &compile_args)?;
     let (c_status, c_stdout, c_stderr) = match run_command_bounded(
@@ -2070,15 +2078,34 @@ pub(crate) fn resolve_pdf_compiler_cmd(
     }
 }
 
+fn ensure_executable_available(bin: &str, prefix: &str) -> Result<()> {
+    if crate::fsutil::find_executable(bin).is_some() {
+        return Ok(());
+    }
+    if bin.contains('/') || bin.contains('\\') {
+        bail!("{prefix}: executable `{bin}` does not exist or is not executable");
+    }
+    bail!(
+        "{prefix}: `{bin}` was not found on PATH (install it, enter `nix develop` / `direnv exec .`, or run `autocrank doctor`)"
+    );
+}
+
 fn format_spawn_error(bin: &str, prefix: &str, err: anyhow::Error) -> anyhow::Error {
     let is_missing = err.chain().any(|c| {
         c.downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
     });
     if is_missing {
-        err.context(format!(
-            "{prefix} (`{bin}` was not found on PATH; install it, enter `nix develop` / `direnv exec .`, or run `autocrank doctor`)"
-        ))
+        let hint = if bin.contains('/') || bin.contains('\\') {
+            format!(
+                "{prefix} (`{bin}` or sandbox/working directory was not found; check the path or run `autocrank doctor`)"
+            )
+        } else {
+            format!(
+                "{prefix} (`{bin}` or sandbox/working directory was not found; install it, enter `nix develop` / `direnv exec .`, or run `autocrank doctor`)"
+            )
+        };
+        err.context(hint)
     } else {
         err.context(prefix.to_string())
     }
@@ -2370,6 +2397,7 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
         env_profile: RunnerEnvProfile::PdfCompiler,
         env_root,
     };
+    ensure_executable_available(bin, &format!("failed to spawn `{bin}`"))?;
     let mut prepared =
         prepare_sandboxed_command(&sb_spec, &sb_cfg, sandbox_ctx.override_mode, bin, full_args)?;
     for notice in &prepared.notices {
@@ -5719,5 +5747,22 @@ Formalized in Lean.
                 "aux/log artifacts must not pollute workspace source dir"
             );
         }
+    }
+
+    #[test]
+    fn ensure_executable_available_distinguishes_bare_and_path_qualified_bins() {
+        let bare = ensure_executable_available("autocrank-nonexistent-runner-xyz", "spawn")
+            .unwrap_err()
+            .to_string();
+        assert!(bare.contains("was not found on PATH"), "got: {bare}");
+
+        let rel = ensure_executable_available("./autocrank-nonexistent-runner-xyz", "spawn")
+            .unwrap_err()
+            .to_string();
+        assert!(!rel.contains("was not found on PATH"), "got: {rel}");
+        assert!(
+            rel.contains("does not exist or is not executable"),
+            "got: {rel}"
+        );
     }
 }

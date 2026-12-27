@@ -175,6 +175,11 @@ pub fn run_manuscript_prechecks_with_slot_evals(
         ("\\cite{?}", "unresolved `\\cite{?}` placeholder"),
         ("\\ref{?}", "unresolved `\\ref{?}` placeholder"),
         ("???", "unfinished `???` placeholder"),
+        (
+            "State the main result and outline the structure of the paper here.",
+            "unfilled starter introduction placeholder",
+        ),
+        ("Write the proof here", "unfilled starter proof placeholder"),
     ];
     let body_placeholder_lower = [
         ("[citation needed]", "unfinished `[citation needed]` marker"),

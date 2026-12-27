@@ -442,10 +442,19 @@ pub(crate) async fn run_spool_command(
                 );
             }
             for item in &rep.sample {
-                println!(
-                    "  [{} | cited {}x] {} ({}): {}",
-                    item.kind, item.in_degree, item.id, item.locator, item.title
-                );
+                let loc = item.locator.trim();
+                let title = item.title.trim();
+                if loc.is_empty() || loc == title {
+                    println!(
+                        "  [{} | cited {}x] {}: {}",
+                        item.kind, item.in_degree, item.id, title
+                    );
+                } else {
+                    println!(
+                        "  [{} | cited {}x] {} ({loc}): {title}",
+                        item.kind, item.in_degree, item.id
+                    );
+                }
                 let prev = item.statement_preview.replace('\n', " ");
                 if !prev.is_empty() {
                     println!("    {prev}");

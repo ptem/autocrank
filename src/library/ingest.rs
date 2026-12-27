@@ -1190,13 +1190,14 @@ pub async fn attach_local_pdf(
     // `UnrefereedPreprint` sources (including `source fetch --from` hydration) keep their existing
     // provenance and warn instead of failing or dirtying `library/index.toml`.
     let provenance_needs_text_probe = !treat_as_scanned
-        && matches!(
-            existing.provenance,
-            SourceProvenance::ExternalRef
-                | SourceProvenance::AbstractOnly
-                | SourceProvenance::RecalledUnverified
-                | SourceProvenance::ScannedPdf
-        );
+        && (!hash_matched
+            || matches!(
+                existing.provenance,
+                SourceProvenance::ExternalRef
+                    | SourceProvenance::AbstractOnly
+                    | SourceProvenance::RecalledUnverified
+                    | SourceProvenance::ScannedPdf
+            ));
     // Probe `pdf_src` BEFORE touching `library/blobs/<source_id>.pdf` so a failed probe never
     // deletes or clobbers an existing attached blob.
     let text_cache = if treat_as_scanned {
@@ -1252,13 +1253,15 @@ pub async fn attach_local_pdf(
         SourceProvenance::UnrefereedPreprint
     } else if scanned {
         SourceProvenance::ScannedPdf
-    } else if matches!(
-        existing.provenance,
-        SourceProvenance::ExternalRef
-            | SourceProvenance::AbstractOnly
-            | SourceProvenance::RecalledUnverified
-            | SourceProvenance::ScannedPdf
-    ) {
+    } else if !hash_matched
+        || matches!(
+            existing.provenance,
+            SourceProvenance::ExternalRef
+                | SourceProvenance::AbstractOnly
+                | SourceProvenance::RecalledUnverified
+                | SourceProvenance::ScannedPdf
+        )
+    {
         if existing.provenance == SourceProvenance::ScannedPdf
             && hash_matched
             && existing.sha256.is_some()
@@ -1290,7 +1293,10 @@ pub async fn attach_local_pdf(
             updated.sha256 = Some(actual_sha);
         }
         updated.provenance = target_prov;
-        if scanned || target_prov == SourceProvenance::ScannedPdf {
+        if scanned
+            || target_prov == SourceProvenance::ScannedPdf
+            || (!hash_matched && text_cache.is_none())
+        {
             updated.text_cache = None;
             remove_local_text_cache(&lib_dir, source_id);
         } else if text_cache.is_some() {

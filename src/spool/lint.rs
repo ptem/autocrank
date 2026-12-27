@@ -542,6 +542,17 @@ fn deterministic_hash_u64(seed: u64, key: &str) -> u64 {
 }
 
 /// Inspect an unmounted `.spool` file (stats, duplicate titles, facets, and sampled items).
+fn preview_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max_chars).collect::<String>().trim_end()
+        )
+    }
+}
+
 pub fn inspect_spool_file(path: &Path, opts: &SpoolInspectOptions) -> Result<SpoolInspectReport> {
     let reader = SpoolReader::open(path)?;
     let facets = reader.list_facets()?;
@@ -560,7 +571,7 @@ pub fn inspect_spool_file(path: &Path, opts: &SpoolInspectOptions) -> Result<Spo
                 locator: item.locator,
                 scope_id: item.scope_id,
                 in_degree: in_deg,
-                statement_preview: item.statement.chars().take(240).collect(),
+                statement_preview: preview_chars(&item.statement, 240),
                 statement: opts.full.then_some(item.statement),
                 proof: opts.full.then(|| {
                     body.as_ref()
@@ -631,7 +642,7 @@ pub fn inspect_spool_file(path: &Path, opts: &SpoolInspectOptions) -> Result<Spo
                 locator: r.locator,
                 scope_id: r.scope_id,
                 in_degree: r.in_degree,
-                statement_preview: r.statement.chars().take(240).collect(),
+                statement_preview: preview_chars(&r.statement, 240),
                 statement: opts.full.then_some(r.statement),
                 proof: opts.full.then_some(r.proof),
                 notes: opts.full.then_some(r.notes),

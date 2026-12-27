@@ -1019,7 +1019,12 @@ fn run_convention_set_default(cli_root: Option<PathBuf>, args: SetDefaultArgs) -
     let ws = Workspace::load(&root)?;
     let impact = preview_ambient_scope_edit(&ws, target, &patch)?;
     if !args.custom {
-        if let Some(ref v) = v_opt
+        let already_warned = impact
+            .warnings
+            .iter()
+            .any(|w| w.contains(&format!("[defaults].{k}")) || w.contains(&format!("key `{k}`")));
+        if !already_warned
+            && let Some(ref v) = v_opt
             && let Err(w) = crate::conventions::validate_default_assignment(&k, v, false)
         {
             eprintln!("[WARN] {w}");
