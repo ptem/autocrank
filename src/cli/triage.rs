@@ -38,6 +38,9 @@ pub(crate) enum TriageAction {
         /// Emit structured JSON output to stdout
         #[arg(long)]
         json: bool,
+        /// Permit metered HTTP API drivers or BYOK CLI billing for this run (overrides Quota-only runner billing policy)
+        #[arg(long)]
+        allow_api_billing: bool,
     },
 }
 
@@ -65,6 +68,7 @@ pub(crate) async fn run_triage_command(
             skip_prechecks,
             no_eval,
             json,
+            allow_api_billing,
         } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
@@ -132,6 +136,7 @@ pub(crate) async fn run_triage_command(
                 TriageS1Prep::Ready(p) => p,
             };
 
+            let allow_api = eff.effective_allow_api_billing(allow_api_billing);
             let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
             let drivers = load_drivers(&root)?;
             let drv = drivers
@@ -161,6 +166,7 @@ pub(crate) async fn run_triage_command(
                 cancel_rx: None,
                 enable_eval,
                 max_eval_rounds,
+                allow_api_billing: allow_api,
             };
             let TriageS1ExecResult::Completed(out) =
                 execute_triage_s1_pass(&prepared, &exec_opts).await?

@@ -776,6 +776,7 @@ fi
             cook_worker: true,
             system_prompt: None,
             allow_prompt_caching: false,
+            allow_api_billing: false,
         };
 
         let out = run_referee_eval_loop_with_exec(

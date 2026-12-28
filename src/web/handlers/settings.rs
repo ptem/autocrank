@@ -300,6 +300,8 @@ pub struct SaveLocalSettingsForm {
     #[serde(default)]
     pub referee_eval_max_rounds: Option<String>,
     #[serde(default)]
+    pub driver_billing: Option<String>,
+    #[serde(default)]
     pub sandbox_touched: Option<String>,
     #[serde(default)]
     pub sandbox_backend: Option<String>,
@@ -563,6 +565,10 @@ fn parse_local_settings_form(
                 },
             },
             None => existing.referee_eval_max_rounds,
+        },
+        driver_billing: match form.driver_billing.as_deref() {
+            Some(raw) => parse_opt(raw).and_then(crate::settings::DriverBillingMode::parse),
+            None => existing.driver_billing,
         },
         sandbox,
     })

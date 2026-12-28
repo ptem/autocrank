@@ -261,6 +261,7 @@ pub async fn run_referee_handler(
             evidence_lock: Some(&state_bg.evidence_lock),
             enable_eval,
             max_eval_rounds: eff_settings.referee_eval_max_rounds,
+            allow_api_billing: eff_settings.effective_allow_api_billing(false),
         };
         let ref_res = execute_prepared_referee_pass(&prepared, &exec_opts).await;
         drop(ref_tx);
@@ -423,9 +424,13 @@ pub async fn run_fidelity_handler(
             let root_prep = state_bg.root.clone();
             let thread_prep = thread_bg.clone();
             let claim_prep = claim_bg.clone();
-            let prepared = match tokio::task::spawn_blocking(move || {
+            let (prepared, allow_api_billing) = match tokio::task::spawn_blocking(move || {
                 let ws = Workspace::load(&root_prep)?;
-                prepare_fidelity_pass(&ws, &thread_prep, &claim_prep, &target, max_depth)
+                let allow_api_billing = crate::settings::load_effective_settings(&ws)
+                    .effective_allow_api_billing(false);
+                let prepared =
+                    prepare_fidelity_pass(&ws, &thread_prep, &claim_prep, &target, max_depth)?;
+                Ok::<_, anyhow::Error>((prepared, allow_api_billing))
             })
             .await
             {
@@ -485,6 +490,7 @@ pub async fn run_fidelity_handler(
                 cancel_rx: Some(cancel_rx),
                 evidence_lock: Some(&state_bg.evidence_lock),
                 persist_evidence: true,
+                allow_api_billing,
             };
             let res = execute_fidelity_pass(&prepared, &exec_opts).await;
             drop(fid_tx);

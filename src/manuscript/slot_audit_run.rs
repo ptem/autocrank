@@ -45,6 +45,7 @@ pub struct SlotAuditExecOptions<'a> {
     pub log_tx: Option<&'a broadcast::Sender<String>>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub evidence_lock: Option<&'a tokio::sync::Mutex<()>>,
+    pub allow_api_billing: bool,
 }
 
 #[derive(Debug)]
@@ -712,6 +713,7 @@ fn slot_audit_invoke_params<'a>(
         timeout_label,
         log_tx: opts.log_tx,
         cancel_rx: opts.cancel_rx.clone(),
+        allow_api_billing: opts.allow_api_billing,
     }
 }
 

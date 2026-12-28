@@ -122,6 +122,7 @@ pub(crate) struct BlindAuditInvokeParams<'a> {
     pub timeout_label: &'a str,
     pub log_tx: Option<&'a broadcast::Sender<String>>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
+    pub allow_api_billing: bool,
 }
 
 /// Run a single blind referee call (`DriverRole::Referee`, `no_session_persistence: true`,
@@ -141,6 +142,7 @@ pub(crate) async fn invoke_blind_referee_once(
         cook_worker: true,
         system_prompt: Some(params.system_prompt.into()),
         allow_prompt_caching: false,
+        allow_api_billing: params.allow_api_billing,
     };
     let timeout = params.step_timeout.unwrap_or(Duration::from_secs(900));
     let inv_res = tokio::time::timeout(
@@ -208,6 +210,7 @@ where
     let timeout_label = params.timeout_label;
     let log_tx = params.log_tx;
     let cancel_rx = params.cancel_rx.clone();
+    let allow_api_billing = params.allow_api_billing;
 
     let Some(mut inv) = invoke_blind_referee_once(params).await? else {
         return Ok(BlindAuditRepairOutcome::Cancelled { invocation: None });
@@ -262,6 +265,7 @@ where
                 cook_worker: true,
                 system_prompt: Some(system_prompt.into()),
                 allow_prompt_caching: false,
+                allow_api_billing,
             };
             let call2_fut = invoke_driver_with_options_streaming(
                 driver,
@@ -722,6 +726,8 @@ pub struct RefereeExecOptions<'a> {
     pub enable_eval: bool,
     /// Maximum sandboxed eval rounds per blind referee pass (`0..=5`).
     pub max_eval_rounds: u8,
+    /// Permit metered API-key drivers or BYOK CLI billing (`false` = Quota-only mode).
+    pub allow_api_billing: bool,
 }
 
 /// Completed stage-2 blind referee audit persisted to `.evidence/` and `.ledger/runs/`.
@@ -1129,6 +1135,7 @@ pub async fn execute_prepared_referee_pass(
         cook_worker: true,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: opts.allow_api_billing,
     };
 
     let eval_budget_ok = opts.enable_eval

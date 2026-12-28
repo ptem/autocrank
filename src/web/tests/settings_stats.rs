@@ -1222,3 +1222,83 @@ async fn settings_sandbox_tab_renders_validates_persists_and_clears_legacy_flag(
     assert_eq!(r_inh.status(), StatusCode::OK);
     assert_eq!(crate::settings::load_repo_settings(root).sandbox, None);
 }
+
+#[tokio::test]
+async fn settings_drivers_section_renders_and_persists_runner_billing() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "billing-ui", "t1", VerificationMode::Informal).unwrap();
+    let app = TestApp::local_edit_with_csrf(root, "tok");
+
+    // Drivers section renders Runner billing radio group with Quota only default.
+    let html = app
+        .get_ok("/settings?t=t1&section=drivers&scope=repo")
+        .await;
+    assert!(
+        html.contains("Runner billing"),
+        "expected Runner billing label on Drivers & Sync settings page"
+    );
+    assert!(
+        html.contains(r#"name="driver_billing""#),
+        "expected driver_billing radio inputs"
+    );
+    assert!(html.contains("Quota only"));
+    assert!(html.contains("Allow API keys"));
+
+    // Save allow_api_key override on repo scope via JSON form endpoint.
+    let r_allow = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=drivers&driver_billing=allow_api_key",
+        )
+        .await;
+    assert_eq!(r_allow.status(), StatusCode::OK);
+    let j_allow = TestApp::body_json(r_allow).await;
+    assert_eq!(j_allow["repo_override_count"], 1);
+    assert!(
+        j_allow["overridden_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "driver_billing"),
+        "overridden_keys must include driver_billing: {j_allow:?}"
+    );
+    assert_eq!(
+        crate::settings::load_repo_settings(root).driver_billing,
+        Some(crate::settings::DriverBillingMode::AllowApiKey)
+    );
+
+    // Saving an unrelated section (appearance) must not clobber driver_billing.
+    let r_app = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=appearance&theme=balmer",
+        )
+        .await;
+    assert_eq!(r_app.status(), StatusCode::OK);
+    assert_eq!(
+        crate::settings::load_repo_settings(root).driver_billing,
+        Some(crate::settings::DriverBillingMode::AllowApiKey)
+    );
+
+    // Resetting driver_billing to inherit clears the repo override and removes it from overridden_keys.
+    let r_inh = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=drivers&driver_billing=inherit",
+        )
+        .await;
+    assert_eq!(r_inh.status(), StatusCode::OK);
+    let j_inh = TestApp::body_json(r_inh).await;
+    assert!(
+        !j_inh["overridden_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "driver_billing")
+    );
+    assert_eq!(
+        crate::settings::load_repo_settings(root).driver_billing,
+        None
+    );
+}

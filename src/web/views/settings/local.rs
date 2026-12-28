@@ -955,6 +955,56 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         "",
     );
     let r_cap = render_seam_cap_row(ws, active_cfg, repo_cfg, inherited_for_repo, is_repo);
+    let billing_ctrl = {
+        let cur = active_cfg.driver_billing;
+        let inh_lbl = match inherited_for_repo.driver_billing {
+            crate::settings::DriverBillingMode::QuotaOnly => "Inherit (Quota only)",
+            crate::settings::DriverBillingMode::AllowApiKey => "Inherit (Allow API keys)",
+        };
+        let mut r = String::new();
+        if is_repo {
+            r.push_str(&radio_opt(
+                "driver_billing",
+                "inherit",
+                inh_lbl,
+                cur.is_none(),
+                LOCAL_FORM_ID,
+            ));
+        }
+        let eff_mode = cur.unwrap_or(crate::settings::DriverBillingMode::QuotaOnly);
+        for (mode, lbl) in [
+            (crate::settings::DriverBillingMode::QuotaOnly, "Quota only"),
+            (
+                crate::settings::DriverBillingMode::AllowApiKey,
+                "Allow API keys",
+            ),
+        ] {
+            let chk = if is_repo {
+                cur == Some(mode)
+            } else {
+                eff_mode == mode
+            };
+            r.push_str(&radio_opt(
+                "driver_billing",
+                mode.as_str(),
+                lbl,
+                chk,
+                LOCAL_FORM_ID,
+            ));
+        }
+        format!(r#"<div class="settings-radio-group">{r}</div>"#)
+    };
+    let r_billing = render_inline_row(
+        Some("driver_billing"),
+        RowOverrideState::for_local(is_repo, repo_cfg.driver_billing.is_some()),
+        "Runner billing",
+        Some(
+            "Quota only strips ambient API-key env vars from subscription CLIs, blocks <code>agy</code> BYOK <code>modelProvider</code> overrides, and blocks metered HTTP API drivers (local endpoints stay allowed; does not inspect <code>.env</code> or CLI auth files). Overridden by <code>--allow-api-billing</code> or <code>AUTOCRANK_ALLOW_API_BILLING=1</code>. Local only.",
+        ),
+        &billing_ctrl,
+        "runner billing quota api key byok agy modelProvider metered subscription",
+        "",
+    );
     let r_unatt = render_inline_row(
         Some("allow_unattended_workers"),
         RowOverrideState::for_local(is_repo, repo_cfg.allow_unattended_workers.is_some()),
@@ -996,6 +1046,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     {r_dev_eff}
     {r_ref_eff}
     {r_cap}
+    {r_billing}
     {r_unatt}
     {r_ref_eval}
     {r_ref_eval_rounds}

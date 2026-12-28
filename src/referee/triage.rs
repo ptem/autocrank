@@ -312,6 +312,7 @@ pub struct TriageS1ExecOptions<'a> {
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub enable_eval: bool,
     pub max_eval_rounds: u8,
+    pub allow_api_billing: bool,
 }
 
 #[derive(Debug)]
@@ -400,6 +401,7 @@ async fn finalize_triage_eval_invocation(
                 cook_worker: true,
                 system_prompt: Some(TRIAGE_S1_SYSTEM_PROMPT.into()),
                 allow_prompt_caching: false,
+                allow_api_billing: opts.allow_api_billing,
             };
             let inv2 = invoke_driver_with_options_streaming(
                 opts.driver,
@@ -441,6 +443,7 @@ pub async fn execute_triage_s1_pass(
         cook_worker: true,
         system_prompt: Some(TRIAGE_S1_SYSTEM_PROMPT.into()),
         allow_prompt_caching: false,
+        allow_api_billing: opts.allow_api_billing,
     };
 
     let eval_budget_ok = opts.enable_eval
@@ -514,6 +517,7 @@ pub async fn execute_triage_s1_pass(
                 timeout_label: "triage_s1",
                 log_tx: opts.log_tx,
                 cancel_rx: opts.cancel_rx.clone(),
+                allow_api_billing: opts.allow_api_billing,
             },
             parse_triage_s1_output,
             build_triage_s1_repair_prompt,
@@ -770,6 +774,7 @@ fi\n",
             cancel_rx: None,
             enable_eval: false,
             max_eval_rounds: 0,
+            allow_api_billing: false,
         };
         let TriageS1ExecResult::Completed(out) =
             execute_triage_s1_pass(&prep, &opts).await.unwrap()
@@ -823,6 +828,7 @@ printf '```autocrank-triage\\nVERDICT: F\\nCHECK_AUDIT: N/A\\nWITNESS: n = 40 gi
             cancel_rx: None,
             enable_eval: false,
             max_eval_rounds: 0,
+            allow_api_billing: false,
         };
         let empty_inv = DriverInvocation {
             text: "   \n".to_string(),

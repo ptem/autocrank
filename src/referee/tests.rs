@@ -365,6 +365,7 @@ fn referee_retry_recovers_malformed_first_output_and_aggregates_usage() {
         cook_worker: false,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let RefereeInvokeResult::Parsed {
@@ -579,6 +580,7 @@ fn execute_prepared_referee_pass_separates_ledger_root_and_detects_mid_run_edits
                 evidence_lock: Some(&lock),
                 enable_eval: false,
                 max_eval_rounds: 0,
+                allow_api_billing: false,
             },
         ))
         .unwrap();
@@ -670,6 +672,7 @@ fn stale_referee_pass_does_not_clobber_newer_revision_receipt() {
                 evidence_lock: None,
                 enable_eval: false,
                 max_eval_rounds: 0,
+                allow_api_billing: false,
             },
         ))
         .unwrap()
@@ -734,6 +737,7 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
                 evidence_lock: None,
                 enable_eval: false,
                 max_eval_rounds: 0,
+                allow_api_billing: false,
             },
         ))
         .unwrap_err();
@@ -805,6 +809,7 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
                 evidence_lock: None,
                 enable_eval: false,
                 max_eval_rounds: 0,
+                allow_api_billing: false,
             },
         )
         .await;
@@ -1174,6 +1179,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
         cook_worker: false,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let mk_drv = |name: &str, body: &str| -> DriverConfig {
         let p = root.join(name);
@@ -1565,6 +1571,7 @@ fn fidelity_prompt_isolates_secrets_normalizes_excerpt_h2_and_detects_convention
         cancel_rx: None,
         evidence_lock: None,
         persist_evidence: true,
+        allow_api_billing: false,
     };
     let FidelityExecResult::Completed(out) = rt
         .block_on(execute_fidelity_pass(&prepared, &exec_opts))
@@ -2489,6 +2496,7 @@ fn fidelity_retains_removed_conventions_and_logs_call1_on_retry_error() {
                 cancel_rx: None,
                 evidence_lock: None,
                 persist_evidence: false,
+                allow_api_billing: false,
             },
         ))
         .unwrap_err();
@@ -2985,6 +2993,7 @@ fi
             cancel_rx: None,
             evidence_lock: None,
             persist_evidence: true,
+            allow_api_billing: false,
         },
     )
     .await

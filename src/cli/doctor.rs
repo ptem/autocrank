@@ -89,6 +89,30 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
         Err(e) => println!("  [error]   drivers config failed to load: {e}"),
         Ok(drivers) => {
             let eff = crate::settings::load_effective_settings(ws);
+            let allow_api_billing = eff.effective_allow_api_billing(false);
+            let billing_scope = if crate::settings::load_repo_settings(root)
+                .driver_billing
+                .is_some()
+            {
+                "repo override"
+            } else if crate::settings::load_global_settings()
+                .driver_billing
+                .is_some()
+            {
+                "global setting"
+            } else {
+                "default"
+            };
+            println!(
+                "  [info]    effective runner billing = `{}` ({}{})",
+                eff.driver_billing.as_str(),
+                billing_scope,
+                if crate::settings::allow_api_billing_env() {
+                    "; overridden by AUTOCRANK_ALLOW_API_BILLING"
+                } else {
+                    ""
+                }
+            );
             for (role, drv_opt) in [
                 ("default_dev_driver", eff.default_dev_driver.as_deref()),
                 (
@@ -110,9 +134,15 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
                                 && std::env::var("ANTHROPIC_API_KEY")
                                     .is_ok_and(|v| !v.trim().is_empty())
                             {
-                                println!(
-                                    "  [warn]    ANTHROPIC_API_KEY is set in this shell: `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
-                                );
+                                if allow_api_billing {
+                                    println!(
+                                        "  [warn]    ANTHROPIC_API_KEY is set in this shell: `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
+                                    );
+                                } else {
+                                    println!(
+                                        "  [info]    ANTHROPIC_API_KEY is set in this shell, but Quota-only mode strips it before launching `{bin}`"
+                                    );
+                                }
                             }
                         } else {
                             println!(
@@ -122,7 +152,11 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
                     }
                     Some(DriverConfig::Anthropic { api_key_env, .. }) => {
                         let set = std::env::var(api_key_env).is_ok_and(|v| !v.trim().is_empty());
-                        if set {
+                        if set && !allow_api_billing {
+                            println!(
+                                "  [warn]    {role} = `{name}` ({api_key_env} set, but blocked by Quota-only runner billing; pass --allow-api-billing or switch Settings -> Drivers & Sync -> Runner billing)"
+                            );
+                        } else if set {
                             println!("  [ok]      {role} = `{name}` ({api_key_env} set)");
                         } else if rec_ref != name {
                             println!(
@@ -138,10 +172,14 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
                         api_key_env,
                         base_url,
                         ..
-                    }) => match api_key_env {
+                    }) => match api_key_env.as_deref().filter(|k| !k.trim().is_empty()) {
                         Some(env_k) => {
                             let set = std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty());
-                            if set {
+                            if set && !allow_api_billing {
+                                println!(
+                                    "  [warn]    {role} = `{name}` ({env_k} set, but blocked by Quota-only runner billing; pass --allow-api-billing or switch Settings -> Drivers & Sync -> Runner billing)"
+                                );
+                            } else if set {
                                 println!("  [ok]      {role} = `{name}` ({env_k} set)");
                             } else {
                                 println!(
@@ -203,6 +241,27 @@ pub(crate) async fn run_doctor_command(cli_root: Option<PathBuf>, probe: bool) -
             None => println!("  [missing] {bin:<12} ({drv})"),
         }
     }
+    match crate::drivers::detect_agy_byok_provider() {
+        Ok(Some((path, provider))) => println!(
+            "  [warn]    agy-cli BYOK -> {} sets modelProvider=\"{provider}\" (routes to API billing; blocked in Quota-only mode)",
+            path.display()
+        ),
+        Ok(None) => println!("  [ok]      agy-cli mode -> account quota (no BYOK modelProvider)"),
+        Err(e) => println!("  [warn]    agy-cli mode -> failed to parse settings.json: {e}"),
+    }
+    let global_billing = crate::settings::load_global_settings()
+        .driver_billing
+        .unwrap_or_default();
+    let billing_env = crate::settings::allow_api_billing_env();
+    println!(
+        "  [info]    global runner billing -> {}{}",
+        global_billing.as_str(),
+        if billing_env {
+            " (overridden to allow_api_key by AUTOCRANK_ALLOW_API_BILLING)"
+        } else {
+            ""
+        }
+    );
     println!("\nAPI keys (optional):");
     for (env_k, drv) in [
         ("ANTHROPIC_API_KEY", "anthropic-api"),

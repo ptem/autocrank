@@ -71,6 +71,9 @@ pub struct InvokeOptions {
     /// When `true` on `DriverRole::Referee` (multi-round `autocrank-eval` turns), omit
     /// `DISABLE_PROMPT_CACHING=1` on Claude CLI so repeated blind-packet prefixes get cache hits.
     pub allow_prompt_caching: bool,
+    /// When `false` (default: quota-only mode), block metered HTTP API drivers and `agy` BYOK
+    /// `modelProvider` overrides, and strip ambient API keys from subscription CLI subprocesses.
+    pub allow_api_billing: bool,
 }
 
 /// Resolve the effective system prompt for an invocation: explicit non-empty `opts.system_prompt`
@@ -1033,6 +1036,7 @@ pub async fn invoke_driver_with_options_streaming(
     log_tx: Option<&broadcast::Sender<String>>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<DriverInvocation> {
+    enforce_driver_billing_policy(driver, opts.allow_api_billing)?;
     let started = Instant::now();
     match driver {
         DriverConfig::Cli {

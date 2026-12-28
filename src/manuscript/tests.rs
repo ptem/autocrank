@@ -1021,6 +1021,7 @@ async fn oversized_manuscript_is_seam_audit_gate_and_honors_configured_cap() {
             evidence_lock: None,
             log_tx: None,
             cancel_rx: None,
+            allow_api_billing: false,
         },
     )
     .await

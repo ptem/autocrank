@@ -85,6 +85,7 @@ pub struct CookOptions {
     pub second_opinion_driver: Option<String>,
     pub second_opinion_model: Option<String>,
     pub second_opinion_effort: Option<EffortLevel>,
+    pub allow_api_billing: bool,
 }
 
 /// Typed wrapper tagging driver invocation failures with the exact `(driver, model)` that failed,
@@ -317,6 +318,8 @@ fn resolve_cook_drivers(
             opts.dev_driver
         );
     }
+    crate::drivers::enforce_driver_billing_policy(&dev_drv, opts.allow_api_billing)
+        .with_context(|| format!("dev driver `{}`", opts.dev_driver))?;
     let ref_drv = drivers
         .drivers
         .get(&opts.referee_driver)
@@ -328,6 +331,8 @@ fn resolve_cook_drivers(
             opts.referee_driver
         );
     }
+    crate::drivers::enforce_driver_billing_policy(&ref_drv, opts.allow_api_billing)
+        .with_context(|| format!("referee driver `{}`", opts.referee_driver))?;
     let second_opinion_driver_norm = opts
         .second_opinion_driver
         .as_deref()
@@ -356,6 +361,8 @@ fn resolve_cook_drivers(
                 "second-opinion driver `{so_name}` is not runnable in this environment (binary missing from PATH, API key unset, or local server unreachable)"
             );
         }
+        crate::drivers::enforce_driver_billing_policy(&so_drv, opts.allow_api_billing)
+            .with_context(|| format!("second-opinion driver `{so_name}`"))?;
         let ref_fam = infer_model_family(opts.referee_model.as_deref(), Some(&ref_drv));
         let so_fam = infer_model_family(second_opinion_model.as_deref(), Some(&so_drv));
         if let (Some(rf), Some(sf)) = (ref_fam.as_deref(), so_fam.as_deref())
@@ -777,6 +784,7 @@ impl CookRunCtx<'_> {
             cook_worker: true,
             system_prompt: None,
             allow_prompt_caching: false,
+            allow_api_billing: self.opts.allow_api_billing,
         };
         let inv = match timeout(
             self.step_dur,
@@ -1066,6 +1074,7 @@ impl CookRunCtx<'_> {
             evidence_lock: None,
             enable_eval,
             max_eval_rounds: eff_eval.referee_eval_max_rounds,
+            allow_api_billing: eff_eval.effective_allow_api_billing(self.opts.allow_api_billing),
         };
         let out = match execute_prepared_referee_pass(prepared_ref, &exec_opts).await {
             Ok(RefereeExecResult::Completed(o)) => o,

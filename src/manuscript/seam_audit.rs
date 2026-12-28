@@ -285,6 +285,7 @@ pub struct VerifyManuscriptOptions<'a> {
     pub evidence_lock: Option<&'a tokio::sync::Mutex<()>>,
     pub log_tx: Option<&'a tokio::sync::broadcast::Sender<String>>,
     pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    pub allow_api_billing: bool,
 }
 
 /// Run deterministic pre-checks and (if clear or skipped) the standalone whole-manuscript seam referee,
@@ -309,6 +310,7 @@ pub async fn verify_manuscript_with_options(
         evidence_lock,
         log_tx,
         cancel_rx,
+        allow_api_billing,
     } = opts;
     if crate::drivers::is_cook_worker_env() {
         bail!(
@@ -427,6 +429,7 @@ pub async fn verify_manuscript_with_options(
             timeout_label: "manuscript",
             log_tx,
             cancel_rx,
+            allow_api_billing,
         },
         parse_manuscript_verdict,
         |parse_err, prior| {

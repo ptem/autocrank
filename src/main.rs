@@ -361,6 +361,9 @@ enum Commands {
         /// Grant one-time workspace consent for unattended worker tool permissions (saved in machine-local repo settings)
         #[arg(long)]
         allow_unattended: bool,
+        /// Permit metered HTTP API drivers or BYOK CLI billing for this run (overrides Quota-only runner billing policy)
+        #[arg(long)]
+        allow_api_billing: bool,
     },
     /// Manage repo-wide reference library, arXiv TeX/PDF fetches, excerpts, and search
     Source {
@@ -1046,6 +1049,7 @@ async fn main() -> Result<()> {
             second_opinion_model,
             second_opinion_effort,
             allow_unattended,
+            allow_api_billing,
         } => {
             cli::cook::run_cook_command(
                 cli.root,
@@ -1066,6 +1070,7 @@ async fn main() -> Result<()> {
                     second_opinion_model,
                     second_opinion_effort,
                     allow_unattended,
+                    allow_api_billing,
                 },
             )
             .await?;
@@ -1770,6 +1775,40 @@ mod doctor_tests {
                 "sonnet",
                 "--second-opinion-effort",
                 "high",
+                "--allow-api-billing",
+            ],
+            &[
+                "autocrank",
+                "source",
+                "render-page",
+                "src",
+                "8-14",
+                "17-22",
+                "--dpi",
+                "180",
+            ],
+            &[
+                "autocrank",
+                "referee",
+                "run",
+                "main",
+                "c1",
+                "--allow-api-billing",
+            ],
+            &[
+                "autocrank",
+                "manuscript",
+                "verify",
+                "paper",
+                "--allow-api-billing",
+            ],
+            &[
+                "autocrank",
+                "triage",
+                "falsify",
+                "main",
+                "c1",
+                "--allow-api-billing",
             ],
         ];
         for argv in ok_argvs {

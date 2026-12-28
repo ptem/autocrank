@@ -20,6 +20,7 @@ pub struct PreparedCli {
     pub bin: String,
     pub args: Vec<String>,
     pub env_overrides: Vec<(String, String)>,
+    pub env_removals: Vec<String>,
     pub harness: String,
     pub warnings: Vec<String>,
     pub policy_flags: Vec<String>,
@@ -226,6 +227,7 @@ fn apply_gemini_cli_policy(
 struct CliInvocationDraft {
     args: Vec<String>,
     env_overrides: Vec<(String, String)>,
+    env_removals: Vec<String>,
     warnings: Vec<String>,
     policy_flags: Vec<String>,
     stdin_stream_json: bool,
@@ -237,10 +239,14 @@ fn apply_claude_cli_policy(
     anthropic_api_key_set: bool,
 ) {
     if anthropic_api_key_set {
-        draft.warnings.push(
-            "ANTHROPIC_API_KEY is exported in this shell — `claude` will bill your Anthropic API key instead of your Claude Pro/Max subscription. Unset ANTHROPIC_API_KEY to use subscription OAuth.".into(),
-        );
-        draft.policy_flags.push("anthropic_api_key_env_set".into());
+        if opts.allow_api_billing {
+            draft.warnings.push(
+                "ANTHROPIC_API_KEY is exported in this shell — `claude` will bill your Anthropic API key instead of your Claude Pro/Max subscription. Unset ANTHROPIC_API_KEY to use subscription OAuth.".into(),
+            );
+            draft.policy_flags.push("anthropic_api_key_env_set".into());
+        } else {
+            draft.policy_flags.push("strip_anthropic_api_key".into());
+        }
     }
     match opts.role {
         DriverRole::Referee => {
@@ -477,6 +483,77 @@ fn apply_agy_cli_policy(draft: &mut CliInvocationDraft, stdin_prompt: bool, opts
     }
 }
 
+/// Parse `~/.gemini/antigravity-cli/settings.json` for a non-empty BYOK `modelProvider` override
+/// (e.g. `"gemini"`), which routes `agy` requests to metered API billing instead of account quota.
+pub fn parse_agy_settings_byok_provider(raw: &str, path_label: &str) -> Result<Option<String>> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .with_context(|| format!("failed to parse {path_label} as JSON"))?;
+    Ok(val
+        .get("modelProvider")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
+/// Inspect `$HOME/.gemini/antigravity-cli/settings.json` for a BYOK `modelProvider` override.
+/// Returns `Ok(None)` under `#[cfg(test)]` (so unit tests stay isolated from host machine state)
+/// or when `HOME` is unset or the settings file does not exist.
+pub fn detect_agy_byok_provider() -> Result<Option<(std::path::PathBuf, String)>> {
+    if cfg!(test) {
+        return Ok(None);
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let label = path.display().to_string();
+    Ok(parse_agy_settings_byok_provider(&raw, &label)?.map(|p| (path, p)))
+}
+
+/// Fail closed before launching a driver when runner billing is set to Quota-only (`allow_api_billing == false`).
+pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: bool) -> Result<()> {
+    if allow_api_billing {
+        return Ok(());
+    }
+    match driver {
+        DriverConfig::Anthropic { api_key_env, .. } => {
+            bail!(
+                "refusing metered Anthropic API driver (`{api_key_env}`) while runner billing is set to Quota only. Pass `--allow-api-billing`, set `AUTOCRANK_ALLOW_API_BILLING=1`, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+            );
+        }
+        DriverConfig::OpenAiCompat {
+            api_key_env: Some(env_name),
+            ..
+        } if !env_name.trim().is_empty() => {
+            bail!(
+                "refusing metered API driver (`{env_name}`) while runner billing is set to Quota only. Pass `--allow-api-billing`, set `AUTOCRANK_ALLOW_API_BILLING=1`, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+            );
+        }
+        DriverConfig::Cli { cmd, .. } => {
+            if let Some(bin) = cmd.first()
+                && detect_cli_family(bin) == CliFamily::Agy
+                && let Some((path, provider)) = detect_agy_byok_provider()?
+            {
+                bail!(
+                    "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing`, set `AUTOCRANK_ALLOW_API_BILLING=1`, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\".",
+                    path.display(),
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        DriverConfig::OpenAiCompat { .. } => Ok(()),
+    }
+}
+
 pub fn prepare_cli_invocation(
     cmd: &[String],
     stdin_prompt: bool,
@@ -490,6 +567,7 @@ pub fn prepare_cli_invocation(
     let mut draft = CliInvocationDraft {
         args: base_args.to_vec(),
         env_overrides: Vec::new(),
+        env_removals: Vec::new(),
         warnings: Vec::new(),
         policy_flags: Vec::new(),
         stdin_stream_json: false,
@@ -503,6 +581,27 @@ pub fn prepare_cli_invocation(
         }
         CliFamily::Agy => apply_agy_cli_policy(&mut draft, stdin_prompt, opts),
         CliFamily::Custom => {}
+    }
+
+    if !opts.allow_api_billing {
+        match family {
+            CliFamily::Claude => {
+                draft.env_removals.push("ANTHROPIC_API_KEY".into());
+                draft.env_removals.push("ANTHROPIC_AUTH_TOKEN".into());
+                draft.env_removals.push("CLAUDE_CODE_USE_BEDROCK".into());
+                draft.env_removals.push("CLAUDE_CODE_USE_VERTEX".into());
+            }
+            CliFamily::Codex => {
+                draft.env_removals.push("OPENAI_API_KEY".into());
+                draft.env_removals.push("CODEX_API_KEY".into());
+            }
+            CliFamily::Gemini | CliFamily::Agy => {
+                draft.env_removals.push("GEMINI_API_KEY".into());
+                draft.env_removals.push("GOOGLE_API_KEY".into());
+                draft.env_removals.push("GOOGLE_GENAI_USE_VERTEXAI".into());
+            }
+            CliFamily::Custom => {}
+        }
     }
 
     if opts.cook_worker {
@@ -519,6 +618,7 @@ pub fn prepare_cli_invocation(
         bin: bin.clone(),
         args: draft.args,
         env_overrides: draft.env_overrides,
+        env_removals: draft.env_removals,
         harness: format!("cli:{family}"),
         warnings: draft.warnings,
         policy_flags: draft.policy_flags,
@@ -1635,6 +1735,9 @@ pub(super) async fn invoke_cli_driver_streaming(
         {
             command.env("PATH", new_path);
         }
+    }
+    for k in &prep.env_removals {
+        command.env_remove(k);
     }
     for (k, v) in &prep.env_overrides {
         command.env(k, v);

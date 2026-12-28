@@ -56,6 +56,9 @@ pub(crate) enum RefereeAction {
         /// Emit structured JSON output to stdout
         #[arg(long)]
         json: bool,
+        /// Permit metered HTTP API drivers or BYOK CLI billing for this run (overrides Quota-only runner billing policy)
+        #[arg(long)]
+        allow_api_billing: bool,
     },
     /// Opt-in blind statement-fidelity check comparing current statement against git history or audited excerpt
     Fidelity {
@@ -79,6 +82,9 @@ pub(crate) enum RefereeAction {
         /// Emit structured JSON output to stdout (includes full unclipped notes)
         #[arg(long)]
         json: bool,
+        /// Permit metered HTTP API drivers or BYOK CLI billing for this run (overrides Quota-only runner billing policy)
+        #[arg(long)]
+        allow_api_billing: bool,
     },
 }
 
@@ -213,6 +219,7 @@ pub(crate) async fn run_referee_command(
             skip_prechecks,
             no_eval,
             json,
+            allow_api_billing,
         } => {
             run_referee_run_action(RefereeRunCliArgs {
                 cli_root,
@@ -224,6 +231,7 @@ pub(crate) async fn run_referee_command(
                 skip_prechecks,
                 no_eval,
                 json,
+                allow_api_billing,
             })
             .await?;
         }
@@ -236,6 +244,7 @@ pub(crate) async fn run_referee_command(
             model,
             effort,
             json,
+            allow_api_billing,
         } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
@@ -249,6 +258,7 @@ pub(crate) async fn run_referee_command(
             let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
 
             let eff = crate::settings::load_effective_settings(&ws);
+            let allow_api = eff.effective_allow_api_billing(allow_api_billing);
             let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
             let eff_level =
                 parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
@@ -269,6 +279,7 @@ pub(crate) async fn run_referee_command(
                 cancel_rx: None,
                 evidence_lock: None,
                 persist_evidence: true,
+                allow_api_billing: allow_api,
             };
             let FidelityExecResult::Completed(out) =
                 execute_fidelity_pass(&prepared, &exec_opts).await?
@@ -324,6 +335,7 @@ struct RefereeRunCliArgs {
     skip_prechecks: bool,
     no_eval: bool,
     json: bool,
+    allow_api_billing: bool,
 }
 
 fn format_precheck_findings_json(
@@ -388,6 +400,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         skip_prechecks,
         no_eval,
         json,
+        allow_api_billing,
     } = args;
     if is_cook_worker_env() {
         if json {
@@ -452,6 +465,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         }
     };
 
+    let allow_api = eff.effective_allow_api_billing(allow_api_billing);
     let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
     let drivers = load_drivers(&root)?;
     let drv = drivers
@@ -475,6 +489,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         evidence_lock: None,
         enable_eval,
         max_eval_rounds: eff.referee_eval_max_rounds,
+        allow_api_billing: allow_api,
     };
     let RefereeExecResult::Completed(out) =
         execute_prepared_referee_pass(&prepared, &exec_opts).await?

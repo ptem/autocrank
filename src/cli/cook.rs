@@ -53,6 +53,7 @@ pub(crate) struct CookCliArgs {
     pub second_opinion_model: Option<String>,
     pub second_opinion_effort: Option<String>,
     pub allow_unattended: bool,
+    pub allow_api_billing: bool,
 }
 
 pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArgs) -> Result<()> {
@@ -73,6 +74,7 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
         second_opinion_model,
         second_opinion_effort,
         allow_unattended,
+        allow_api_billing,
     } = args;
 
     if let Some(cook_action) = action {
@@ -204,6 +206,9 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
             second_opinion_driver,
             second_opinion_model,
             second_opinion_effort: so_eff,
+            allow_api_billing: allow_api_billing
+                || eff.driver_billing == crate::settings::DriverBillingMode::AllowApiKey
+                || crate::settings::allow_api_billing_env(),
         },
         None,
     )

@@ -96,6 +96,9 @@ pub fn repo_override_keys(cfg: &LocalSettingsFile) -> Vec<&'static str> {
     if cfg.default_referee_effort.is_some() {
         out.push("default_referee_effort");
     }
+    if cfg.driver_billing.is_some() {
+        out.push("driver_billing");
+    }
     if cfg.allow_unattended_workers.is_some() {
         out.push("allow_unattended_workers");
     }

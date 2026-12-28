@@ -147,6 +147,7 @@ pub struct FidelityExecOptions<'a> {
     /// Persist `StatementAction::FidelityCheck` into `.evidence/<t>/<c>.json` (`true` for CLI and
     /// Workbench; `false` for held Swarm branches before Land).
     pub persist_evidence: bool,
+    pub allow_api_billing: bool,
 }
 
 #[derive(Debug)]
@@ -1541,6 +1542,7 @@ pub async fn execute_fidelity_pass(
             timeout_label: "fidelity",
             log_tx: opts.log_tx,
             cancel_rx: opts.cancel_rx.clone(),
+            allow_api_billing: opts.allow_api_billing,
         },
         parse_fidelity_output,
         |parse_err, prior| {

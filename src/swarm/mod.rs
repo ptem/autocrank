@@ -623,6 +623,11 @@ impl SwarmManager {
         ws_root: &Path,
         cfg: &SwarmConfig,
     ) -> Result<DriverConfig> {
+        let allow_api_billing = Workspace::load(ws_root)
+            .map(|ws| {
+                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
+            })
+            .unwrap_or(false);
         let drivers = load_drivers(ws_root)?;
         let dev_drv = drivers
             .drivers
@@ -640,6 +645,8 @@ impl SwarmManager {
                 cfg.dev_driver
             );
         }
+        crate::drivers::enforce_driver_billing_policy(dev_drv, allow_api_billing)
+            .with_context(|| format!("Cook dev driver `{}`", cfg.dev_driver))?;
         let ref_drv = drivers
             .drivers
             .get(&cfg.referee_driver)
@@ -650,6 +657,8 @@ impl SwarmManager {
                 cfg.referee_driver
             );
         }
+        crate::drivers::enforce_driver_billing_policy(ref_drv, allow_api_billing)
+            .with_context(|| format!("Cook referee driver `{}`", cfg.referee_driver))?;
         let so_driver_norm = cfg
             .second_opinion_driver
             .as_deref()
@@ -675,12 +684,14 @@ impl SwarmManager {
                     "Cook second-opinion driver `{so_name}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable)."
                 );
             }
+            crate::drivers::enforce_driver_billing_policy(so_drv, allow_api_billing)
+                .with_context(|| format!("Cook second-opinion driver `{so_name}`"))?;
             Some((so_name, so_drv))
         } else {
             None
         };
-        let anthropic_key_set =
-            std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+        let anthropic_key_effective = allow_api_billing
+            && std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
         let mut auth_checks: Vec<(&str, &str, &DriverConfig)> = vec![
             ("dev", cfg.dev_driver.as_str(), dev_drv),
             ("referee", cfg.referee_driver.as_str(), ref_drv),
@@ -691,12 +702,17 @@ impl SwarmManager {
         for (role_lbl, drv_name, drv_cfg) in auth_checks {
             if let DriverConfig::Cli { cmd, .. } = drv_cfg
                 && let Some(bin) = cmd.first()
-                && !anthropic_key_set
+                && !anthropic_key_effective
                 && let Some(st) = probe_claude_cli_auth(bin).await
                 && !st.logged_in
             {
                 bail!(
-                    "Cook {role_lbl} driver `{drv_name}` is not logged in (`claude auth status` reports loggedIn=false and ANTHROPIC_API_KEY is unset). Run `claude auth login` or choose another driver."
+                    "Cook {role_lbl} driver `{drv_name}` is not logged in (`claude auth status` reports loggedIn=false{}). Run `claude auth login` or choose another driver.",
+                    if allow_api_billing {
+                        " and ANTHROPIC_API_KEY is unset"
+                    } else {
+                        "; Quota-only mode strips ANTHROPIC_API_KEY"
+                    }
                 );
             }
         }
@@ -1077,6 +1093,11 @@ impl SwarmManager {
             });
         });
 
+        let allow_api_billing = Workspace::load(&task.ws_root)
+            .map(|ws| {
+                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
+            })
+            .unwrap_or(false);
         let opts = CookOptions {
             thread: task.thread.clone(),
             claim: Some(task.card.clone()),
@@ -1092,6 +1113,7 @@ impl SwarmManager {
             second_opinion_driver: task.cfg.second_opinion_driver.clone(),
             second_opinion_model: task.cfg.second_opinion_model.clone(),
             second_opinion_effort: task.cfg.second_opinion_effort,
+            allow_api_billing,
         };
 
         self.update_card(&task.run_id, &task.thread, &task.card, |c| {
@@ -1595,6 +1617,11 @@ impl SwarmManager {
             }
         });
 
+        let allow_api_billing = Workspace::load(ws_root)
+            .map(|ws| {
+                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
+            })
+            .unwrap_or(false);
         let exec_opts = crate::referee::FidelityExecOptions {
             ws_root,
             ledger_root: ws_root,
@@ -1607,6 +1634,7 @@ impl SwarmManager {
             cancel_rx: Some(self.shutdown_rx.clone()),
             evidence_lock: None,
             persist_evidence: false,
+            allow_api_billing,
         };
         let res = crate::referee::execute_fidelity_pass(&prepared, &exec_opts).await;
         drop(fid_tx);

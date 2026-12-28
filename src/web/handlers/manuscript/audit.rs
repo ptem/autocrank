@@ -90,6 +90,7 @@ pub(in crate::web::handlers) fn spawn_manuscript_verify_job(
                     evidence_lock: Some(&state_bg.evidence_lock),
                     log_tx: Some(&log_tx),
                     cancel_rx: Some(cancel_rx.clone()),
+                    allow_api_billing: eff.effective_allow_api_billing(false),
                 },
             )
             .await;
@@ -350,6 +351,7 @@ async fn run_slot_audit_job(
                 log_tx: Some(&log_tx),
                 cancel_rx: Some(cancel_rx),
                 evidence_lock: Some(&state_bg.evidence_lock),
+                allow_api_billing: eff.effective_allow_api_billing(false),
             };
             enum SlotAuditLogOutcome {
                 Cancelled,

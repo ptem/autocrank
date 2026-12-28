@@ -69,6 +69,7 @@ fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() 
         cook_worker: false,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let prep_ref = prepare_cli_invocation(&cmd, true, &ref_opts, true).unwrap();
     assert_eq!(prep_ref.bin, "claude");
@@ -105,10 +106,30 @@ fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() 
     );
     assert!(
         prep_ref
+            .env_removals
+            .contains(&"ANTHROPIC_API_KEY".to_string()),
+        "quota-only mode must strip ANTHROPIC_API_KEY from child env"
+    );
+    assert!(
+        prep_ref
+            .policy_flags
+            .contains(&"strip_anthropic_api_key".to_string())
+    );
+    let mut ref_opts_api = ref_opts.clone();
+    ref_opts_api.allow_api_billing = true;
+    let prep_ref_api = prepare_cli_invocation(&cmd, true, &ref_opts_api, true).unwrap();
+    assert!(
+        !prep_ref_api
+            .env_removals
+            .contains(&"ANTHROPIC_API_KEY".to_string()),
+        "allow_api_billing=true must keep ANTHROPIC_API_KEY"
+    );
+    assert!(
+        prep_ref_api
             .warnings
             .iter()
             .any(|w| w.contains("ANTHROPIC_API_KEY")),
-        "must warn when ANTHROPIC_API_KEY overrides Pro/Max subscription"
+        "must warn when ANTHROPIC_API_KEY overrides Pro/Max subscription under allow_api_billing"
     );
 
     // Dev mode: keeps tools + prompt caching ON, strips stray user MCPs
@@ -120,6 +141,7 @@ fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() 
         cook_worker: false,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let prep_dev = prepare_cli_invocation(&cmd, true, &dev_opts, false).unwrap();
     assert!(prep_dev.args.contains(&"--strict-mcp-config".to_string()));
@@ -178,6 +200,7 @@ fn blind_referee_runs_in_empty_isolated_tempdir_and_resolves_relative_bin() {
         cook_worker: true,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let inv = rt
         .block_on(invoke_driver_with_options(
@@ -274,6 +297,7 @@ fn agy_cli_prepares_stream_json_roles_effort_legacy_dash_p_and_parses_ndjson() {
         cook_worker: false,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let prep_ref = prepare_cli_invocation(&legacy_cmd, true, &ref_opts, false).unwrap();
     assert_eq!(prep_ref.harness, "cli:agy");
@@ -360,6 +384,7 @@ fn agy_cli_prepares_stream_json_roles_effort_legacy_dash_p_and_parses_ndjson() {
         cook_worker: false,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let prep_dev = prepare_cli_invocation(cmd, *stdin_prompt, &dev_opts, false).unwrap();
     assert!(prep_dev.stdin_stream_json);
@@ -543,6 +568,7 @@ fn claude_dev_stream_json_cook_worker_env_and_path_prepend() {
         cook_worker: true,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let prep = prepare_cli_invocation(&cmd, true, &opts, false).unwrap();
     assert!(
@@ -710,6 +736,7 @@ fn streaming_driver_emits_live_logs_and_cancel_kills_inflight_child() {
             cook_worker: true,
             system_prompt: None,
             allow_prompt_caching: false,
+            allow_api_billing: false,
         };
         let (tx, mut rx) = broadcast::channel::<String>(32);
         let inv =
@@ -860,6 +887,7 @@ fn parses_agy_models_claude_auth_and_skips_effort_for_baked_agy_slugs() {
         cook_worker: true,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let prep = prepare_cli_invocation(&cmd, true, &baked_opts, false).unwrap();
     assert!(
@@ -1022,6 +1050,7 @@ fn shim_invoke_opts(role: DriverRole, model: &str, effort: EffortLevel) -> Invok
         cook_worker: role == DriverRole::Dev,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     }
 }
 
@@ -1420,6 +1449,7 @@ fn emitted_flags_for(cfg: &DriverConfig, model: &str) -> Vec<String> {
                     cook_worker: role == DriverRole::Dev,
                     system_prompt,
                     allow_prompt_caching: false,
+                    allow_api_billing: false,
                 };
                 let prep = prepare_cli_invocation(cmd, *stdin_prompt, &opts, false).unwrap();
                 flags.extend(
@@ -1689,6 +1719,7 @@ async fn live_cli_canary_one_turn() {
                 cook_worker: false,
                 system_prompt: None,
                 allow_prompt_caching: false,
+                allow_api_billing: false,
             };
             let ref_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -1725,6 +1756,7 @@ async fn live_cli_canary_one_turn() {
                 cook_worker: true,
                 system_prompt: None,
                 allow_prompt_caching: false,
+                allow_api_billing: false,
             };
             let dev_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -1809,6 +1841,7 @@ async fn live_cli_canary_one_turn() {
                 cook_worker: false,
                 system_prompt: None,
                 allow_prompt_caching: false,
+                allow_api_billing: false,
             };
             let ref_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -1853,6 +1886,7 @@ async fn live_cli_canary_one_turn() {
                 cook_worker: true,
                 system_prompt: None,
                 allow_prompt_caching: false,
+                allow_api_billing: false,
             };
             let dev_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -3033,6 +3067,7 @@ printf '%s\n' \
         cook_worker: true,
         system_prompt: None,
         allow_prompt_caching: false,
+        allow_api_billing: false,
     };
     let inv = invoke_driver_with_options(&drv, "audit", dir.path(), &opts)
         .await
@@ -3079,4 +3114,142 @@ fn parse_cli_json_distinguishes_denied_and_executed_agy_tool_calls() {
             "search_web".to_string()
         ]
     );
+}
+
+#[test]
+fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() {
+    // 1. agy settings.json BYOK parser detects non-empty modelProvider and fails closed on bad JSON.
+    assert_eq!(
+        cli::parse_agy_settings_byok_provider(r#"{"modelProvider":"gemini"}"#, "settings.json")
+            .unwrap(),
+        Some("gemini".to_string())
+    );
+    assert_eq!(
+        cli::parse_agy_settings_byok_provider(r#"{"modelProvider":"  "}"#, "settings.json")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        cli::parse_agy_settings_byok_provider(r#"{}"#, "settings.json").unwrap(),
+        None
+    );
+    assert!(
+        cli::parse_agy_settings_byok_provider("{not-valid-json", "settings.json").is_err(),
+        "invalid JSON must fail closed"
+    );
+
+    // 2. Metered HTTP API drivers fail closed under quota-only mode, while local no-key endpoints pass.
+    let anthropic = DriverConfig::Anthropic {
+        model: "claude-sonnet-4-6".into(),
+        api_key_env: "ANTHROPIC_API_KEY".into(),
+        max_tokens: 1024,
+        model_family: None,
+    };
+    let err = cli::enforce_driver_billing_policy(&anthropic, false).unwrap_err();
+    assert!(
+        err.to_string().contains("--allow-api-billing"),
+        "expected remediation hint in error: {err:#}"
+    );
+    cli::enforce_driver_billing_policy(&anthropic, true).unwrap();
+
+    let openai_metered = DriverConfig::OpenAiCompat {
+        base_url: "https://api.openai.com/v1".into(),
+        model: "gpt-5.4".into(),
+        api_key_env: Some("OPENAI_API_KEY".into()),
+        max_tokens: Some(1024),
+        model_family: None,
+    };
+    assert!(cli::enforce_driver_billing_policy(&openai_metered, false).is_err());
+    cli::enforce_driver_billing_policy(&openai_metered, true).unwrap();
+
+    let local_ollama = DriverConfig::OpenAiCompat {
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        model: "llama3".into(),
+        api_key_env: None,
+        max_tokens: Some(1024),
+        model_family: None,
+    };
+    cli::enforce_driver_billing_policy(&local_ollama, false).unwrap();
+
+    let local_blank_key = DriverConfig::OpenAiCompat {
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        model: "llama3".into(),
+        api_key_env: Some("   ".into()),
+        max_tokens: Some(1024),
+        model_family: None,
+    };
+    cli::enforce_driver_billing_policy(&local_blank_key, false).unwrap();
+
+    // 3. Quota-only mode strips provider API key env vars from CLI invocations across all families.
+    let quota_opts = InvokeOptions {
+        role: DriverRole::Dev,
+        allow_api_billing: false,
+        ..Default::default()
+    };
+    let api_opts = InvokeOptions {
+        role: DriverRole::Dev,
+        allow_api_billing: true,
+        ..Default::default()
+    };
+
+    let prep_claude =
+        prepare_cli_invocation(&["claude".into(), "-p".into()], true, &quota_opts, false).unwrap();
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    ] {
+        assert!(
+            prep_claude.env_removals.contains(&var.to_string()),
+            "expected {var} in claude env_removals: {:?}",
+            prep_claude.env_removals
+        );
+    }
+    assert!(
+        prepare_cli_invocation(&["claude".into(), "-p".into()], true, &api_opts, false)
+            .unwrap()
+            .env_removals
+            .is_empty()
+    );
+
+    let prep_codex = prepare_cli_invocation(
+        &["codex".into(), "exec".into(), "-".into()],
+        true,
+        &quota_opts,
+        false,
+    )
+    .unwrap();
+    for var in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+        assert!(
+            prep_codex.env_removals.contains(&var.to_string()),
+            "expected {var} in codex env_removals: {:?}",
+            prep_codex.env_removals
+        );
+    }
+
+    let prep_agy = prepare_cli_invocation(
+        &[
+            "agy".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+        ],
+        true,
+        &quota_opts,
+        false,
+    )
+    .unwrap();
+    for var in [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ] {
+        assert!(
+            prep_agy.env_removals.contains(&var.to_string()),
+            "expected {var} in agy env_removals: {:?}",
+            prep_agy.env_removals
+        );
+    }
 }

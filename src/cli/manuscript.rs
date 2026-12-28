@@ -155,6 +155,9 @@ pub(crate) enum ManuscriptAction {
         /// Emit structured JSON output to stdout
         #[arg(long)]
         json: bool,
+        /// Permit metered HTTP API drivers or BYOK CLI billing for this run (overrides Quota-only runner billing policy)
+        #[arg(long)]
+        allow_api_billing: bool,
     },
     /// Run blind per-slot Statement Fidelity audit on a locally modified slot (or `--all-modified`)
     Fidelity(ManuscriptSlotAuditRunArgs),
@@ -288,6 +291,7 @@ struct ManuscriptVerifyCliArgs {
     effort: Option<String>,
     skip_prechecks: bool,
     json: bool,
+    allow_api_billing: bool,
 }
 
 async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<()> {
@@ -300,11 +304,13 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
         effort,
         skip_prechecks,
         json,
+        allow_api_billing,
     } = args;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
     let eff = crate::settings::load_effective_settings(&ws);
+    let allow_api = eff.effective_allow_api_billing(allow_api_billing);
     let drv = resolve_driver_name(driver, eff.default_referee_driver);
     let eff_level = parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
     let (pre, receipt, inv) = verify_manuscript_with_options(
@@ -319,6 +325,7 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
             evidence_lock: None,
             log_tx: None,
             cancel_rx: None,
+            allow_api_billing: allow_api,
         },
     )
     .await?;
@@ -563,6 +570,7 @@ pub(crate) async fn run_manuscript_command(
             effort,
             skip_prechecks,
             json,
+            allow_api_billing,
         } => {
             run_manuscript_verify_action(ManuscriptVerifyCliArgs {
                 cli_root,
@@ -573,6 +581,7 @@ pub(crate) async fn run_manuscript_command(
                 effort,
                 skip_prechecks,
                 json,
+                allow_api_billing,
             })
             .await?;
         }

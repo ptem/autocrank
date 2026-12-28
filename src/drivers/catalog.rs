@@ -368,6 +368,20 @@ async fn probe_cli_catalog(
     if runnable && !probe_blocked {
         match family {
             CliFamily::Agy => {
+                match super::detect_agy_byok_provider() {
+                    Ok(Some((path, provider))) => {
+                        billing_note = Some(format!(
+                            "{} sets modelProvider=\"{provider}\" (BYOK API billing; blocked in Quota-only mode).",
+                            path.display()
+                        ));
+                    }
+                    Err(e) => {
+                        billing_note = Some(format!(
+                            "Could not parse agy settings.json ({e}); blocked in Quota-only mode."
+                        ));
+                    }
+                    Ok(None) => {}
+                }
                 let mut probe_cmd = Command::new(&bin);
                 probe_cmd.arg("models");
                 match run_command_bounded(probe_cmd, None, Some(Duration::from_secs(4)), None).await

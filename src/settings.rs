@@ -17,6 +17,50 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SYNC_AUTO_CHECK_SECS: u64 = 60;
 pub const DEFAULT_MANUSCRIPT_CHAR_CAP: usize = 700_000;
+pub const ALLOW_API_BILLING_ENV: &str = "AUTOCRANK_ALLOW_API_BILLING";
+
+/// Machine-local billing policy for LLM runners (`~/.config/autocrank/settings.toml`
+/// or per-repo `local.toml`, never stored in committed `project.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverBillingMode {
+    /// Use subscription/account quota only (default): strips ambient API keys from
+    /// subscription CLIs, blocks `agy` when `~/.gemini/antigravity-cli/settings.json`
+    /// sets a BYOK `modelProvider`, and blocks metered HTTP API drivers. Local
+    /// unauthenticated endpoints stay allowed.
+    #[default]
+    QuotaOnly,
+    /// Permit metered HTTP API-key drivers and BYOK CLI billing explicitly.
+    AllowApiKey,
+}
+
+impl DriverBillingMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quota_only" | "quota" => Some(Self::QuotaOnly),
+            "allow_api_key" | "api_key" | "allow_api" => Some(Self::AllowApiKey),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaOnly => "quota_only",
+            Self::AllowApiKey => "allow_api_key",
+        }
+    }
+}
+
+pub fn parse_allow_api_billing_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub fn allow_api_billing_env() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    parse_allow_api_billing_env(std::env::var(ALLOW_API_BILLING_ENV).ok().as_deref())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -438,6 +482,10 @@ pub struct LocalSettingsFile {
     /// Maximum sandboxed eval rounds per blind referee pass (`0..=5`, default `3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referee_eval_max_rounds: Option<u8>,
+    /// Machine-local runner billing policy (`quota_only` default vs `allow_api_key`;
+    /// never stored in committed `project.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_billing: Option<DriverBillingMode>,
     /// Machine-local `[sandbox]` policy overrides (never stored in committed `project.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfigFile>,
@@ -485,6 +533,7 @@ impl LocalSettingsFile {
             && self.manuscript_char_cap.is_none()
             && self.referee_eval.is_none()
             && self.referee_eval_max_rounds.is_none()
+            && self.driver_billing.is_none()
             && self
                 .sandbox
                 .as_ref()
@@ -514,10 +563,16 @@ pub struct EffectiveSettings {
     pub manuscript_char_cap: Option<usize>,
     pub referee_eval: RefereeEvalMode,
     pub referee_eval_max_rounds: u8,
+    pub driver_billing: DriverBillingMode,
     pub sandbox: ResolvedSandboxConfig,
 }
 
 impl EffectiveSettings {
+    /// Returns `true` when metered API-key drivers or BYOK CLI billing are explicitly allowed
+    /// via CLI flag, machine-local settings, or `AUTOCRANK_ALLOW_API_BILLING=1`.
+    pub fn effective_allow_api_billing(&self, cli_flag: bool) -> bool {
+        cli_flag || self.driver_billing == DriverBillingMode::AllowApiKey || allow_api_billing_env()
+    }
     /// Resolve the requested referee driver, falling back to `default_referee_driver`
     /// and finally `"claude-code"`.
     pub fn resolve_referee_driver(&self, requested: &str) -> String {
@@ -717,6 +772,7 @@ fn fail_closed_local_settings() -> LocalSettingsFile {
         allow_unattended_workers: Some(false),
         allow_unsandboxed_lab_scripts: Some(false),
         referee_eval: Some(RefereeEvalMode::Off),
+        driver_billing: Some(DriverBillingMode::QuotaOnly),
         sandbox: Some(SandboxConfigFile::fail_closed_sentinel()),
         ..LocalSettingsFile::default()
     }
@@ -890,6 +946,10 @@ pub fn resolve_effective_settings(
         .or(global.referee_eval_max_rounds)
         .unwrap_or(DEFAULT_REFEREE_EVAL_MAX_ROUNDS)
         .min(MAX_REFEREE_EVAL_ROUNDS);
+    let driver_billing = repo
+        .driver_billing
+        .or(global.driver_billing)
+        .unwrap_or(DriverBillingMode::QuotaOnly);
     let sandbox = ResolvedSandboxConfig::resolve(
         global.sandbox.as_ref(),
         global.allow_unsandboxed_lab_scripts,
@@ -916,6 +976,7 @@ pub fn resolve_effective_settings(
         manuscript_char_cap,
         referee_eval,
         referee_eval_max_rounds,
+        driver_billing,
         sandbox,
     }
 }
@@ -1806,5 +1867,50 @@ mod tests {
             ..Default::default()
         };
         assert!(empty_sb.is_empty());
+    }
+
+    #[test]
+    fn driver_billing_settings_precedence_and_fail_closed() {
+        let proj = ProjectConfig::default();
+        let eff_def = resolve_effective_settings(
+            &proj,
+            &LocalSettingsFile::default(),
+            &LocalSettingsFile::default(),
+        );
+        assert_eq!(eff_def.driver_billing, DriverBillingMode::QuotaOnly);
+        assert!(!eff_def.effective_allow_api_billing(false));
+        assert!(eff_def.effective_allow_api_billing(true));
+
+        let global_allow = LocalSettingsFile {
+            driver_billing: Some(DriverBillingMode::AllowApiKey),
+            ..Default::default()
+        };
+        assert!(!global_allow.is_empty());
+        let eff_global =
+            resolve_effective_settings(&proj, &global_allow, &LocalSettingsFile::default());
+        assert_eq!(eff_global.driver_billing, DriverBillingMode::AllowApiKey);
+        assert!(eff_global.effective_allow_api_billing(false));
+
+        let repo_quota = LocalSettingsFile {
+            driver_billing: Some(DriverBillingMode::QuotaOnly),
+            ..Default::default()
+        };
+        let eff_repo = resolve_effective_settings(&proj, &global_allow, &repo_quota);
+        assert_eq!(eff_repo.driver_billing, DriverBillingMode::QuotaOnly);
+        assert!(!eff_repo.effective_allow_api_billing(false));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_toml = dir.path().join("local.toml");
+        fs::write(&bad_toml, "driver_billing = [broken\n").unwrap();
+        let loaded = load_local_settings_file(&bad_toml);
+        assert_eq!(loaded.driver_billing, Some(DriverBillingMode::QuotaOnly));
+        let eff_fail = resolve_effective_settings(&proj, &global_allow, &loaded);
+        assert_eq!(eff_fail.driver_billing, DriverBillingMode::QuotaOnly);
+
+        assert!(parse_allow_api_billing_env(Some("1")));
+        assert!(parse_allow_api_billing_env(Some(" TRUE ")));
+        assert!(parse_allow_api_billing_env(Some("yes")));
+        assert!(!parse_allow_api_billing_env(Some("0")));
+        assert!(!parse_allow_api_billing_env(None));
     }
 }
