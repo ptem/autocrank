@@ -2499,6 +2499,130 @@ fn classify_epistemic_state(
     (state, label, tone, is_clean_green)
 }
 
+/// Inspect a card's pinned `locked_lean_signatures` against its frontmatter checks and receipts.
+/// Returns `(is_broken, current_state_by_pinned_check_id)` where each entry records
+/// `(formal_check_spec_present, current_passing_lean_signature)`.
+pub(crate) fn lean_sig_lock_status(
+    doc: &ClaimDoc,
+    ev: &EvidenceFile,
+) -> (bool, BTreeMap<String, (bool, Option<String>)>) {
+    let mut broken = false;
+    let mut snapshot = BTreeMap::new();
+    for (check_id, pinned_sig) in &ev.locked_lean_signatures {
+        let spec_present = doc
+            .frontmatter
+            .checks
+            .iter()
+            .any(|c| c.id == *check_id && c.kind == CheckKind::FormalProof);
+        let cur_sig = if spec_present {
+            ev.checks
+                .get(check_id)
+                .filter(|rec| rec.kind == CheckKind::FormalProof && rec.passed)
+                .and_then(|rec| rec.lean_signature.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if !spec_present
+            || cur_sig
+                .as_deref()
+                .is_some_and(|cur| cur != pinned_sig.trim())
+        {
+            broken = true;
+        }
+        snapshot.insert(check_id.clone(), (spec_present, cur_sig));
+    }
+    (broken, snapshot)
+}
+
+/// Collect only fresh, valid passing `formal_proof` check Lean theorem signatures for a card
+/// (matching current Merkle hash, check spec, and file+imports hash).
+pub(crate) fn fresh_formal_lean_signatures_for(
+    ws: &Workspace,
+    thread: &str,
+    doc: &ClaimDoc,
+    ev: &EvidenceFile,
+    st: &DerivedClaimState,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(td) = ws.threads.get(thread) else {
+        return out;
+    };
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut dup_ids: BTreeSet<&str> = BTreeSet::new();
+    for ch in &doc.frontmatter.checks {
+        if !seen_ids.insert(ch.id.as_str()) {
+            dup_ids.insert(ch.id.as_str());
+        }
+    }
+    let mut lean_cache = crate::lean::LeanEvalCache::default();
+    let cur_check_hashes = current_check_file_hashes_cached(td, doc, &mut lean_cache);
+    let matches_receipt = |rec_hash: &str| -> bool {
+        rec_hash == st.merkle_hash
+            || st
+                .legacy_merkle_hash
+                .as_deref()
+                .is_some_and(|h| h == rec_hash)
+            || st.extra_legacy_hashes.iter().any(|h| h == rec_hash)
+    };
+    for ch in &doc.frontmatter.checks {
+        if ch.kind != CheckKind::FormalProof || dup_ids.contains(ch.id.as_str()) {
+            continue;
+        }
+        if let Some(rec) = ev.checks.get(&ch.id)
+            && rec.kind == CheckKind::FormalProof
+            && rec.passed
+            && matches_receipt(&rec.claim_hash)
+            && is_check_receipt_valid_for_spec(ch, rec)
+            && cur_check_hashes
+                .get(&ch.id)
+                .filter(|h| h.as_str() != "MISSING_FILE")
+                .map(String::as_str)
+                == Some(rec.file_hash.as_str())
+            && let Some(sig) = rec
+                .lean_signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.insert(ch.id.clone(), sig.to_string());
+        }
+    }
+    out
+}
+
+/// Evaluate `ws` and collect fresh, valid passing `formal_proof` Lean theorem signatures for a card.
+pub(crate) fn fresh_formal_lean_signatures(
+    ws: &Workspace,
+    thread: &str,
+    card_id: &str,
+) -> BTreeMap<String, String> {
+    let Some(td) = ws.threads.get(thread) else {
+        return BTreeMap::new();
+    };
+    let Some(doc) = td.claims.get(card_id) else {
+        return BTreeMap::new();
+    };
+    let Some(ev) = td.evidence.get(card_id) else {
+        return BTreeMap::new();
+    };
+    if !doc
+        .frontmatter
+        .checks
+        .iter()
+        .any(|c| c.kind == CheckKind::FormalProof)
+    {
+        return BTreeMap::new();
+    }
+    let eval = evaluate_workspace(ws);
+    let Some(st) = eval.card(thread, card_id) else {
+        return BTreeMap::new();
+    };
+    fresh_formal_lean_signatures_for(ws, thread, doc, ev, st)
+}
+
 fn derive_card(
     ctx: &DeriveContext<'_>,
     key: &CardKey,
@@ -2550,29 +2674,7 @@ fn derive_card(
     let iface_lock_broken = ev
         .and_then(|e| e.locked_interface_hash.as_deref())
         .is_some_and(|lih| lih != interface_hash);
-    let lean_sig_lock_broken = ev.is_some_and(|e| {
-        e.locked_lean_signatures
-            .iter()
-            .any(|(check_id, pinned_sig)| {
-                let spec_present = claim
-                    .frontmatter
-                    .checks
-                    .iter()
-                    .any(|c| c.id == *check_id && c.kind == CheckKind::FormalProof);
-                if !spec_present {
-                    return true;
-                }
-                e.checks.get(check_id).is_some_and(|rec| {
-                    rec.kind == CheckKind::FormalProof
-                        && rec.passed
-                        && rec
-                            .lean_signature
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|cur| cur != pinned_sig.trim())
-                })
-            })
-    });
+    let lean_sig_lock_broken = ev.is_some_and(|e| lean_sig_lock_status(claim, e).0);
     let lock_break = if stmt_lock_broken {
         LockBreakKind::StatementChanged
     } else if iface_lock_broken {
@@ -6315,6 +6417,202 @@ future_card = "c-extra"
                 .card("t1", "c1")
                 .unwrap()
                 .statement_locked
+        );
+
+        // Stale Lean receipt (statement changed since check ran) must NOT be pinned on lock.
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Locked Lean\"\nkind = \"claim\"\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Main.lean\"\ntarget = \"thm_a\"\n+++\n\n## Statement\nFor all $n$, $n + 0 = n$.\n",
+        )
+        .unwrap();
+        let ws5 = Workspace::load(root).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws5, "t1", "c1", false).unwrap();
+        let ws6 = Workspace::load(root).unwrap();
+        assert!(
+            ws6.threads["t1"].evidence["c1"]
+                .locked_lean_signatures
+                .is_empty(),
+            "stale Lean receipt must not be pinned when locking a modified statement"
+        );
+
+        // Re-record a fresh receipt, lock, remove the check spec from frontmatter -> lock breaks,
+        // and relocking clears the obsolete `locked_lean_signatures` instead of no-oping.
+        let h6 = evaluate_workspace(&ws6)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        ws6.update_evidence_strict("t1", "c1", |ev| {
+            let rec = ev.checks.get_mut("lean1").unwrap();
+            rec.claim_hash = h6.clone();
+            rec.lean_signature = Some("thm_a : ∀ (n : Nat), n + 0 = n".into());
+            Ok(())
+        })
+        .unwrap();
+        let ws7 = Workspace::load(root).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws7, "t1", "c1", false).unwrap();
+        let ws8 = Workspace::load(root).unwrap();
+        assert_eq!(
+            ws8.threads["t1"].evidence["c1"]
+                .locked_lean_signatures
+                .get("lean1")
+                .map(String::as_str),
+            Some("thm_a : ∀ (n : Nat), n + 0 = n")
+        );
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Locked Lean\"\nkind = \"claim\"\n+++\n\n## Statement\nFor all $n$, $n + 0 = n$.\n",
+        )
+        .unwrap();
+        let ws9 = Workspace::load(root).unwrap();
+        assert!(
+            evaluate_workspace(&ws9)
+                .card("t1", "c1")
+                .unwrap()
+                .statement_lock_broken
+        );
+        crate::workspace_ops::lock_card_statement(&ws9, "t1", "c1", false).unwrap();
+        let ws10 = Workspace::load(root).unwrap();
+        assert!(
+            ws10.threads["t1"].evidence["c1"]
+                .locked_lean_signatures
+                .is_empty(),
+            "relocking after removing a pinned formal check must clear locked_lean_signatures"
+        );
+        assert!(
+            !evaluate_workspace(&ws10)
+                .card("t1", "c1")
+                .unwrap()
+                .statement_lock_broken
+        );
+
+        // Additive preservation: adding a second formal check while a pinned check is stale
+        // must NOT evict the existing pinned check on `lock-statement`.
+        fs::write(
+            root.join("threads/t1/formal/Dummy.lean"),
+            "theorem dummy : True := trivial\n",
+        )
+        .unwrap();
+        let dummy_spec = CheckSpec {
+            id: "lean_dummy".into(),
+            kind: CheckKind::FormalProof,
+            path: "formal/Dummy.lean".into(),
+            target: Some("dummy".into()),
+            module: None,
+            fresh_checker: false,
+            runner: None,
+            description: String::new(),
+        };
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Locked Lean\"\nkind = \"claim\"\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Main.lean\"\ntarget = \"thm_a\"\n\n[[checks]]\nid = \"lean_dummy\"\nkind = \"formal_proof\"\npath = \"formal/Dummy.lean\"\ntarget = \"dummy\"\n+++\n\n## Statement\nFor all $n$, $n + 0 = n$.\n",
+        )
+        .unwrap();
+        let ws11 = Workspace::load(root).unwrap();
+        let h11 = evaluate_workspace(&ws11)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let dummy_sha =
+            crate::lean::compute_check_file_hash(root, &root.join("threads/t1"), &dummy_spec)
+                .unwrap();
+        ws11.update_evidence_strict("t1", "c1", |ev| {
+            ev.locked_lean_signatures
+                .insert("lean1".into(), "thm_a : ∀ (n : Nat), n + 0 = n".into());
+            // `lean1` is stale (`claim_hash` differs), while `lean_dummy` is fresh.
+            ev.checks.insert(
+                "lean_dummy".into(),
+                CheckReceipt {
+                    check_id: "lean_dummy".into(),
+                    kind: CheckKind::FormalProof,
+                    claim_hash: h11.clone(),
+                    file_hash: dummy_sha.clone(),
+                    passed: true,
+                    exit_code: 0,
+                    duration_ms: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    lean_axioms: Some(vec![]),
+                    lean_signature: Some("dummy : True".into()),
+                    ran_at: Utc::now(),
+                    lean_import_hashes: BTreeMap::new(),
+                    spec_hash: Some(dummy_spec.spec_hash()),
+                    failure_kind: None,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let ws12 = Workspace::load(root).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws12, "t1", "c1", false).unwrap();
+        let ws13 = Workspace::load(root).unwrap();
+        let pinned_after = &ws13.threads["t1"].evidence["c1"].locked_lean_signatures;
+        assert_eq!(
+            pinned_after.get("lean1").map(String::as_str),
+            Some("thm_a : ∀ (n : Nat), n + 0 = n"),
+            "lock-statement must never evict an existing unbroken pinned Lean check"
+        );
+        assert_eq!(
+            pinned_after.get("lean_dummy").map(String::as_str),
+            Some("dummy : True"),
+            "lock-statement should additively backfill new fresh formal checks"
+        );
+
+        // Broken Lean lock whose receipt subsequently became stale: relocking must NOT no-op.
+        ws13.update_evidence_strict("t1", "c1", |ev| {
+            let rec = ev.checks.get_mut("lean1").unwrap();
+            rec.claim_hash = "stale-hash".into();
+            rec.lean_signature = Some("thm_a : True".into());
+            Ok(())
+        })
+        .unwrap();
+        let ws14 = Workspace::load(root).unwrap();
+        assert!(
+            evaluate_workspace(&ws14)
+                .card("t1", "c1")
+                .unwrap()
+                .statement_lock_broken
+        );
+        crate::workspace_ops::lock_card_statement(&ws14, "t1", "c1", false).unwrap();
+        let ws15 = Workspace::load(root).unwrap();
+        assert!(
+            !evaluate_workspace(&ws15)
+                .card("t1", "c1")
+                .unwrap()
+                .statement_lock_broken,
+            "explicit relock of a broken Lean lock with a stale receipt must clear the broken lock"
+        );
+    }
+
+    #[test]
+    fn signoff_queue_detects_recorded_source_erratum() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "erratum-signoff", "t1", VerificationMode::Informal).unwrap();
+        fs::create_dir_all(root.join("library/excerpts/s1")).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "schema_version = 1\n\n[sources.s1]\nkind = \"paper\"\ncitation = \"Author (2025)\"\nprovenance = \"manual\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/s1/thm.md"),
+            "+++\ntitle = \"Thm\"\nlocator = \"Thm 1\"\nstatus = \"verified\"\nerratum = \"sign typo\"\n+++\n\n## Statement\n$x = y$.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Uses Erratum\"\nkind = \"claim\"\nsources = [\"s1#thm\"]\n+++\n\n## Statement\nBy s1#thm.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let q = crate::frontier::compute_signoff_queue_for(&ws, &eval, Some("t1"), None);
+        assert_eq!(q.len(), 1);
+        assert!(
+            q[0].has_erratum,
+            "expected SignoffItem.has_erratum=true for erratum source taint"
         );
     }
 }

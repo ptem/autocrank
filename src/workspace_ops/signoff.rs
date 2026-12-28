@@ -166,7 +166,8 @@ pub fn record_human_signoff(
             && ev.locked_lean_signatures.is_empty()
             && let Some(doc) = doc_ref
         {
-            ev.locked_lean_signatures = crate::workspace::current_formal_lean_signatures(ev, doc);
+            ev.locked_lean_signatures =
+                crate::merkle::fresh_formal_lean_signatures_for(ws, thread, doc, ev, st);
         }
         ev.human_signoff = Some(HumanSignoff {
             claim_hash: st.merkle_hash.clone(),

@@ -30,7 +30,12 @@ pub fn lock_card_statement(
 ) -> anyhow::Result<Option<String>> {
     let iface_hash =
         (!unlock).then(|| crate::merkle::compute_card_interface_hash(ws, thread, card_id));
+    let fresh_lean = if unlock {
+        std::collections::BTreeMap::new()
+    } else {
+        crate::merkle::fresh_formal_lean_signatures(ws, thread, card_id)
+    };
     crate::workspace::lock_card_statement_with_interface(
-        ws, thread, card_id, unlock, iface_hash, None,
+        ws, thread, card_id, unlock, iface_hash, fresh_lean, None,
     )
 }

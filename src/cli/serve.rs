@@ -150,32 +150,47 @@ fn server_registry_candidates() -> Vec<PathBuf> {
     cands
 }
 
-fn dir_has_server_entries(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
+fn is_owned_non_symlink_dir(dir: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(dir) else {
         return false;
     };
-    rd.flatten()
-        .any(|ent| ent.path().extension().and_then(|e| e.to_str()) == Some("json"))
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = current_unix_uid()
+            && md.uid() != uid
+        {
+            return false;
+        }
+    }
+    true
 }
 
-pub(crate) fn server_registry_dir() -> PathBuf {
-    let cands = server_registry_candidates();
-    if let Some(found) = cands.iter().find(|d| {
-        fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-            && dir_has_server_entries(d)
-    }) {
-        return found.clone();
+/// Scan all valid candidate registry directories for live servers (so read-only `$HOME` fallbacks
+/// are always discovered by `serve status`, `serve stop`, and `serve restart`).
+fn list_live_servers_across_dirs(dirs: &[PathBuf]) -> (Vec<(PathBuf, ServerEntry)>, usize) {
+    let mut live: Vec<(PathBuf, ServerEntry)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(u16, u32, String)> =
+        std::collections::BTreeSet::new();
+    let mut pruned = 0usize;
+    for dir in dirs {
+        if !is_owned_non_symlink_dir(dir) {
+            continue;
+        }
+        let (dir_live, dir_pruned) = list_live_servers_in(dir);
+        pruned += dir_pruned;
+        for entry in dir_live {
+            let key = (entry.port, entry.pid, entry.instance_id.clone());
+            if seen.insert(key) {
+                live.push((dir.clone(), entry));
+            }
+        }
     }
-    if let Some(found) = cands
-        .iter()
-        .find(|d| fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()))
-    {
-        return found.clone();
-    }
-    cands
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| std::env::temp_dir().join("autocrank-servers"))
+    live.sort_by_key(|(_, e)| e.port);
+    (live, pruned)
 }
 
 fn ensure_writable_private_dir(dir: &Path) -> Result<()> {
@@ -473,8 +488,9 @@ pub(crate) fn list_live_servers_in(state_dir: &Path) -> (Vec<ServerEntry>, usize
         match read_entry(&p) {
             Some(rec) if is_live_server_entry(&rec) => live.push(rec),
             _ => {
-                let _ = fs::remove_file(&p);
-                pruned += 1;
+                if fs::remove_file(&p).is_ok() {
+                    pruned += 1;
+                }
             }
         }
     }
@@ -483,8 +499,12 @@ pub(crate) fn list_live_servers_in(state_dir: &Path) -> (Vec<ServerEntry>, usize
 }
 
 pub(crate) fn list_live_servers() -> Vec<ServerEntry> {
-    let dir = server_registry_dir();
-    list_live_servers_in(&dir).0
+    let cands = server_registry_candidates();
+    list_live_servers_across_dirs(&cands)
+        .0
+        .into_iter()
+        .map(|(_, e)| e)
+        .collect()
 }
 
 async fn stop_server_entry(state_dir: &Path, entry: &ServerEntry) -> Result<bool> {
@@ -540,6 +560,28 @@ async fn bind_tcp_listener(host: &str, port: u16) -> std::io::Result<tokio::net:
     }
 }
 
+fn find_live_server_on_port(state_dir: &Path, port: u16) -> Option<(PathBuf, ServerEntry)> {
+    let mut dirs = vec![state_dir.to_path_buf()];
+    for cand in server_registry_candidates() {
+        if !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    }
+    for dir in dirs {
+        if !is_owned_non_symlink_dir(&dir) {
+            continue;
+        }
+        let p = entry_file_path(&dir, port);
+        if let Some(entry) = read_entry(&p) {
+            if is_live_server_entry(&entry) {
+                return Some((dir, entry));
+            }
+            let _ = fs::remove_file(&p);
+        }
+    }
+    None
+}
+
 async fn bind_with_replace_wait(
     state_dir: &Path,
     host: &str,
@@ -547,19 +589,14 @@ async fn bind_with_replace_wait(
     replace: bool,
 ) -> Result<tokio::net::TcpListener> {
     if replace && port != 0 {
-        let existing_path = entry_file_path(state_dir, port);
-        if let Some(entry) = read_entry(&existing_path) {
-            if is_live_server_entry(&entry) {
-                println!(
-                    "Stopping existing autocrank server on port {} (PID {}, workspace {})...",
-                    entry.port,
-                    entry.pid,
-                    entry.workspace.display()
-                );
-                let _ = stop_server_entry(state_dir, &entry).await?;
-            } else {
-                let _ = fs::remove_file(&existing_path);
-            }
+        if let Some((entry_dir, entry)) = find_live_server_on_port(state_dir, port) {
+            println!(
+                "Stopping existing autocrank server on port {} (PID {}, workspace {})...",
+                entry.port,
+                entry.pid,
+                entry.workspace.display()
+            );
+            let _ = stop_server_entry(&entry_dir, &entry).await?;
         }
         // Retry briefly for OS socket release after stopping the old process.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -594,9 +631,7 @@ pub(crate) fn format_addr_in_use_error(
     tried_replace: bool,
 ) -> anyhow::Error {
     let alt_port = if port == u16::MAX { 8766 } else { port + 1 };
-    if let Some(entry) = read_entry(&entry_file_path(state_dir, port))
-        && is_live_server_entry(&entry)
-    {
+    if let Some((_, entry)) = find_live_server_on_port(state_dir, port) {
         return anyhow!(
             "port {port} is already in use by an autocrank server (PID {}, workspace `{}`)\n\
              Try one of:\n\
@@ -804,8 +839,9 @@ fn print_background_started(verb: &str, entry: &ServerEntry) {
     );
 }
 
-fn run_serve_status(state_dir: &Path, json: bool) -> Result<()> {
-    let (live, pruned) = list_live_servers_in(state_dir);
+fn run_serve_status(cands: &[PathBuf], json: bool) -> Result<()> {
+    let (live_pairs, pruned) = list_live_servers_across_dirs(cands);
+    let live: Vec<ServerEntry> = live_pairs.into_iter().map(|(_, e)| e).collect();
     if json {
         println!("{}", serde_json::to_string_pretty(&live)?);
         return Ok(());
@@ -840,18 +876,18 @@ fn run_serve_status(state_dir: &Path, json: bool) -> Result<()> {
 
 async fn run_serve_stop(
     cli_root: Option<PathBuf>,
-    state_dir: &Path,
+    cands: &[PathBuf],
     port: Option<u16>,
     all: bool,
 ) -> Result<()> {
-    let (live, _) = list_live_servers_in(state_dir);
+    let (live_pairs, _) = list_live_servers_across_dirs(cands);
     if all {
-        if live.is_empty() {
+        if live_pairs.is_empty() {
             println!("No running autocrank servers found.");
             return Ok(());
         }
-        for e in &live {
-            if stop_server_entry(state_dir, e).await? {
+        for (entry_dir, e) in &live_pairs {
+            if stop_server_entry(entry_dir, e).await? {
                 println!(
                     "Stopped autocrank server on port {} (PID {}, workspace {}).",
                     e.port,
@@ -863,6 +899,7 @@ async fn run_serve_stop(
         return Ok(());
     }
 
+    let live: Vec<ServerEntry> = live_pairs.iter().map(|(_, e)| e.clone()).collect();
     let Some(target) = resolve_target_server(&live, port, cli_root, "stop")? else {
         if let Some(p) = port {
             println!("No running autocrank server tracked on port {p}.");
@@ -871,7 +908,14 @@ async fn run_serve_stop(
         }
         return Ok(());
     };
-    if stop_server_entry(state_dir, &target).await? {
+    let entry_dir = live_pairs
+        .iter()
+        .find(|(_, e)| {
+            e.port == target.port && e.pid == target.pid && e.instance_id == target.instance_id
+        })
+        .map(|(d, _)| d.as_path())
+        .unwrap_or_else(|| cands[0].as_path());
+    if stop_server_entry(entry_dir, &target).await? {
         println!(
             "Stopped autocrank server on port {} (PID {}, workspace {}).",
             target.port,
@@ -886,10 +930,11 @@ async fn run_serve_stop(
 
 async fn run_serve_restart(
     cli_root: Option<PathBuf>,
-    state_dir: &Path,
+    cands: &[PathBuf],
     port: Option<u16>,
 ) -> Result<()> {
-    let (live, _) = list_live_servers_in(state_dir);
+    let (live_pairs, _) = list_live_servers_across_dirs(cands);
+    let live: Vec<ServerEntry> = live_pairs.iter().map(|(_, e)| e.clone()).collect();
     let Some(target) = resolve_target_server(&live, port, cli_root, "restart")? else {
         if let Some(p) = port {
             bail!(
@@ -900,6 +945,13 @@ async fn run_serve_restart(
             "no running autocrank server found (start one with `autocrank serve` or `autocrank serve --background`)"
         );
     };
+    let entry_dir = live_pairs
+        .iter()
+        .find(|(_, e)| {
+            e.port == target.port && e.pid == target.pid && e.instance_id == target.instance_id
+        })
+        .map(|(d, _)| d.as_path())
+        .unwrap_or_else(|| cands[0].as_path());
 
     println!(
         "Stopping autocrank server on port {} (PID {}, workspace {})...",
@@ -907,10 +959,11 @@ async fn run_serve_restart(
         target.pid,
         target.workspace.display()
     );
-    let _ = stop_server_entry(state_dir, &target).await?;
+    let _ = stop_server_entry(entry_dir, &target).await?;
 
+    let writable_dir = resolve_writable_server_registry_dir()?;
     let restarted = spawn_background_server(BackgroundSpawnSpec {
-        state_dir,
+        state_dir: &writable_dir,
         workspace: &target.workspace,
         host: &target.host,
         port: target.port,
@@ -925,13 +978,11 @@ async fn run_serve_restart(
 
 pub(crate) async fn run_serve_command(cli_root: Option<PathBuf>, args: ServeCliArgs) -> Result<()> {
     if let Some(action) = args.action {
-        let state_dir = server_registry_dir();
+        let cands = server_registry_candidates();
         return match action {
-            ServeAction::Status { json } => run_serve_status(&state_dir, json),
-            ServeAction::Stop { port, all } => {
-                run_serve_stop(cli_root, &state_dir, port, all).await
-            }
-            ServeAction::Restart { port } => run_serve_restart(cli_root, &state_dir, port).await,
+            ServeAction::Status { json } => run_serve_status(&cands, json),
+            ServeAction::Stop { port, all } => run_serve_stop(cli_root, &cands, port, all).await,
+            ServeAction::Restart { port } => run_serve_restart(cli_root, &cands, port).await,
         };
     }
 

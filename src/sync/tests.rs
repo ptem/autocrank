@@ -3610,3 +3610,130 @@ fn sync_card_move_r100_slug_reuse_and_both_renamed_reuse_preserve_fresh_evidence
         }
     });
 }
+
+#[test]
+fn sync_tolerates_remote_lean_only_broken_lock_and_blocks_new_local_lean_break() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+        let opts = SyncOptions {
+            pull_default_into_branch: false,
+            skip_source_fetch: true,
+            ..Default::default()
+        };
+
+        // Alice creates a formal card with a passing Lean receipt and locks it.
+        fs::create_dir_all(alice.join("threads/main/formal")).unwrap();
+        fs::write(
+            alice.join("threads/main/formal/Main.lean"),
+            "theorem thm_a : ∀ n : Nat, n = n := fun _ => rfl\n",
+        )
+        .unwrap();
+        let spec = crate::model::CheckSpec {
+            id: "lean1".into(),
+            kind: crate::model::CheckKind::FormalProof,
+            path: "formal/Main.lean".into(),
+            target: Some("thm_a".into()),
+            module: None,
+            fresh_checker: false,
+            runner: None,
+            description: String::new(),
+        };
+        fs::write(
+            alice.join("threads/main/cards/c1.md"),
+            "+++\ntitle = \"Locked Lean\"\nkind = \"claim\"\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Main.lean\"\ntarget = \"thm_a\"\n+++\n\n## Statement\nFor all $n$, $n = n$.\n",
+        )
+        .unwrap();
+        let ws_a0 = Workspace::load(&alice).unwrap();
+        let h0 = evaluate_workspace(&ws_a0)
+            .card("main", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let fsha = crate::lean::compute_check_file_hash(
+            &alice,
+            &alice.join("threads/main"),
+            &spec,
+        )
+        .unwrap();
+        ws_a0
+            .save_evidence(
+                "main",
+                "c1",
+                &crate::model::EvidenceFile {
+                    checks: std::collections::BTreeMap::from([(
+                        "lean1".into(),
+                        crate::model::CheckReceipt {
+                            check_id: "lean1".into(),
+                            kind: crate::model::CheckKind::FormalProof,
+                            claim_hash: h0,
+                            file_hash: fsha,
+                            passed: true,
+                            exit_code: 0,
+                            duration_ms: 1,
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                            lean_axioms: Some(vec![]),
+                            lean_signature: Some("thm_a : ∀ (n : Nat), n = n".into()),
+                            ran_at: chrono::Utc::now(),
+                            lean_import_hashes: std::collections::BTreeMap::new(),
+                            spec_hash: Some(spec.spec_hash()),
+                            failure_kind: None,
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ws_a1 = Workspace::load(&alice).unwrap();
+        lock_card_statement(&ws_a1, "main", "c1", false).unwrap();
+        assert!(matches!(
+            run_sync(&alice, &opts).await.unwrap(),
+            SyncOutcome::Synced { pushed: true, .. }
+        ));
+        assert!(matches!(
+            run_sync(&bob, &opts).await.unwrap(),
+            SyncOutcome::Synced { .. }
+        ));
+
+        // Alice weakens the Lean signature (statement + interface untouched) and pushes with --allow-broken-lock.
+        let ws_a2 = Workspace::load(&alice).unwrap();
+        ws_a2
+            .update_evidence_strict("main", "c1", |ev| {
+                ev.checks.get_mut("lean1").unwrap().lean_signature = Some("thm_a : True".into());
+                Ok(())
+            })
+            .unwrap();
+        let allow_opts = SyncOptions {
+            allow_broken_lock: true,
+            ..opts.clone()
+        };
+        assert!(matches!(
+            run_sync(&alice, &allow_opts).await.unwrap(),
+            SyncOutcome::Synced { pushed: true, .. }
+        ));
+
+        // Bob edits an unrelated card and runs `sync` WITHOUT --allow-broken-lock: must succeed.
+        write_test_card_md(&bob, "main", "unrelated", "Unrelated", "Stmt.", "Proof.");
+        assert!(
+            matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ),
+            "remote Lean-only broken lock must not virally block unrelated collaborator sync"
+        );
+
+        // Bob now weakens the Lean signature locally to something new: must be blocked without --allow-broken-lock.
+        let ws_b = Workspace::load(&bob).unwrap();
+        ws_b.update_evidence_strict("main", "c1", |ev| {
+            ev.checks.get_mut("lean1").unwrap().lean_signature = Some("thm_a : 1 = 1".into());
+            Ok(())
+        })
+        .unwrap();
+        let err = run_sync(&bob, &opts).await.unwrap_err().to_string();
+        assert!(
+            err.contains("statement lock broken") || err.contains("--allow-broken-lock"),
+            "new local Lean signature weakening must be blocked, got: {err}"
+        );
+    });
+}

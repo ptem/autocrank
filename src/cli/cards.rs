@@ -580,7 +580,10 @@ pub(crate) fn run_lock_statement_command(
             .as_ref()
             .and_then(|ev| ev.locked_interface_hash.as_deref())
             .is_some_and(|old| old != cur_ih);
-        if stmt_broken || iface_broken {
+        let lean_broken = existing_ev
+            .as_ref()
+            .is_some_and(|ev| crate::merkle::lean_sig_lock_status(doc, ev).0);
+        if stmt_broken || iface_broken || lean_broken {
             crate::cli::require_human_tty("lock-statement (re-lock modified statement)")?;
         }
     }

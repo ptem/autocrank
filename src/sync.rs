@@ -395,10 +395,13 @@ fn collect_broken_locks(eval: &WorkspaceEvaluation) -> BTreeSet<String> {
     out
 }
 
+pub(crate) type LeanSigSnapshot = BTreeMap<String, (bool, Option<String>)>;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BrokenLockFingerprint {
     pub statement_hash: String,
     pub interface_hash: Option<String>,
+    pub lean_signatures: LeanSigSnapshot,
 }
 
 pub(crate) type RemoteBrokenLocks = BTreeMap<String, BTreeSet<BrokenLockFingerprint>>;
@@ -481,9 +484,13 @@ pub(crate) fn check_structural_gate(
                     let local_ih = ev
                         .and_then(|e| e.locked_interface_hash.as_ref())
                         .map(|_| crate::merkle::compute_card_interface_hash(&ws, ts, cid));
+                    let local_lean = ev
+                        .map(|e| crate::merkle::lean_sig_lock_status(doc, e).1)
+                        .unwrap_or_default();
                     fps.contains(&BrokenLockFingerprint {
                         statement_hash: local_sh,
                         interface_hash: local_ih,
+                        lean_signatures: local_lean,
                     })
                 });
                 if !matches_remote {
@@ -738,7 +745,14 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> RemoteBrokenLocks {
     let computed = tokio::task::spawn_blocking(move || {
         let mut out = RemoteBrokenLocks::new();
         let mut reader = crate::git::GitBatchReader::new(&root_buf);
-        let mut iface_checks: Vec<(String, String, String, Option<String>)> = Vec::new();
+        struct RemoteIfaceLockCheck {
+            thread: String,
+            card: String,
+            cur_sh: String,
+            want_ih_opt: Option<String>,
+            cur_lean: LeanSigSnapshot,
+        }
+        let mut iface_checks: Vec<RemoteIfaceLockCheck> = Vec::new();
         for (ev_path, thread, card) in targets {
             let Some(ev_raw) = reader.read_repo_blob_utf8(&ref_str, &ev_path) else {
                 continue;
@@ -767,44 +781,50 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> RemoteBrokenLocks {
                 .locked_statement_hash
                 .as_ref()
                 .is_some_and(|locked_hash| cur_sh != *locked_hash);
+            let (lean_broken, cur_lean) = crate::merkle::lean_sig_lock_status(&doc, &ev);
             if ev.locked_interface_hash.is_some() {
-                iface_checks.push((
+                iface_checks.push(RemoteIfaceLockCheck {
                     thread,
                     card,
                     cur_sh,
-                    if stmt_broken {
+                    want_ih_opt: if stmt_broken || lean_broken {
                         None
                     } else {
                         ev.locked_interface_hash
                     },
-                ));
-            } else if stmt_broken {
+                    cur_lean,
+                });
+            } else if stmt_broken || lean_broken {
                 out.entry(format!("{thread}/{card}"))
                     .or_default()
                     .insert(BrokenLockFingerprint {
                         statement_hash: cur_sh,
                         interface_hash: None,
+                        lean_signatures: cur_lean,
                     });
             }
         }
         if !iface_checks.is_empty() {
             let seeds: Vec<(String, String)> = iface_checks
                 .iter()
-                .map(|(t, c, _, _)| (t.clone(), c.clone()))
+                .map(|c| (c.thread.clone(), c.card.clone()))
                 .collect();
             let remote_ws = load_remote_interface_workspace(&mut reader, &ref_str, &seeds);
-            for (thread, card, cur_sh, want_ih_opt) in iface_checks {
-                let cur_ih = crate::merkle::compute_card_interface_hash(&remote_ws, &thread, &card);
-                let is_broken = want_ih_opt
+            for c in iface_checks {
+                let cur_ih =
+                    crate::merkle::compute_card_interface_hash(&remote_ws, &c.thread, &c.card);
+                let is_broken = c
+                    .want_ih_opt
                     .as_deref()
                     .is_none_or(|want_ih| cur_ih != want_ih);
                 if is_broken {
-                    out.entry(format!("{thread}/{card}")).or_default().insert(
-                        BrokenLockFingerprint {
-                            statement_hash: cur_sh,
+                    out.entry(format!("{}/{}", c.thread, c.card))
+                        .or_default()
+                        .insert(BrokenLockFingerprint {
+                            statement_hash: c.cur_sh,
                             interface_hash: Some(cur_ih),
-                        },
-                    );
+                            lean_signatures: c.cur_lean,
+                        });
                 }
             }
         }

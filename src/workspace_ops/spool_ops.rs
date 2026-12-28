@@ -1301,15 +1301,16 @@ fn adopt_and_wire_spool_symbols(
                     if local_tex.is_empty() { local_def } else { local_tex },
                     if sym.tex.trim().is_empty() { sym.definition.trim() } else { sym.tex.trim() },
                 ));
+            } else {
+                let _ = update_claim_link(
+                    &ws.root,
+                    thread,
+                    slug,
+                    CardLinkField::Conventions,
+                    &sym.stem,
+                    true,
+                );
             }
-            let _ = update_claim_link(
-                &ws.root,
-                thread,
-                slug,
-                CardLinkField::Conventions,
-                &sym.stem,
-                true,
-            );
             continue;
         }
         if adopt_spool_symbol(&ws.root, Some(thread), mount, &sym.stem, None).is_ok() {

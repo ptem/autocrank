@@ -2035,31 +2035,6 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     Ok(RemoveConventionOutcome { reverted_override })
 }
 
-/// Collect passing `formal_proof` check Lean theorem signatures for a card.
-pub(crate) fn current_formal_lean_signatures(
-    ev: &EvidenceFile,
-    doc: &ClaimDoc,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for spec in &doc.frontmatter.checks {
-        if spec.kind != CheckKind::FormalProof {
-            continue;
-        }
-        if let Some(rec) = ev.checks.get(&spec.id)
-            && rec.kind == CheckKind::FormalProof
-            && rec.passed
-            && let Some(sig) = rec
-                .lean_signature
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            out.insert(spec.id.clone(), sig.to_string());
-        }
-    }
-    out
-}
-
 /// Apply a statement lock/unlock transition to `ev` in memory without touching disk.
 /// Returns `(changed, resulting_locked_statement_hash)`.
 pub(crate) fn apply_card_statement_lock_to_evidence(
@@ -2067,6 +2042,7 @@ pub(crate) fn apply_card_statement_lock_to_evidence(
     doc: &ClaimDoc,
     unlock: bool,
     interface_hash: Option<String>,
+    fresh_lean_signatures: BTreeMap<String, String>,
     resolve_git_sha: impl FnOnce() -> Option<String>,
 ) -> (bool, Option<String>) {
     let cur_sh =
@@ -2091,32 +2067,63 @@ pub(crate) fn apply_card_statement_lock_to_evidence(
         });
         (true, None)
     } else {
-        let cur_lean = current_formal_lean_signatures(ev, doc);
-        let sh_same = ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str());
-        let ih_same = ev.locked_interface_hash == interface_hash;
-        let lean_same = cur_lean.is_empty() || ev.locked_lean_signatures == cur_lean;
-        if sh_same && ih_same && lean_same {
-            return (false, Some(cur_sh));
-        }
-        // Pure backfill on an untouched locked statement: populate `locked_interface_hash` and/or
-        // `locked_lean_signatures` without appending a spurious `StatementAction::Relock`.
-        let pure_ih_backfill = ev.locked_interface_hash.is_none() && interface_hash.is_some();
-        let pure_lean_backfill = ev.locked_lean_signatures.is_empty() && !cur_lean.is_empty();
-        if sh_same && (ih_same || pure_ih_backfill) && (lean_same || pure_lean_backfill) {
+        let had_any_lock = ev.locked_statement_hash.is_some()
+            || ev.locked_interface_hash.is_some()
+            || !ev.locked_lean_signatures.is_empty();
+        let stmt_broken = ev
+            .locked_statement_hash
+            .as_deref()
+            .is_some_and(|old| old != cur_sh.as_str());
+        let iface_broken =
+            ev.locked_interface_hash.is_some() && ev.locked_interface_hash != interface_hash;
+        let lean_broken = ev.locked_lean_signatures.iter().any(|(cid, pinned)| {
+            let spec_present = doc
+                .frontmatter
+                .checks
+                .iter()
+                .any(|c| c.id == *cid && c.kind == CheckKind::FormalProof);
+            if !spec_present {
+                return true;
+            }
+            ev.checks.get(cid).is_some_and(|rec| {
+                rec.kind == CheckKind::FormalProof
+                    && rec.passed
+                    && rec
+                        .lean_signature
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|cur| cur != pinned.trim())
+            })
+        });
+
+        // Unbroken existing lock: strictly additive backfill only (never evict or overwrite
+        // existing pinned Lean signatures when a check is temporarily stale or failing).
+        if ev.locked_statement_hash.is_some() && !stmt_broken && !iface_broken && !lean_broken {
+            let pure_ih_backfill = ev.locked_interface_hash.is_none() && interface_hash.is_some();
+            let mut merged_lean = ev.locked_lean_signatures.clone();
+            for (cid, sig) in &fresh_lean_signatures {
+                merged_lean
+                    .entry(cid.clone())
+                    .or_insert_with(|| sig.clone());
+            }
+            let pure_lean_backfill = merged_lean != ev.locked_lean_signatures;
+            if !pure_ih_backfill && !pure_lean_backfill {
+                return (false, Some(cur_sh));
+            }
             if pure_ih_backfill {
                 ev.locked_interface_hash = interface_hash;
             }
             if pure_lean_backfill {
-                ev.locked_lean_signatures = cur_lean;
+                ev.locked_lean_signatures = merged_lean;
             }
             return (true, Some(cur_sh));
         }
-        let had_any_lock = ev.locked_statement_hash.is_some()
-            || ev.locked_interface_hash.is_some()
-            || !ev.locked_lean_signatures.is_empty();
+
+        // Initial lock OR explicit human relock of a broken statement/interface/Lean lock:
+        // replace the full lock tuple with the current state and record Lock / Relock history.
         let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
         ev.locked_interface_hash = interface_hash;
-        ev.locked_lean_signatures = cur_lean;
+        ev.locked_lean_signatures = fresh_lean_signatures;
         let action = if had_any_lock {
             StatementAction::Relock
         } else {
@@ -2145,6 +2152,7 @@ pub fn lock_card_statement_with_interface(
     card_id: &str,
     unlock: bool,
     interface_hash: Option<String>,
+    fresh_lean_signatures: BTreeMap<String, String>,
     precomputed_git_sha: Option<Option<String>>,
 ) -> Result<Option<String>> {
     let td = ws
@@ -2166,6 +2174,7 @@ pub fn lock_card_statement_with_interface(
             doc,
             unlock,
             interface_hash.clone(),
+            fresh_lean_signatures.clone(),
             resolve_git_sha,
         ))
     })

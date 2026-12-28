@@ -397,26 +397,116 @@ struct SourceIndexBuildCtx<'a> {
     source_dependents: &'a BTreeMap<String, (usize, usize, bool)>,
 }
 
+fn format_file_meta_stamp(md: &std::fs::Metadata) -> String {
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{mtime}:{}:{}:{}",
+            md.len(),
+            md.ino(),
+            md.ctime(),
+            md.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{mtime}", md.len())
+    }
+}
+
+fn file_meta_stamp(path: &std::path::Path) -> String {
+    let Ok(md) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    format_file_meta_stamp(&md)
+}
+
+fn dir_tex_files_stamp(dir: &std::path::Path) -> String {
+    fn walk(cur: &std::path::Path, base: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = ent.path();
+            if ft.is_dir() {
+                walk(&p, base, depth + 1, out);
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+                && let Ok(md) = std::fs::symlink_metadata(&p)
+                && !md.file_type().is_symlink()
+                && md.is_file()
+            {
+                let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy();
+                out.push(format!("{rel}={}", format_file_meta_stamp(&md)));
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    walk(dir, dir, 0, &mut parts);
+    parts.sort();
+    parts.join("|")
+}
+
 fn build_source_index_item(
     ctx: &SourceIndexBuildCtx<'_>,
     sid: &str,
     src: &LibrarySource,
-) -> (SourceIndexItem, Vec<String>) {
+) -> (SourceIndexItem, Vec<String>, String) {
     let ws = ctx.ws;
     let maps = ctx.maps;
     let ms_cites = ctx.ms_cites;
     let source_dependents = ctx.source_dependents;
     let meta = parse_source_meta(sid, src);
-    let has_pdf = resolve_local_pdf_blob(&ws.root, sid, src).is_ok();
+    let pdf_path = resolve_local_pdf_blob(&ws.root, sid, src).ok();
+    let has_pdf = pdf_path.is_some();
     let expects_pdf = src.expects_pdf_blob();
     let can_hydrate_remote =
         !has_pdf && (src.arxiv_id.is_some() || src.downloadable_pdf_url().is_some());
-    let has_tex = src
+    let tex_path = src
         .tex_dir
-        .as_ref()
-        .is_some_and(|d| ws.root.join("library").join(d).is_dir());
+        .as_deref()
+        .and_then(|rel| crate::library::validate_library_tex_dir(rel).ok())
+        .and_then(|(tex_root_name, tex_sub)| {
+            crate::fsutil::safe_join_strict_child_anchored(
+                &ws.root,
+                &format!("library/{tex_root_name}"),
+                &tex_sub,
+            )
+            .ok()
+        })
+        .filter(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        });
+    let has_tex = tex_path.is_some();
     let transcript_loaded = resolve_source_transcript_on_disk(ws, sid, src);
     let has_transcript = transcript_loaded.is_some();
+    let transcript_hash = transcript_loaded
+        .as_ref()
+        .map(|(_, text)| crate::merkle::sha256_bytes(text.as_bytes()))
+        .unwrap_or_default();
+    let pdf_stamp = pdf_path.as_deref().map(file_meta_stamp).unwrap_or_default();
+    let tex_stamp = tex_path
+        .as_deref()
+        .map(dir_tex_files_stamp)
+        .unwrap_or_default();
+    let detail_stamp = format!("tr={transcript_hash}|pdf={pdf_stamp}|tex={tex_stamp}");
     let transcript_pages = match (&src.transcript, transcript_loaded.as_ref()) {
         (Some(_), Some((_, text))) => crate::library::parse_transcript_page_coverage(text),
         _ => Vec::new(),
@@ -614,6 +704,7 @@ fn build_source_index_item(
             excerpts,
         },
         surnames,
+        detail_stamp,
     )
 }
 
@@ -713,6 +804,7 @@ fn build_library_snapshot_inner(
 
     let mut sources = Vec::with_capacity(ws.library.index.sources.len());
     let mut surnames_per_source = Vec::with_capacity(ws.library.index.sources.len());
+    let mut detail_stamps_per_source = Vec::with_capacity(ws.library.index.sources.len());
     let src_ctx = SourceIndexBuildCtx {
         ws,
         active_thread: &active_thread.slug,
@@ -721,9 +813,10 @@ fn build_library_snapshot_inner(
         source_dependents: &source_dependents,
     };
     for (sid, src) in &ws.library.index.sources {
-        let (item, surnames) = build_source_index_item(&src_ctx, sid, src);
+        let (item, surnames, detail_stamp) = build_source_index_item(&src_ctx, sid, src);
         sources.push(item);
         surnames_per_source.push(surnames);
+        detail_stamps_per_source.push(detail_stamp);
     }
     let ref_inputs: Vec<(&str, &str, &[String])> = sources
         .iter()
@@ -731,9 +824,15 @@ fn build_library_snapshot_inner(
         .map(|(src, surnames)| (src.id.as_str(), src.year.as_str(), surnames.as_slice()))
         .collect();
     let ref_codes = compute_canonical_ref_codes(&ref_inputs);
-    for (src, code) in sources.iter_mut().zip(ref_codes) {
+    for ((src, code), detail_stamp) in sources
+        .iter_mut()
+        .zip(ref_codes)
+        .zip(detail_stamps_per_source)
+    {
         src.ref_code = code;
-        let bytes = serde_json::to_vec(src).unwrap_or_default();
+        let mut bytes = serde_json::to_vec(src).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(detail_stamp.as_bytes());
         src.version_etag = crate::merkle::sha256_bytes(&bytes)[..16].to_string();
     }
     let (spools, cited_spools, missing_spool_count) =

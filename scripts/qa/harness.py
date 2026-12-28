@@ -17,6 +17,7 @@ from qa.cdp import (
     drain_cdp_errors,
     eval_js,
     navigate_and_wait,
+    stop_proc,
     wait_raf_settled,
     wait_until,
 )
@@ -419,6 +420,8 @@ def start_isolated_server(
         if proc.poll() is not None:
             break
         time.sleep(0.05)
+    if proc.poll() is None:
+        stop_proc(proc)
     out_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
     err_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
     raise RuntimeError(

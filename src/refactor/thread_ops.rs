@@ -262,12 +262,22 @@ fn settle_thread_with_ws(
     let to_lock: Vec<&String> = lock_targets
         .iter()
         .filter(|cid| {
+            let needs_lean_backfill = td.claims.get(*cid).is_some_and(|doc| {
+                doc.frontmatter
+                    .checks
+                    .iter()
+                    .any(|c| c.kind == crate::model::CheckKind::FormalProof)
+            }) && td
+                .evidence
+                .get(*cid)
+                .is_none_or(|e| e.locked_lean_signatures.is_empty());
             !te.states[*cid].statement_locked
                 || td
                     .evidence
                     .get(*cid)
                     .and_then(|e| e.locked_interface_hash.as_ref())
                     .is_none()
+                || needs_lean_backfill
         })
         .collect();
 
@@ -278,12 +288,27 @@ fn settle_thread_with_ws(
                 .as_ref()
                 .and_then(|(h, clean)| clean.contains(cid).then(|| h.clone()));
             let iface = te.states[cid].interface_hash.clone();
+            let fresh_lean = td
+                .claims
+                .get(cid)
+                .zip(td.evidence.get(cid))
+                .map(|(doc, ev)| {
+                    crate::merkle::fresh_formal_lean_signatures_for(
+                        ws,
+                        slug,
+                        doc,
+                        ev,
+                        &te.states[cid],
+                    )
+                })
+                .unwrap_or_default();
             crate::workspace::lock_card_statement_with_interface(
                 ws,
                 slug,
                 cid,
                 false,
                 Some(iface),
+                fresh_lean,
                 Some(sha),
             )?;
         }
@@ -372,6 +397,7 @@ pub fn reopen_thread(
                     cid,
                     true,
                     None,
+                    std::collections::BTreeMap::new(),
                     Some(sha),
                 )?;
                 unlocked_cards += 1;
@@ -688,12 +714,22 @@ fn stage_extracted_thread_settle_in_tx(
     let to_lock: Vec<&String> = lock_targets
         .iter()
         .filter(|cid| {
+            let needs_lean_backfill = td.claims.get(*cid).is_some_and(|doc| {
+                doc.frontmatter
+                    .checks
+                    .iter()
+                    .any(|c| c.kind == crate::model::CheckKind::FormalProof)
+            }) && td
+                .evidence
+                .get(*cid)
+                .is_none_or(|e| e.locked_lean_signatures.is_empty());
             !te.states[*cid].statement_locked
                 || td
                     .evidence
                     .get(*cid)
                     .and_then(|e| e.locked_interface_hash.as_ref())
                     .is_none()
+                || needs_lean_backfill
         })
         .collect();
     if to_lock.is_empty() {
@@ -710,11 +746,19 @@ fn stage_extracted_thread_settle_in_tx(
             .as_ref()
             .and_then(|(h, clean)| clean.contains(cid).then(|| h.clone()));
         let iface = te.states[cid].interface_hash.clone();
+        let fresh_lean = crate::merkle::fresh_formal_lean_signatures_for(
+            ws_after,
+            new_slug,
+            doc,
+            &ev,
+            &te.states[cid],
+        );
         let (changed, _) = crate::workspace::apply_card_statement_lock_to_evidence(
             &mut ev,
             doc,
             false,
             Some(iface),
+            fresh_lean,
             || sha,
         );
         if changed {

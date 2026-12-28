@@ -932,7 +932,7 @@ pub fn compute_signoff_queue_for(
             let has_erratum = st.taint_entries.iter().any(|t| {
                 t.category == TaintCategory::SuspectSource
                     && t.direct
-                    && t.message.starts_with("erratum on ")
+                    && t.message.starts_with("erratum source:")
             });
             let mut direct_excerpts: Vec<(String, String)> = st
                 .taint_entries
