@@ -176,7 +176,10 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         | "/sync/run"
         | "/sync/abort"
         | "/settings/local" => (form, format!("csrf={csrf}")),
-        "/library/spools/add" => (form, format!("csrf={csrf}&target=nonexistent.spool")),
+        "/library/spools/add" => (
+            form,
+            format!("csrf={csrf}&target=sha256:{}", "0".repeat(64)),
+        ),
         "/library/spools/upload" => ("application/octet-stream", "x".into()),
         "/library/spools/fetch" => (form, format!("csrf={csrf}&offline=1")),
         "/library/spools/{mount}/trust" => (form, format!("csrf={csrf}&trust=trusted")),

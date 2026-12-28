@@ -431,10 +431,6 @@ pub async fn note_asset_handler(
         )
             .into_response()
     })?;
-    if !state.mode.is_read_only() {
-        let _lock = state.notes_lock.lock().await;
-        let _ = snapshot_figure_revision(&ws.root, &thread, clean, &bytes);
-    }
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -532,7 +528,7 @@ pub async fn lab_status_handler(
         &state.root,
         &format!("threads/{thread}/notes/figures"),
     )
-    .map(|fig_dir| collect_figure_mtimes(&fig_dir))
+    .map(|fig_dir| collect_figure_mtimes(&state.root, &thread, &fig_dir))
     .unwrap_or_default();
     let staged = if let Some(p) = load_staged_plan(&state.root, &thread, &file_name)
         .ok()
@@ -615,9 +611,10 @@ pub async fn lab_touchpoints_handler(
 
 const MAX_FIGURE_WALK_DEPTH: usize = 32;
 
-fn collect_figure_mtimes(fig_dir: &Path) -> Vec<serde_json::Value> {
+fn collect_figure_mtimes(ws_root: &Path, thread: &str, fig_dir: &Path) -> Vec<serde_json::Value> {
+    let rev_map = crate::crystallize::load_thread_figure_revisions(ws_root, thread);
     let mut out = Vec::new();
-    collect_figure_mtimes_rec(fig_dir, fig_dir, 0, &mut out);
+    collect_figure_mtimes_rec(fig_dir, fig_dir, &rev_map, 0, &mut out);
     out.sort_by(|a, b| a["rel"].as_str().cmp(&b["rel"].as_str()));
     out
 }
@@ -625,6 +622,7 @@ fn collect_figure_mtimes(fig_dir: &Path) -> Vec<serde_json::Value> {
 fn collect_figure_mtimes_rec(
     base: &Path,
     dir: &Path,
+    rev_map: &std::collections::BTreeMap<String, Vec<crate::crystallize::FigRevEntry>>,
     depth: usize,
     out: &mut Vec<serde_json::Value>,
 ) {
@@ -645,7 +643,7 @@ fn collect_figure_mtimes_rec(
         }
         let p = entry.path();
         if ft.is_dir() {
-            collect_figure_mtimes_rec(base, &p, depth + 1, out);
+            collect_figure_mtimes_rec(base, &p, rev_map, depth + 1, out);
             continue;
         }
         if !p.is_file() {
@@ -672,12 +670,71 @@ fn collect_figure_mtimes_rec(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let revs = rev_map.get(&rel).map(Vec::as_slice).unwrap_or(&[]);
+        let can_revert = crate::crystallize::figure_has_revert_target(revs, &p, md.len());
         out.push(serde_json::json!({
             "rel": rel,
             "ext": ext,
             "mtime_ms": mtime_ms,
             "size": md.len(),
+            "rev_count": revs.len(),
+            "can_revert": can_revert,
         }));
+    }
+}
+
+fn snapshot_all_thread_figures(ws_root: &Path, thread: &str) {
+    let Ok(fig_dir) = crate::fsutil::verify_anchored_dir_chain(
+        ws_root,
+        &format!("threads/{thread}/notes/figures"),
+    ) else {
+        return;
+    };
+    snapshot_thread_figures_rec(ws_root, thread, &fig_dir, &fig_dir, 0);
+}
+
+fn snapshot_thread_figures_rec(
+    ws_root: &Path,
+    thread: &str,
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+) {
+    if depth >= MAX_FIGURE_WALK_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            snapshot_thread_figures_rec(ws_root, thread, base, &p, depth + 1);
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "html" | "svg" | "png") {
+            continue;
+        }
+        let Ok(rel_path) = p.strip_prefix(base) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if let Ok(bytes) = crate::fsutil::read_regular_file_bounded(&p, MAX_FIGURE_BYTES) {
+            let _ = snapshot_figure_revision(ws_root, thread, &rel, &bytes);
+        }
     }
 }
 
@@ -1274,6 +1331,15 @@ pub async fn run_lab_script_handler(
             };
             let st_line = Arc::clone(&st_bg);
             let jid_line = jid_bg.clone();
+            {
+                let _lock = st_bg.notes_lock.lock().await;
+                let ws_root_snap = ws.root.clone();
+                let th_snap = thread_bg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    snapshot_all_thread_figures(&ws_root_snap, &th_snap);
+                })
+                .await;
+            }
             let res = run_lab_script(
                 &ws,
                 td_bg,
@@ -1293,6 +1359,15 @@ pub async fn run_lab_script_handler(
                 },
             )
             .await;
+            {
+                let _lock = st_bg.notes_lock.lock().await;
+                let ws_root_snap = ws.root.clone();
+                let th_snap = thread_bg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    snapshot_all_thread_figures(&ws_root_snap, &th_snap);
+                })
+                .await;
+            }
 
             let terminal = match res {
                 Ok(report) => match report.outcome {

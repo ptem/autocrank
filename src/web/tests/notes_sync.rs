@@ -698,10 +698,29 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
     assert!(csp_html.contains("sandbox allow-scripts; default-src 'none'"));
     let body_html = TestApp::body_text(r_html).await;
     assert!(body_html.contains("v1 https://arxiv.org/abs/2401.00001"));
+    assert!(
+        !root.join(".autocrank/lab/fig-revs").exists(),
+        "GET /notes/asset must stay read-only and never create revision snapshots on disk"
+    );
 
-    // 2. Overwrite `plot.html` -> snapshot v2 -> revert restores v1.
-    fs::write(figs.join("plot.html"), html_v2).unwrap();
-    let _ = app.get_ok("/t/t1/notes/asset/plot.html").await;
+    // 2. Replace `plot.html` via mutating upload endpoint -> revert restores v1.
+    let r_rep = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/t/t1/notes/asset/upload?name=plot.html&replace=1")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header("content-type", "text/html")
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(html_v2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rep.status(), StatusCode::OK);
     let r_rev = app
         .post_json("/t/t1/notes/asset/revert", r#"{"rel":"plot.html"}"#)
         .await;

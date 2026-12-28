@@ -423,6 +423,7 @@ pub struct LabAssetItem {
     pub size_bytes: u64,
     pub referenced: bool,
     pub rev_count: usize,
+    pub can_revert: bool,
 }
 
 #[derive(Debug, Clone)]

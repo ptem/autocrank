@@ -72,8 +72,11 @@ def sha256_file(path: Path) -> str:
 
 
 def read_spool_targets(spool_path: Path, sample: int, all_items: bool, seed: int) -> tuple[str, list[str], int]:
-    conn = sqlite3.connect(f"file:{spool_path}?mode=ro", uri=True)
+    encoded_path = urllib.parse.quote(os.path.abspath(str(spool_path)), safe="/")
+    conn = sqlite3.connect(f"file:{encoded_path}?mode=ro&immutable=1", uri=True)
     try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
         row = conn.execute("SELECT value FROM manifest WHERE key = 'name' LIMIT 1").fetchone()
         pack_name = str(row[0]) if row and row[0] else spool_path.stem
         item_ids = [

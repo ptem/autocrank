@@ -1,11 +1,12 @@
 use super::schema::*;
 use crate::model::SpoolTaintEntry;
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Immutable metadata and thread-safe derived caches shared across pooled read-only connections
 /// to the same `.spool` blob.
@@ -422,21 +423,296 @@ struct FtsHydrateCtx<'a> {
     q_tokens: &'a [String],
 }
 
-fn open_ro_connection(path: &Path) -> Result<Connection> {
+const SPOOL_ALLOWED_TABLES: &[&str] = &[
+    "manifest",
+    "scopes",
+    "scope_defaults",
+    "scope_symbols",
+    "items",
+    "bodies",
+    "deps",
+    "links",
+    "external_refs",
+    "retired",
+    "item_rank",
+    "fts",
+    "fts_data",
+    "fts_idx",
+    "fts_content",
+    "fts_docsize",
+    "fts_config",
+    "sqlite_stat1",
+    "sqlite_stat2",
+    "sqlite_stat3",
+    "sqlite_stat4",
+    "sqlite_sequence",
+];
+
+const SPOOL_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Scoped watchdog that calls `sqlite3_interrupt` if a read-only SQLite operation exceeds
+/// `timeout`, preventing hostile B-trees or crafted queries from stalling a thread forever.
+pub struct ScopedSpoolTimeout {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScopedSpoolTimeout {
+    pub fn arm(handle: rusqlite::InterruptHandle, timeout: Duration) -> Self {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let thread = std::thread::Builder::new()
+            .name("spool-sqlite-watchdog".into())
+            .spawn(move || {
+                let (lock, cvar) = &*done_bg;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (finished, _) = cvar
+                    .wait_timeout_while(guard, timeout, |done_flag| !*done_flag)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*finished {
+                    handle.interrupt();
+                }
+            })
+            .ok();
+        Self { done, thread }
+    }
+}
+
+impl Drop for ScopedSpoolTimeout {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        {
+            let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn normalize_ddl_ws(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn has_sql_comment(sql: &str) -> bool {
+    sql.contains("/*") || sql.contains("*/") || sql.contains("--")
+}
+
+fn contains_keyword_followed_by_lparen(norm_sql: &str, keyword: &str) -> bool {
+    let bytes = norm_sql.as_bytes();
+    let kw_len = keyword.len();
+    let mut pos = 0usize;
+    while let Some(rel) = norm_sql[pos..].find(keyword) {
+        let start = pos + rel;
+        let end = start + kw_len;
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if prev_ok {
+            let mut j = end;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+        }
+        pos = end;
+    }
+    false
+}
+
+fn is_allowed_fts_ddl(raw_sql: &str, norm_sql: &str) -> bool {
+    if has_sql_comment(raw_sql) || norm_sql.contains(';') {
+        return false;
+    }
+    let valid_prefix = norm_sql.starts_with("create virtual table fts using fts5(")
+        || norm_sql.starts_with("create virtual table \"fts\" using fts5(")
+        || norm_sql.starts_with("create virtual table `fts` using fts5(");
+    if !valid_prefix {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = norm_sql[search_from..].find("tokenize") {
+        let pos = search_from + rel;
+        let rest = &norm_sql[pos + "tokenize".len()..];
+        let trimmed = rest.trim_start();
+        let Some(after_eq) = trimmed.strip_prefix('=') else {
+            return false;
+        };
+        let after_eq = after_eq.trim_start();
+        let spec = if let Some(q @ (b'\'' | b'"')) = after_eq.as_bytes().first().copied() {
+            let inner = &after_eq[1..];
+            let Some(end) = inner.find(q as char) else {
+                return false;
+            };
+            &inner[..end]
+        } else {
+            let end = after_eq.find([',', ')']).unwrap_or(after_eq.len());
+            &after_eq[..end]
+        };
+        for tok in spec.split_whitespace() {
+            let ok = matches!(
+                tok,
+                "porter"
+                    | "unicode61"
+                    | "ascii"
+                    | "trigram"
+                    | "remove_diacritics"
+                    | "0"
+                    | "1"
+                    | "2"
+            );
+            if !ok {
+                return false;
+            }
+        }
+        search_from = pos + "tokenize".len();
+    }
+    true
+}
+
+fn validate_spool_sqlite_master(conn: &Connection, path: &Path) -> Result<()> {
+    let mut stmt = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master")
+        .with_context(|| format!("inspect sqlite_master of `{}`", path.display()))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (obj_type, name, tbl_name, sql_opt) = row?;
+        match obj_type.as_str() {
+            "table" => {
+                if !SPOOL_ALLOWED_TABLES.contains(&name.as_str()) {
+                    bail!(
+                        "spool `{}` contains unexpected SQLite table `{name}`",
+                        path.display()
+                    );
+                }
+                let Some(sql) = sql_opt else {
+                    bail!(
+                        "spool `{}` table `{name}` is missing SQL definition",
+                        path.display()
+                    );
+                };
+                let norm = normalize_ddl_ws(&sql);
+                if name == "fts" {
+                    if !is_allowed_fts_ddl(&sql, &norm) {
+                        bail!(
+                            "spool `{}` has disallowed virtual table DDL for `fts`",
+                            path.display()
+                        );
+                    }
+                } else if has_sql_comment(&sql)
+                    || !norm.starts_with("create table ")
+                    || norm.contains(';')
+                    || norm.contains("generated")
+                    || contains_keyword_followed_by_lparen(&norm, "check")
+                    || contains_keyword_followed_by_lparen(&norm, "as")
+                {
+                    bail!(
+                        "spool `{}` has disallowed table DDL on `{name}`",
+                        path.display()
+                    );
+                }
+            }
+            "index" => {
+                if !SPOOL_ALLOWED_TABLES.contains(&tbl_name.as_str()) {
+                    bail!(
+                        "spool `{}` index `{name}` targets unexpected table `{tbl_name}`",
+                        path.display()
+                    );
+                }
+                match sql_opt {
+                    None => {
+                        if !name.starts_with("sqlite_autoindex_") {
+                            bail!(
+                                "spool `{}` has unnamed/system index `{name}` outside sqlite_autoindex_*",
+                                path.display()
+                            );
+                        }
+                    }
+                    Some(sql) => {
+                        let norm = normalize_ddl_ws(&sql);
+                        let valid_prefix = norm.starts_with("create index ")
+                            || norm.starts_with("create unique index ");
+                        let parens_open = norm.bytes().filter(|&b| b == b'(').count();
+                        let parens_close = norm.bytes().filter(|&b| b == b')').count();
+                        if has_sql_comment(&sql)
+                            || !valid_prefix
+                            || norm.contains(';')
+                            || parens_open != 1
+                            || parens_close != 1
+                        {
+                            bail!(
+                                "spool `{}` has disallowed index DDL on `{name}`",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            other => {
+                bail!(
+                    "spool `{}` contains disallowed SQLite object type `{other}` (`{name}`)",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enable_spool_mmap(conn: &Connection) {
+    #[cfg(target_pointer_width = "64")]
+    let mmap_bytes: i64 = 2_147_483_648;
+    #[cfg(not(target_pointer_width = "64"))]
+    let mmap_bytes: i64 = 268_435_456;
+    let _ = conn.pragma_update(None, "mmap_size", mmap_bytes);
+}
+
+fn open_hardened_ro_connection(path: &Path, cache_kib: i64) -> Result<Connection> {
     let uri = sqlite_immutable_ro_uri(path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(&uri, flags)
         .with_context(|| format!("open spool `{}`", path.display()))?;
-    conn.pragma_update(None, "query_only", "ON")?;
-    #[cfg(target_pointer_width = "64")]
-    let mmap_bytes: i64 = 2_147_483_648;
-    #[cfg(not(target_pointer_width = "64"))]
-    let mmap_bytes: i64 = 268_435_456;
-    let _ = conn.pragma_update(None, "mmap_size", mmap_bytes);
-    let _ = conn.pragma_update(None, "cache_size", -8_192i64);
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "mmap_size", 0_i64)?;
+    let _ = conn.pragma_update(None, "cache_size", -cache_kib);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 64 * 1024 * 1024);
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024);
+    conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 64);
+    conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 64);
+    conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 16);
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    conn.set_limit(Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 0);
+
+    let _guard = ScopedSpoolTimeout::arm(conn.get_interrupt_handle(), SPOOL_INSPECT_TIMEOUT);
+    let app_id: i32 = conn
+        .pragma_query_value(None, "application_id", |r| r.get(0))
+        .context("read spool application_id")?;
+    if app_id != SPOOL_APPLICATION_ID {
+        bail!(
+            "`{}` is not a valid autocrank .spool file (application_id = 0x{app_id:08x}, expected 0x{SPOOL_APPLICATION_ID:08x})",
+            path.display()
+        );
+    }
+    validate_spool_sqlite_master(&conn, path)?;
     Ok(conn)
 }
 
@@ -452,21 +728,13 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
 }
 
 impl SpoolReader {
-    /// Open a `.spool` file read-only (`?mode=ro&immutable=1`, `query_only=ON`, `DEFENSIVE`)
-    /// and verify `application_id`, reader schema compatibility, and `hash_spec`.
+    /// Open a `.spool` file read-only (`?mode=ro&immutable=1`, `query_only=ON`, `DEFENSIVE`,
+    /// `TRUSTED_SCHEMA=OFF`, views/triggers disabled, schema allowlisted) and verify
+    /// `application_id`, reader schema compatibility, and `hash_spec`.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = open_ro_connection(path)?;
-
-        let app_id: i32 = conn
-            .pragma_query_value(None, "application_id", |r| r.get(0))
-            .context("read spool application_id")?;
-        if app_id != SPOOL_APPLICATION_ID {
-            bail!(
-                "`{}` is not a valid autocrank .spool file (application_id = 0x{app_id:08x}, expected 0x{SPOOL_APPLICATION_ID:08x})",
-                path.display()
-            );
-        }
-
+        let conn = open_hardened_ro_connection(path, 8_192)?;
+        let _open_guard =
+            ScopedSpoolTimeout::arm(conn.get_interrupt_handle(), SPOOL_INSPECT_TIMEOUT);
         let manifest = Self::read_manifest(&conn)?;
         if manifest.min_reader_major > READER_SCHEMA_MAJOR
             || (manifest.min_reader_major == READER_SCHEMA_MAJOR
@@ -569,28 +837,15 @@ impl SpoolReader {
             unfiltered_facets,
             unfiltered_browse: OnceLock::new(),
         });
+        enable_spool_mmap(&conn);
         Ok(Self { conn, shared })
     }
 
     /// Lightweight manifest-only inspection for cached store enumeration (`mmap_size = 0`,
     /// `cache_size = -512`, zero `items`/`item_rank` scans).
     pub fn inspect_blob_manifest_only(path: &Path) -> Result<ManifestOnlyInfo> {
-        let uri = sqlite_immutable_ro_uri(path)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(&uri, flags)
-            .with_context(|| format!("open spool `{}`", path.display()))?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        conn.pragma_update(None, "query_only", "ON")?;
-        conn.pragma_update(None, "mmap_size", 0_i64)?;
-        conn.pragma_update(None, "cache_size", -512_i64)?;
-        let app_id: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        if app_id != SPOOL_APPLICATION_ID {
-            bail!(
-                "not an autocrank .spool file (application_id = 0x{app_id:08x}, expected 0x{SPOOL_APPLICATION_ID:08x})"
-            );
-        }
+        let conn = open_hardened_ro_connection(path, 512)?;
+        let _guard = ScopedSpoolTimeout::arm(conn.get_interrupt_handle(), SPOOL_INSPECT_TIMEOUT);
         let manifest = Self::read_manifest(&conn)?;
         let mut compat_error = None;
         if manifest.min_reader_major > READER_SCHEMA_MAJOR
@@ -621,7 +876,8 @@ impl SpoolReader {
 
     /// Open an additional pooled read-only connection reusing already-verified `SpoolShared` state.
     pub fn open_with_shared(path: &Path, shared: Arc<SpoolShared>) -> Result<Self> {
-        let conn = open_ro_connection(path)?;
+        let conn = open_hardened_ro_connection(path, 8_192)?;
+        enable_spool_mmap(&conn);
         Ok(Self { conn, shared })
     }
 

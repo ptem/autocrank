@@ -125,8 +125,8 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
         <input type="file" id="lib-add-spool-file" accept=".spool" hidden />
         <span class="small" id="lib-add-spool-drop-lbl">Drop a local <code>.spool</code> file here, or click to choose</span>
       </div>
-      <label>Or paste a local .spool path, HTTPS URL, or sha256 digest
-        <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool, https://.../pack.spool, or sha256:..." />
+      <label>Or paste an HTTPS URL or sha256 digest
+        <input type="text" name="target" id="lib-add-spool-target" placeholder="https://.../pack.spool or sha256:..." />
       </label>
       <div class="lib-dlg-grid-2">
         <label>Short name (optional, e.g. stacks)

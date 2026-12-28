@@ -979,6 +979,9 @@
   }
 
   function spoolMacrosFromDetail(d) {
+    if (d && d.scope && d.scope.katex_macros && typeof d.scope.katex_macros === "object") {
+      return Object.assign({}, d.scope.katex_macros);
+    }
     var out = {};
     var syms = (d && d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
     syms.forEach(function (s) {

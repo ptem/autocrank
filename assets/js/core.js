@@ -1769,9 +1769,13 @@ document.addEventListener("DOMContentLoaded", function () {
         pop.hidden = false;
         positionSymPop(spoolA, pop, ev, false);
         if (typeof window.Autocrank.renderMath === "function") {
-          var spoolMacros = {};
-          var syms = (d && d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
-          syms.forEach(function (s) { if (s && s.stem && s.tex) spoolMacros["\\" + s.stem] = s.tex; });
+          var spoolMacros = (d && d.scope && d.scope.katex_macros && typeof d.scope.katex_macros === "object")
+            ? Object.assign({}, d.scope.katex_macros)
+            : {};
+          if (!Object.keys(spoolMacros).length) {
+            var syms = (d && d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
+            syms.forEach(function (s) { if (s && s.stem && s.tex) spoolMacros["\\" + s.stem] = s.tex; });
+          }
           window.Autocrank.renderMath(pop, spoolMacros);
           positionSymPop(spoolA, pop, ev, true);
         }

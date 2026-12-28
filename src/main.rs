@@ -549,6 +549,9 @@ enum Commands {
         /// Also export raw Markdown scratch/trails and notes/figures/* into the static HTML export (default: omitted; compiled .tex/.typ notes PDFs are still exported)
         #[arg(long)]
         include_notes: bool,
+        /// With --include-notes, emit raw unwrapped HTML figures instead of wrapping them in a sandboxed srcdoc viewer
+        #[arg(long, requires = "include_notes")]
+        allow_unsafe_html_figures: bool,
         /// Output directory for a one-way Gerby / Stacks Project LaTeX + append-only tags/tags fileset
         #[arg(long, conflicts_with = "out", required_unless_present = "out")]
         gerby: Option<PathBuf>,
@@ -1174,6 +1177,7 @@ async fn dispatch_runtime_command(cli_root: Option<PathBuf>, cmd: Commands) -> R
             out,
             include_pdfs,
             include_notes,
+            allow_unsafe_html_figures,
             gerby,
             manuscript,
             verified_only,
@@ -1181,8 +1185,11 @@ async fn dispatch_runtime_command(cli_root: Option<PathBuf>, cmd: Commands) -> R
             cli::ops::run_export_command(
                 cli_root,
                 out,
-                include_pdfs,
-                include_notes,
+                crate::export::ExportOptions {
+                    include_pdfs,
+                    include_notes,
+                    allow_unsafe_html_figures,
+                },
                 gerby,
                 manuscript,
                 verified_only,

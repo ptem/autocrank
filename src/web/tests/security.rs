@@ -1994,3 +1994,51 @@ async fn read_only_500_responses_redact_internal_host_paths() {
         "read-only 500 response must not leak host path `{root_str}`: {body}"
     );
 }
+
+#[tokio::test]
+async fn spool_web_forms_reject_local_paths_and_http_urls() {
+    let dir = tempdir().unwrap();
+    init_workspace(
+        dir.path(),
+        "spool-web-guard",
+        "t1",
+        VerificationMode::Hybrid,
+    )
+    .unwrap();
+    let app = TestApp::local_edit(dir.path());
+
+    for bad_target in [
+        "/etc/passwd",
+        "../secret.spool",
+        "local.spool",
+        "http://example.com/pack.spool",
+    ] {
+        let resp = app
+            .post_form(
+                "/library/spools/add",
+                &format!(
+                    "csrf={}&target={}",
+                    app.state.csrf_token,
+                    crate::web::types::percent_encode_query(bad_target)
+                ),
+            )
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "POST /library/spools/add must reject `{bad_target}`"
+        );
+    }
+
+    let resp_fetch = app
+        .post_form(
+            "/library/spools/fetch",
+            &format!("csrf={}&from_dir=%2Ftmp", app.state.csrf_token),
+        )
+        .await;
+    assert_eq!(
+        resp_fetch.status(),
+        StatusCode::BAD_REQUEST,
+        "POST /library/spools/fetch must reject non-empty from_dir"
+    );
+}

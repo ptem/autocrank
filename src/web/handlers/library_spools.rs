@@ -1019,9 +1019,17 @@ fn build_spool_item_json(
                 let macros = reader.list_scope_macros(&item.scope_id).unwrap_or_default();
                 drop(reader);
                 let stmt_html = render_markdown_in_spool(&item.statement, ws, thread_slug, mount);
-                let sym_json: Vec<serde_json::Value> = macros
-                    .into_iter()
-                    .map(|(stem, tex)| serde_json::json!({ "stem": stem, "tex": tex }))
+                let safe_macros = crate::spool::lint::filter_safe_katex_macros(
+                    macros.iter().map(|(s, t)| (s.as_str(), t.as_str(), "")),
+                );
+                let sym_json: Vec<serde_json::Value> = safe_macros
+                    .iter()
+                    .map(|(k, tex)| {
+                        serde_json::json!({
+                            "stem": k.trim_start_matches('\\'),
+                            "tex": tex,
+                        })
+                    })
                     .collect();
                 return Ok(serde_json::json!({
                     "mount": mount,
@@ -1040,7 +1048,11 @@ fn build_spool_item_json(
                     "cite_key": cite_key,
                     "statement": item.statement,
                     "statement_html": stmt_html,
-                    "scope": { "scope_id": item.scope_id, "symbols": sym_json },
+                    "scope": {
+                        "scope_id": item.scope_id,
+                        "symbols": sym_json,
+                        "katex_macros": safe_macros,
+                    },
                     "suspect": suspect_rec.is_some(),
                     "suspect_reason": suspect_rec.map(|s| s.reason.clone()).unwrap_or_default(),
                 }));
@@ -1121,11 +1133,17 @@ fn build_spool_item_json(
                 } else {
                     render_markdown_in_spool(sc.standing_assumptions.trim(), ws, thread_slug, mount)
                 };
+                let safe_katex = crate::spool::lint::filter_safe_katex_macros(
+                    sc.symbols
+                        .values()
+                        .map(|s| (s.stem.as_str(), s.tex.as_str(), s.expanded_tex.as_str())),
+                );
                 serde_json::json!({
                     "scope_id": sc.scope_id,
                     "standing_assumptions": sc.standing_assumptions,
                     "standing_assumptions_html": sa_html,
                     "defaults": sc.defaults,
+                    "katex_macros": safe_katex,
                     "symbols": sc.symbols.values().map(|s| {
                         let cls = classify_symbol_adoption(
                             &eff_convs,
@@ -1540,21 +1558,15 @@ fn render_drawer_scope_bits(
             }
         }
     }
-    let mut macro_map = serde_json::Map::new();
-    for sym in sc.symbols.values() {
-        if !sym.stem.is_empty() && !sym.tex.is_empty() {
-            macro_map.insert(
-                format!("\\{}", sym.stem),
-                serde_json::Value::String(sym.tex.clone()),
-            );
-        }
-    }
-    let macros_json = if macro_map.is_empty() {
+    let safe_macros = crate::spool::lint::filter_safe_katex_macros(
+        sc.symbols
+            .values()
+            .map(|s| (s.stem.as_str(), s.tex.as_str(), s.expanded_tex.as_str())),
+    );
+    let macros_json = if safe_macros.is_empty() {
         String::new()
     } else {
-        serde_json::to_string(&macro_map)
-            .unwrap_or_default()
-            .replace("</", "<\\/")
+        crate::web::types::json_for_script(&safe_macros)
     };
     (parts.join(""), conflicts_html, macros_json)
 }
@@ -1703,6 +1715,13 @@ pub async fn library_spools_add_handler(
             "Spool target is required",
         ));
     }
+    if !target.starts_with("https://") && !target.starts_with("sha256:") {
+        return Err(spool_form_err(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Spool target must be an https:// URL or sha256:<digest>; drop/choose a local .spool file to upload or use `autocrank spool add <path>` on the CLI.",
+        ));
+    }
     let mount_as = (!form.mount_as.trim().is_empty()).then_some(form.mount_as.trim());
     let note = (!form.note.trim().is_empty()).then(|| form.note.trim().to_string());
     // Download, install, and verify the `.spool` BEFORE acquiring evidence_lock so slow network
@@ -1758,21 +1777,12 @@ pub struct UploadSpoolQuery {
     hydrate_mount: String,
 }
 
-async fn stream_spool_upload_to_tmp(body: Body) -> Result<PathBuf, Response> {
+async fn stream_spool_upload_to_tmp(body: Body) -> Result<tempfile::NamedTempFile, Response> {
     let store_root = spool_store_root()
         .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let tmp_dir = store_root.join("tmp");
-    std::fs::create_dir_all(&tmp_dir)
+    let tmp_dir = crate::spool::store::ensure_store_subdir_private(&store_root, &["tmp"])
         .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let tmp_path = tmp_dir.join(format!(
-        "upload-{}-{}.spool.part",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let mut file = std::fs::File::create(&tmp_path)
+    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
         .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
@@ -1780,8 +1790,6 @@ async fn stream_spool_upload_to_tmp(body: Body) -> Result<PathBuf, Response> {
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp_path);
                 return Err(json_error(
                     StatusCode::BAD_REQUEST,
                     format!("upload stream failed: {e}"),
@@ -1790,25 +1798,22 @@ async fn stream_spool_upload_to_tmp(body: Body) -> Result<PathBuf, Response> {
         };
         written = written.saturating_add(chunk.len() as u64);
         if written > MAX_SPOOL_DOWNLOAD_BYTES {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
             return Err(json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Uploaded .spool file exceeds maximum size limit",
             ));
         }
-        if let Err(e) = std::io::Write::write_all(&mut file, &chunk) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
+        if let Err(e) = std::io::Write::write_all(&mut tmp, &chunk) {
             return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
         }
     }
-    drop(file);
+    if let Err(e) = tmp.as_file().sync_all() {
+        return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
     if written == 0 {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(json_error(StatusCode::BAD_REQUEST, "Empty .spool upload"));
     }
-    Ok(tmp_path)
+    Ok(tmp)
 }
 
 pub async fn library_spools_upload_handler(
@@ -1818,19 +1823,18 @@ pub async fn library_spools_upload_handler(
     body: Body,
 ) -> Result<Response, Response> {
     verify_mutation_json(&state, &headers, None).map_err(IntoResponse::into_response)?;
-    let tmp_path = stream_spool_upload_to_tmp(body).await?;
+    let tmp_file = stream_spool_upload_to_tmp(body).await?;
 
     let hydrate_m = q.hydrate_mount.trim();
     if !hydrate_m.is_empty() {
         if !is_valid_spool_mount(hydrate_m) {
-            let _ = std::fs::remove_file(&tmp_path);
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
                 "Invalid spool mount name",
             ));
         }
-        let res = hydrate_spool_from_file(&state.root, hydrate_m, &tmp_path);
-        let _ = std::fs::remove_file(&tmp_path);
+        let res = hydrate_spool_from_file(&state.root, hydrate_m, tmp_file.path());
+        drop(tmp_file);
         return match res {
             Ok(_) => Ok(Json(serde_json::json!({
                 "ok": true,
@@ -1842,9 +1846,9 @@ pub async fn library_spools_upload_handler(
         };
     }
 
-    let target_str = tmp_path.to_string_lossy().to_string();
+    let target_str = tmp_file.path().to_string_lossy().to_string();
     let prep = prepare_spool_add(&target_str).await;
-    let _ = std::fs::remove_file(&tmp_path);
+    drop(tmp_file);
     let prep = match prep {
         Ok(p) => p,
         Err(e) => return Err(json_error(StatusCode::BAD_REQUEST, e.to_string())),
@@ -1885,12 +1889,15 @@ pub async fn library_spools_fetch_handler(
     Form(form): Form<FetchSpoolsForm>,
 ) -> Result<Response, Response> {
     verify_mutation(&state, &headers, Some(&form.csrf)).map_err(IntoResponse::into_response)?;
+    if !form.from_dir.trim().is_empty() {
+        return Err(spool_form_err(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Local directories are CLI-only (`autocrank spool fetch --from <dir>`); upload local .spool files via the browser file picker.",
+        ));
+    }
     let mount_opt = (!form.mount.trim().is_empty()).then_some(form.mount.trim());
-    let from_dirs: Vec<PathBuf> = if form.from_dir.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![PathBuf::from(form.from_dir.trim())]
-    };
+    let from_dirs: Vec<PathBuf> = Vec::new();
     let offline = matches!(form.offline.trim(), "1" | "true");
     match spool_fetch(&state.root, mount_opt, &from_dirs, offline).await {
         Ok(rep) => {

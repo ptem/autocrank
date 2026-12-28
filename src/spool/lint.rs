@@ -403,16 +403,36 @@ fn check_text_hygiene(
     }
 }
 
-/// Returns `true` when a KaTeX macro expansion (`tex` or `expanded_tex`) directly invokes
-/// its own macro name `\stem` (e.g. `varinjlim -> \varinjlim`), which causes KaTeX to abort
-/// with a macro-expansion depth error at render time.
-pub(crate) fn macro_expansion_invokes_self(stem: &str, expansion: &str) -> bool {
-    let bare = stem.trim().trim_start_matches('\\');
+const UNSAFE_TEX_MACRO_PRIMITIVES: &[&str] = &[
+    "def",
+    "gdef",
+    "edef",
+    "xdef",
+    "let",
+    "newcommand",
+    "renewcommand",
+    "providecommand",
+    "DeclareMathOperator",
+    "global",
+    "futurelet",
+    "expandafter",
+    "csname",
+];
+
+const MAX_KATEX_MACRO_KEY_BYTES: usize = 64;
+const MAX_KATEX_MACRO_EXPANSION_BYTES: usize = 2048;
+
+fn is_katex_control_word_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'@'
+}
+
+fn expansion_invokes_command(cmd_bare: &str, expansion: &str) -> bool {
+    let bare = cmd_bare.trim().trim_start_matches('\\');
     if bare.is_empty() || expansion.is_empty() {
         return false;
     }
     let needle = format!("\\{bare}");
-    let is_word = bare.chars().all(|c| c.is_ascii_alphabetic());
+    let is_word = bare.bytes().all(is_katex_control_word_byte);
     let bytes = expansion.as_bytes();
     let mut offset = 0usize;
     while let Some(rel) = expansion[offset..].find(&needle) {
@@ -426,10 +446,10 @@ pub(crate) fn macro_expansion_invokes_self(stem: &str, expansion: &str) -> bool 
         }
         let end = start + needle.len();
         let boundary_ok = if is_word {
-            expansion[end..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphabetic())
+            expansion
+                .as_bytes()
+                .get(end)
+                .is_none_or(|&b| !is_katex_control_word_byte(b))
         } else {
             true
         };
@@ -439,6 +459,207 @@ pub(crate) fn macro_expansion_invokes_self(stem: &str, expansion: &str) -> bool 
         offset = start + 1;
     }
     false
+}
+
+/// Returns `true` when a KaTeX macro expansion (`tex` or `expanded_tex`) directly invokes
+/// its own macro name `\stem` (e.g. `varinjlim -> \varinjlim`), which causes KaTeX to abort
+/// with a macro-expansion depth error at render time.
+pub(crate) fn macro_expansion_invokes_self(stem: &str, expansion: &str) -> bool {
+    expansion_invokes_command(stem, expansion)
+}
+
+/// Returns the first disallowed TeX macro-definition or expansion primitive invoked inside
+/// `expansion` (e.g. `\def`, `\gdef`, `\let`, `\newcommand`, `\global`, `\expandafter`).
+pub(crate) fn find_unsafe_tex_macro_primitive(expansion: &str) -> Option<&'static str> {
+    UNSAFE_TEX_MACRO_PRIMITIVES
+        .iter()
+        .copied()
+        .find(|prim| expansion_invokes_command(prim, expansion))
+}
+
+fn extract_invoked_commands(expansion: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = expansion.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let mut bs = 0usize;
+        while i < bytes.len() && bytes[i] == b'\\' {
+            bs += 1;
+            i += 1;
+        }
+        if bs.is_multiple_of(2) || i >= bytes.len() {
+            continue;
+        }
+        if is_katex_control_word_byte(bytes[i]) {
+            let cmd_start = i;
+            while i < bytes.len() && is_katex_control_word_byte(bytes[i]) {
+                i += 1;
+            }
+            out.insert(expansion[cmd_start..i].to_string());
+        } else {
+            let ch_len = expansion[i..].chars().next().map_or(1, char::len_utf8);
+            out.insert(expansion[i..i + ch_len].to_string());
+            i += ch_len;
+        }
+    }
+    out
+}
+
+fn dfs_scope_macro_cycles(
+    node: &str,
+    adj: &BTreeMap<String, BTreeSet<String>>,
+    color: &mut BTreeMap<String, u8>,
+    stack: &mut Vec<String>,
+    seen_cycles: &mut BTreeSet<String>,
+    cycles: &mut Vec<Vec<String>>,
+    in_cycle: &mut BTreeSet<String>,
+) {
+    color.insert(node.to_string(), 1);
+    stack.push(node.to_string());
+    if let Some(neighbors) = adj.get(node) {
+        for next in neighbors {
+            match color.get(next).copied().unwrap_or(0) {
+                0 => dfs_scope_macro_cycles(next, adj, color, stack, seen_cycles, cycles, in_cycle),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|s| s == next) {
+                        let mut cyc: Vec<String> = stack[pos..].to_vec();
+                        for member in &cyc {
+                            in_cycle.insert(member.clone());
+                        }
+                        cyc.push(next.clone());
+                        let sig = cyc.join("->");
+                        if seen_cycles.insert(sig) {
+                            cycles.push(cyc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(node.to_string(), 2);
+}
+
+/// Analyze one scope's `(stem, tex, expanded_tex)` entries for direct, mutual, and multi-hop
+/// cycles across both `tex` and `expanded_tex`. Returns `(unsafe_stems_reaching_cycle, cycles)`.
+pub(crate) fn analyze_scope_macro_cycles<'a, I>(entries: I) -> (BTreeSet<String>, Vec<Vec<String>>)
+where
+    I: IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+{
+    let mut normalized: Vec<(String, &'a str, &'a str)> = Vec::new();
+    let mut known: BTreeSet<String> = BTreeSet::new();
+    for (stem, tex, expanded_tex) in entries {
+        let bare = stem.trim().trim_start_matches('\\');
+        if bare.is_empty() {
+            continue;
+        }
+        known.insert(bare.to_string());
+        normalized.push((bare.to_string(), tex, expanded_tex));
+    }
+
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (bare, tex, expanded_tex) in &normalized {
+        for field in [tex, expanded_tex] {
+            for cmd in extract_invoked_commands(field) {
+                if known.contains(&cmd) {
+                    adj.entry(bare.clone()).or_default().insert(cmd.clone());
+                    rev.entry(cmd).or_default().push(bare.clone());
+                }
+            }
+        }
+    }
+
+    let mut color: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut tainted: BTreeSet<String> = BTreeSet::new();
+
+    for start in adj.keys() {
+        if color.get(start).copied().unwrap_or(0) == 0 {
+            dfs_scope_macro_cycles(
+                start,
+                &adj,
+                &mut color,
+                &mut stack,
+                &mut seen_cycles,
+                &mut cycles,
+                &mut tainted,
+            );
+        }
+    }
+
+    // Mark every macro that transitively expands into a cycle as unsafe for KaTeX.
+    let mut queue: Vec<String> = tainted.iter().cloned().collect();
+    while let Some(cur) = queue.pop() {
+        if let Some(callers) = rev.get(&cur) {
+            for caller in callers {
+                if tainted.insert(caller.clone()) {
+                    queue.push(caller.clone());
+                }
+            }
+        }
+    }
+    (tainted, cycles)
+}
+
+/// Filter a spool scope's `(stem, tex, expanded_tex)` definitions down to macros safe to pass
+/// to KaTeX (excluding direct/mutual cycles, macros reaching a cycle, TeX definition primitives,
+/// and oversized definitions). Returns keys formatted as `\\<stem>` -> `tex`.
+pub fn filter_safe_katex_macros<'a, I>(entries: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+{
+    let items: Vec<(&'a str, &'a str, &'a str)> = entries.into_iter().collect();
+    let (cyclic_stems, _) = analyze_scope_macro_cycles(items.iter().copied());
+    let mut out = BTreeMap::new();
+    for (stem, tex, expanded_tex) in items {
+        let bare = stem.trim().trim_start_matches('\\');
+        if bare.is_empty()
+            || tex.is_empty()
+            || bare.len() > MAX_KATEX_MACRO_KEY_BYTES
+            || tex.len() > MAX_KATEX_MACRO_EXPANSION_BYTES
+            || expanded_tex.len() > MAX_KATEX_MACRO_EXPANSION_BYTES
+        {
+            continue;
+        }
+        if cyclic_stems.contains(bare)
+            || macro_expansion_invokes_self(bare, tex)
+            || macro_expansion_invokes_self(bare, expanded_tex)
+        {
+            continue;
+        }
+        if find_unsafe_tex_macro_primitive(tex).is_some()
+            || find_unsafe_tex_macro_primitive(expanded_tex).is_some()
+        {
+            continue;
+        }
+        out.insert(format!("\\{bare}"), tex.to_string());
+    }
+    out
+}
+
+/// Validate a single spool symbol before adopting it into workspace `conventions.toml`.
+pub fn validate_adoptable_spool_macro(key: &str, tex: &str, expanded_tex: &str) -> Option<String> {
+    if macro_expansion_invokes_self(key, tex) || macro_expansion_invokes_self(key, expanded_tex) {
+        return Some(format!(
+            "macro `\\{key}` expands recursively to itself and would break KaTeX rendering"
+        ));
+    }
+    if let Some(prim) = find_unsafe_tex_macro_primitive(tex)
+        .or_else(|| find_unsafe_tex_macro_primitive(expanded_tex))
+    {
+        return Some(format!(
+            "macro `\\{key}` invokes disallowed TeX primitive `\\{prim}`"
+        ));
+    }
+    None
 }
 
 /// Run static math, prose, diagram, and link hygiene checks across items and scopes in a `.spool` file.
@@ -463,8 +684,14 @@ pub fn lint_spool_file(path: &Path, max_examples: usize) -> Result<SpoolLintRepo
         }
     }
 
+    let mut symbols_by_scope: BTreeMap<&str, Vec<(&str, &str, &str)>> = BTreeMap::new();
     for (sid, stem, tex, expanded_tex) in &scope_symbols {
         let bare = stem.trim().trim_start_matches('\\');
+        symbols_by_scope.entry(sid.as_str()).or_default().push((
+            bare,
+            tex.as_str(),
+            expanded_tex.as_str(),
+        ));
         if macro_expansion_invokes_self(bare, tex) {
             record_defect(
                 &mut defects,
@@ -484,6 +711,47 @@ pub fn lint_spool_file(path: &Path, max_examples: usize) -> Result<SpoolLintRepo
                 &format!(
                     "scope symbol `\\{bare}` expanded_tex expands to itself (`{expanded_tex}`)"
                 ),
+                max_examples,
+            );
+        }
+        if let Some(prim) = find_unsafe_tex_macro_primitive(tex) {
+            record_defect(
+                &mut defects,
+                "unsafe_scope_macro_primitive",
+                &format!("scope/{sid}:{bare}"),
+                &format!("scope symbol `\\{bare}` invokes disallowed TeX primitive `\\{prim}`"),
+                max_examples,
+            );
+        }
+        if let Some(prim) = find_unsafe_tex_macro_primitive(expanded_tex) {
+            record_defect(
+                &mut defects,
+                "unsafe_scope_macro_primitive",
+                &format!("scope/{sid}:{bare}"),
+                &format!(
+                    "scope symbol `\\{bare}` expanded_tex invokes disallowed TeX primitive `\\{prim}`"
+                ),
+                max_examples,
+            );
+        }
+    }
+    for (sid, entries) in &symbols_by_scope {
+        let (_, cycles) = analyze_scope_macro_cycles(entries.iter().copied());
+        for cyc in cycles {
+            if cyc.len() <= 2 {
+                // Direct self-cycles are already reported under `self_recursive_scope_macro`.
+                continue;
+            }
+            let chain = cyc
+                .iter()
+                .map(|s| format!("\\{s}"))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            record_defect(
+                &mut defects,
+                "cyclic_scope_macro",
+                &format!("scope/{sid}:{}", cyc[0]),
+                &format!("mutual scope macro cycle `{chain}` causes KaTeX recursion errors"),
                 max_examples,
             );
         }
@@ -741,5 +1009,117 @@ mod tests {
             .expect("expected self_recursive_scope_macro defect");
         assert_eq!(cat.count, 1);
         assert!(cat.examples[0].contains("scope/root:varinjlim"));
+    }
+
+    #[test]
+    fn lint_and_filter_detect_mutual_cycles_and_tex_primitives() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool_path = dir.path().join("mutual-cycle.spool");
+        let mut spec = SpoolBuildSpec {
+            name: "cyc-pack".to_string(),
+            kind: "corpus".to_string(),
+            version: "1.0.0".to_string(),
+            built_at: "2026-01-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        spec.scopes.insert(
+            "root".to_string(),
+            SpoolScope {
+                scope_id: "root".to_string(),
+                standing_assumptions: String::new(),
+                defaults: BTreeMap::new(),
+                symbols: BTreeMap::from([
+                    (
+                        "a".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "a".to_string(),
+                            tex: r"\b".to_string(),
+                            typst: String::new(),
+                            definition: "A".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                    (
+                        "b".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "b".to_string(),
+                            tex: r"\a".to_string(),
+                            typst: String::new(),
+                            definition: "B".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                    (
+                        "caller".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "caller".to_string(),
+                            tex: r"\a + 1".to_string(),
+                            typst: String::new(),
+                            definition: "Calls cycle".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                    (
+                        "evil".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "evil".to_string(),
+                            tex: r"\gdef\x{\x}\x".to_string(),
+                            typst: String::new(),
+                            definition: "Primitive".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                    (
+                        "good".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "good".to_string(),
+                            tex: r"\mathcal{G}".to_string(),
+                            typst: String::new(),
+                            definition: "Safe".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                ]),
+            },
+        );
+        build_spool_file(&spool_path, &spec).unwrap();
+        let rep = lint_spool_file(&spool_path, 5).unwrap();
+        assert!(
+            rep.categories
+                .iter()
+                .any(|c| c.code == "cyclic_scope_macro"),
+            "expected cyclic_scope_macro defect: {:?}",
+            rep.categories
+        );
+        assert!(
+            rep.categories
+                .iter()
+                .any(|c| c.code == "unsafe_scope_macro_primitive"),
+            "expected unsafe_scope_macro_primitive defect: {:?}",
+            rep.categories
+        );
+
+        let safe = filter_safe_katex_macros([
+            ("a", r"\b", ""),
+            ("b", r"\a", ""),
+            ("caller", r"\a + 1", ""),
+            ("evil", r"\gdef\x{\x}\x", ""),
+            ("a@b", r"\a@b", ""),
+            ("x@a", r"\x@b", ""),
+            ("x@b", r"\x@a", ""),
+            ("good", r"\mathcal{G}", ""),
+        ]);
+        assert_eq!(safe.len(), 1);
+        assert_eq!(safe.get(r"\good").map(String::as_str), Some(r"\mathcal{G}"));
     }
 }

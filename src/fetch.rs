@@ -221,15 +221,15 @@ pub(crate) async fn read_bounded_bytes(
     Ok(out)
 }
 
-/// Stream a public HTTPS URL directly to a temporary file beside `dest_path`, computing its
-/// SHA-256 on the fly with strict byte bounds, per-chunk idle read timeout, and atomic rename.
-pub async fn download_url_to_file_sha256(
+/// Stream a public HTTPS URL into a fresh `NamedTempFile` (`O_EXCL`, `0o600`) inside `tmp_dir`,
+/// computing its SHA-256 on the fly with strict byte bounds and per-chunk idle read timeout.
+pub async fn download_url_to_tempfile_sha256(
     url_str: &str,
-    dest_path: &Path,
+    tmp_dir: &Path,
     max_bytes: u64,
     read_timeout_secs: u64,
     label: &str,
-) -> Result<(u64, String)> {
+) -> Result<(u64, String, tempfile::NamedTempFile)> {
     let parsed = url::Url::parse(url_str).with_context(|| format!("invalid URL `{url_str}`"))?;
     if !is_safe_public_https_url(&parsed) {
         bail!("refusing non-HTTPS or non-public URL `{url_str}`");
@@ -248,11 +248,8 @@ pub async fn download_url_to_file_sha256(
     {
         bail!("{label} exceeds maximum size ({len} > {max_bytes} bytes)");
     }
-    let parent = dest_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("destination path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::fs::create_dir_all(tmp_dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(tmp_dir)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     while let Some(chunk) = resp
@@ -271,9 +268,7 @@ pub async fn download_url_to_file_sha256(
     }
     tmp.as_file().sync_all()?;
     let sha = hex::encode(hasher.finalize());
-    tmp.persist(dest_path)
-        .map_err(|e| anyhow::anyhow!("persist downloaded {label}: {}", e.error))?;
-    Ok((total, sha))
+    Ok((total, sha, tmp))
 }
 
 #[cfg(test)]

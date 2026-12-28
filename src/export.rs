@@ -20,20 +20,40 @@ pub struct ExportStats {
     pub pdfs: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExportOptions {
+    pub include_pdfs: bool,
+    pub include_notes: bool,
+    pub allow_unsafe_html_figures: bool,
+}
+
 /// Test convenience wrapper for exporting without raw Markdown notes (`include_notes = false`).
 #[cfg(test)]
 pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Result<ExportStats> {
-    export_static_site_with_opts(root, out_dir, include_pdfs, false)
+    export_static_site_with_opts(
+        root,
+        out_dir,
+        ExportOptions {
+            include_pdfs,
+            include_notes: false,
+            allow_unsafe_html_figures: false,
+        },
+    )
 }
 
 /// Export a self-contained static read-only HTML bundle with explicit opt-in flags for
-/// library PDFs (`include_pdfs`) and raw Markdown notes + `notes/figures/*` (`include_notes`).
+/// library PDFs (`include_pdfs`), raw Markdown notes + `notes/figures/*` (`include_notes`),
+/// and raw unwrapped HTML figures (`allow_unsafe_html_figures`).
 pub fn export_static_site_with_opts(
     root: &Path,
     out_dir: &Path,
-    include_pdfs: bool,
-    include_notes: bool,
+    opts: ExportOptions,
 ) -> Result<ExportStats> {
+    let ExportOptions {
+        include_pdfs,
+        include_notes,
+        allow_unsafe_html_figures,
+    } = opts;
     let ws = Workspace::load(root)?;
     let Some(first_slug) = crate::workspace_ops::default_landing_thread_slug(&ws) else {
         bail!("workspace has no threads to export");
@@ -115,7 +135,7 @@ pub fn export_static_site_with_opts(
                 &notes_default_html,
                 &mut stats,
             )?;
-            copy_thread_note_figures(td, out_dir, slug, &mut stats)?;
+            copy_thread_note_figures(td, out_dir, slug, allow_unsafe_html_figures, &mut stats)?;
         }
 
         for n in &td.notes {
@@ -543,10 +563,24 @@ fn inject_figure_meta_csp(raw_html: &str) -> String {
     out
 }
 
+/// Wrap an exported `.html` figure in a zero-script outer viewer containing a sandboxed opaque-origin
+/// `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">` so direct top-level
+/// navigation on a static host cannot execute figure JavaScript on the parent origin while offline
+/// interactive figures keep working.
+fn render_sandboxed_html_figure_wrapper(rel_str: &str, raw_html: &str) -> String {
+    let title_esc = escape_html(rel_str);
+    let inner_with_csp = inject_figure_meta_csp(raw_html);
+    let inner_esc = escape_html(&inner_with_csp);
+    format!(
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{title_esc}</title>\n{EXPORTED_FIG_META_CSP}\n<style>html,body,iframe{{margin:0;padding:0;width:100%;height:100%;border:0;display:block;overflow:hidden}}</style>\n</head>\n<body>\n<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" title=\"{title_esc}\" srcdoc=\"{inner_esc}\"></iframe>\n</body>\n</html>\n"
+    )
+}
+
 fn copy_thread_note_figures(
     td: &crate::workspace::ThreadData,
     out_dir: &Path,
     slug: &str,
+    allow_unsafe_html_figures: bool,
     stats: &mut ExportStats,
 ) -> Result<()> {
     let Ok(fig_dir) = crate::fsutil::verify_anchored_dir_chain(
@@ -559,13 +593,21 @@ fn copy_thread_note_figures(
         return Ok(());
     }
     let asset_root = out_dir.join("t").join(slug).join("notes/asset");
-    copy_note_figures_rec(&fig_dir, &fig_dir, &asset_root, 0, stats)
+    copy_note_figures_rec(
+        &fig_dir,
+        &fig_dir,
+        &asset_root,
+        allow_unsafe_html_figures,
+        0,
+        stats,
+    )
 }
 
 fn copy_note_figures_rec(
     base: &Path,
     dir: &Path,
     asset_root: &Path,
+    allow_unsafe_html_figures: bool,
     depth: usize,
     stats: &mut ExportStats,
 ) -> Result<()> {
@@ -584,7 +626,14 @@ fn copy_note_figures_rec(
         }
         let p = entry.path();
         if ft.is_dir() {
-            copy_note_figures_rec(base, &p, asset_root, depth + 1, stats)?;
+            copy_note_figures_rec(
+                base,
+                &p,
+                asset_root,
+                allow_unsafe_html_figures,
+                depth + 1,
+                stats,
+            )?;
             continue;
         }
         let Ok(md) = fs::symlink_metadata(&p) else {
@@ -632,18 +681,26 @@ fn copy_note_figures_rec(
                     );
                     continue;
                 }
-                fs::write(&dst, inject_figure_meta_csp(&raw))?;
+                if allow_unsafe_html_figures {
+                    eprintln!(
+                        "[export] warning: exporting unwrapped HTML figure `{rel_str}` (--allow-unsafe-html-figures)"
+                    );
+                    fs::write(&dst, inject_figure_meta_csp(&raw))?;
+                } else {
+                    fs::write(&dst, render_sandboxed_html_figure_wrapper(&rel_str, &raw))?;
+                }
             }
             "svg" => {
                 let Ok(svg_text) = std::str::from_utf8(&raw_bytes) else {
                     eprintln!("[export] skipping non-UTF-8 SVG figure `{rel_str}`");
                     continue;
                 };
-                if let Some(reason) = crate::fsutil::find_unsafe_static_svg(svg_text) {
+                let cleaned_svg = crate::fsutil::strip_inert_svg_metadata(svg_text);
+                if let Some(reason) = crate::fsutil::find_unsafe_static_svg(&cleaned_svg) {
                     eprintln!("[export] skipping unsafe static SVG figure `{rel_str}` ({reason})");
                     continue;
                 }
-                fs::write(&dst, &raw_bytes)?;
+                fs::write(&dst, cleaned_svg.as_bytes())?;
             }
             _ => {
                 fs::write(&dst, &raw_bytes)?;
@@ -743,6 +800,16 @@ pub(crate) fn assert_static_export_valid(out_dir: &Path) {
                 html.contains(r#"http-equiv="Content-Security-Policy""#)
                     && html.contains("default-src 'none'"),
                 "exported note figure {} missing offline meta CSP",
+                f.display()
+            );
+            assert!(
+                html.contains(r#"sandbox="allow-scripts""#) && html.contains(r#"srcdoc=""#),
+                "exported note figure {} must wrap raw figure HTML inside a sandboxed srcdoc iframe",
+                f.display()
+            );
+            assert!(
+                !html.to_ascii_lowercase().contains("<script"),
+                "exported note figure wrapper {} must not contain outer <script> tags",
                 f.display()
             );
             continue;
@@ -1193,7 +1260,8 @@ mod tests {
         // 1. Default export (`include_notes = false`): omits raw scratch.md, figures, and scripts,
         // keeps compiled paper.pdf + paper.tex, strips promoted note link cleanly.
         let out_default = tempfile::tempdir().unwrap();
-        export_static_site_with_opts(dir.path(), out_default.path(), false, false).unwrap();
+        export_static_site_with_opts(dir.path(), out_default.path(), ExportOptions::default())
+            .unwrap();
         assert!(
             !out_default
                 .path()
@@ -1226,7 +1294,16 @@ mod tests {
         // 2. Opt-in `--include-notes`: exports scratch.md, copies nested figures, injects meta CSP
         //    outside `<header>`, and rewrites relative trail links cleanly.
         let out_notes = tempfile::tempdir().unwrap();
-        export_static_site_with_opts(dir.path(), out_notes.path(), false, true).unwrap();
+        export_static_site_with_opts(
+            dir.path(),
+            out_notes.path(),
+            ExportOptions {
+                include_pdfs: false,
+                include_notes: true,
+                allow_unsafe_html_figures: false,
+            },
+        )
+        .unwrap();
         assert!(
             out_notes
                 .path()
@@ -1237,9 +1314,17 @@ mod tests {
         let exported_widget =
             fs::read_to_string(out_notes.path().join("t/t1/notes/asset/widget.html")).unwrap();
         assert!(exported_widget.contains(r#"http-equiv="Content-Security-Policy""#));
+        assert!(exported_widget.contains(r#"sandbox="allow-scripts""#));
+        assert!(exported_widget.contains(r#"srcdoc=""#));
         assert!(
-            !exported_widget.contains("<header>\n<meta http-equiv=\"Content-Security-Policy\""),
-            "meta CSP must not be injected inside <body><header>"
+            !exported_widget.to_ascii_lowercase().contains("<script"),
+            "default wrapped figure must not contain unescaped outer <script> tags"
+        );
+        let notes_page =
+            fs::read_to_string(out_notes.path().join("t/t1/notes/index.html")).unwrap();
+        assert!(
+            !notes_page.contains("lab-fig-open-raw"),
+            "static export must omit raw Open link in Lab figure bench"
         );
         assert!(out_notes.path().join("t/t1/notes/asset/plot.svg").is_file());
         assert!(
@@ -1249,6 +1334,27 @@ mod tests {
                 .is_file()
         );
         assert_static_export_valid(out_notes.path());
+
+        // 3. Opt-in `--allow-unsafe-html-figures` exports raw unwrapped figure with meta CSP.
+        let out_unsafe = tempfile::tempdir().unwrap();
+        export_static_site_with_opts(
+            dir.path(),
+            out_unsafe.path(),
+            ExportOptions {
+                include_pdfs: false,
+                include_notes: true,
+                allow_unsafe_html_figures: true,
+            },
+        )
+        .unwrap();
+        let raw_widget =
+            fs::read_to_string(out_unsafe.path().join("t/t1/notes/asset/widget.html")).unwrap();
+        assert!(raw_widget.contains(r#"http-equiv="Content-Security-Policy""#));
+        assert!(!raw_widget.contains(r#"srcdoc=""#));
+        assert!(
+            !raw_widget.contains("<header>\n<meta http-equiv=\"Content-Security-Policy\""),
+            "meta CSP must not be injected inside <body><header>"
+        );
     }
 
     #[test]
@@ -1329,7 +1435,16 @@ mod tests {
         .unwrap();
 
         let out = tempfile::tempdir().unwrap();
-        let stats = export_static_site_with_opts(dir.path(), out.path(), false, true).unwrap();
+        let stats = export_static_site_with_opts(
+            dir.path(),
+            out.path(),
+            ExportOptions {
+                include_pdfs: false,
+                include_notes: true,
+                allow_unsafe_html_figures: false,
+            },
+        )
+        .unwrap();
         assert_eq!(stats.pdfs, 0, "non-%PDF- file must not be exported as PDF");
         assert!(!out.path().join("t/t1/pdf/notes/draft.pdf").exists());
         assert!(out.path().join("t/t1/notes/asset/clean.svg").is_file());

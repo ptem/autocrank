@@ -2007,7 +2007,7 @@
         var mountVal = (L.byId("lib-add-spool-mount") && L.byId("lib-add-spool-mount").value || "").trim();
         var noteVal = (L.byId("lib-add-spool-note") && L.byId("lib-add-spool-note").value || "").trim();
         if (!selectedSpoolFile && !targetVal) {
-          showFormErr(spoolForm, "Choose a local .spool file or paste a path or HTTPS URL.");
+          showFormErr(spoolForm, "Choose a local .spool file or paste an HTTPS URL or sha256 digest.");
           return;
         }
         var sub = spoolForm.querySelector('button[type="submit"]');

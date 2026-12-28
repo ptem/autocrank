@@ -99,6 +99,42 @@ pub fn list_figure_revisions(ws_root: &Path, thread: &str, fig_rel: &str) -> Vec
         .collect()
 }
 
+/// Read `.autocrank/lab/fig-revs/index.json` once and group entries for `thread` by relative path
+/// (newest-first) so polled status and side-bench renders avoid re-parsing `index.json` per figure.
+pub fn load_thread_figure_revisions(
+    ws_root: &Path,
+    thread: &str,
+) -> BTreeMap<String, Vec<FigRevEntry>> {
+    let idx_path = ws_root.join(".autocrank/lab/fig-revs/index.json");
+    let idx = read_fig_rev_index(&idx_path);
+    let prefix = format!("{thread}/");
+    let mut out: BTreeMap<String, Vec<FigRevEntry>> = BTreeMap::new();
+    for entry in idx.entries.into_iter().rev() {
+        if let Some(rel) = entry.rel_path.strip_prefix(&prefix) {
+            out.entry(rel.to_string()).or_default().push(entry);
+        }
+    }
+    out
+}
+
+/// Return `true` when `revert_figure_to_revision` would find a prior snapshot that differs from
+/// the file currently on disk (either 2+ stored revisions or 1 stored revision whose bytes differ
+/// from `file_path`).
+pub fn figure_has_revert_target(revs: &[FigRevEntry], file_path: &Path, file_size: u64) -> bool {
+    if revs.len() > 1 {
+        return true;
+    }
+    let Some(only) = revs.first() else {
+        return false;
+    };
+    if only.size_bytes != file_size {
+        return true;
+    }
+    crate::fsutil::read_regular_file_bounded(file_path, crate::fsutil::MAX_FIGURE_BYTES)
+        .map(|bytes| sha256_bytes(&bytes) != only.sha256)
+        .unwrap_or(false)
+}
+
 pub fn revert_figure_to_revision(
     ws_root: &Path,
     thread: &str,

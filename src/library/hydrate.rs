@@ -534,6 +534,13 @@ pub fn pdftoppm_available() -> bool {
 
 /// Cached page count lookup via `pdfinfo` (runs at most once per `(path, size, mtime)`).
 pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
+    cached_pdf_page_count_in_ws(None, path)
+}
+
+/// Workspace-aware cached page count lookup via `pdfinfo` (runs at most once per
+/// `(path, size, mtime)`). Passing `Some(ws_root)` applies that workspace's sandbox config
+/// even when the PDF lives outside the standard `library/blobs/` nesting depth.
+pub fn cached_pdf_page_count_in_ws(ws_root: Option<&Path>, path: &Path) -> Option<u32> {
     type CacheKey = (PathBuf, u64, u64, u32);
     static PAGE_CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<u32>>>> = OnceLock::new();
 
@@ -553,13 +560,14 @@ pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
     }
 
     let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    // Infer workspace root when `path` lives inside `<ws>/library/blobs/...`.
-    let ws_root_guess = path
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .filter(|ws| ws.join("project.toml").is_file());
-    let sb_cfg = load_effective_sandbox_config(ws_root_guess);
+    // Infer workspace root when `ws_root` is omitted and `path` lives inside `<ws>/library/blobs/...`.
+    let ws_root_eff = ws_root.or_else(|| {
+        path.parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|ws| ws.join("project.toml").is_file())
+    });
+    let sb_cfg = load_effective_sandbox_config(ws_root_eff);
     let sb_spec = SandboxSpec {
         surface: SandboxSurface::PdfParsers,
         network: NetworkPolicy::Deny,

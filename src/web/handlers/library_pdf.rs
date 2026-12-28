@@ -80,6 +80,30 @@ pub async fn library_pdf_page_handler(
         Ok(p) => p,
         Err(_) => return Err((StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response()),
     };
+    static PDFINFO_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let pdfinfo_sem = PDFINFO_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    let _info_permit = pdfinfo_sem
+        .acquire()
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "PDF probe unavailable").into_response())?;
+    let ws_root_for_info = state.root.clone();
+    let pdf_path_for_info = pdf_path.clone();
+    let max_pages = tokio::task::spawn_blocking(move || {
+        crate::library::cached_pdf_page_count_in_ws(Some(&ws_root_for_info), &pdf_path_for_info)
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(_info_permit);
+    if let Some(total) = max_pages
+        && page > total
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("PDF page {page} exceeds document length ({total} pages)"),
+        )
+            .into_response());
+    }
     if !pdftoppm_available() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,

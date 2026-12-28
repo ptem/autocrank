@@ -1152,6 +1152,7 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
                 "mtime_ms": a.mtime_ms,
                 "size": a.size_bytes,
                 "rev_count": a.rev_count,
+                "can_revert": a.can_revert,
             })
         })
         .collect();

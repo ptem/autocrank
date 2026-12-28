@@ -7,10 +7,10 @@ use crate::model::{
     SpoolSuspectRecord, SpoolTaintEntry, SpoolTrust, TaintCategory, ThreadStatus,
 };
 use crate::spool::{
-    BuiltSpoolSummary, SpoolBody, SpoolBuildSpec, SpoolDep, SpoolItem, SpoolReader, SpoolScope,
-    SpoolSymbol, build_spool_file, download_spool_url_into_store, find_hydrated_spool_blob,
-    find_local_spool_by_sha256, hash_file_sha256, install_spool_file_into_store,
-    open_mounted_spool, remove_spool_pins, save_spool_pins, save_spools_config,
+    BuiltSpoolSummary, ScopedSpoolTimeout, SpoolBody, SpoolBuildSpec, SpoolDep, SpoolItem,
+    SpoolReader, SpoolScope, SpoolSymbol, build_spool_file, commit_staged_spool,
+    find_hydrated_spool_blob, find_local_spool_by_sha256, hash_file_sha256, open_mounted_spool,
+    remove_spool_pins, save_spool_pins, save_spools_config, stage_spool_file, stage_spool_url,
 };
 use crate::workspace::{
     CardLinkField, ConventionEntryInput, Workspace, create_card_with_seed, update_claim_link,
@@ -107,20 +107,40 @@ pub struct PreparedSpoolAdd {
     pub item_count: usize,
 }
 
-/// Download or install a `.spool` file into the content-addressed store and verify its
-/// logical content hash and scan flags without holding any workspace lock. Accepts HTTPS URLs,
-/// local `.spool` file paths, or `sha256:<64-hex>` references already present in the machine store.
+const SPOOL_VALIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn validate_spool_blob(path: &Path) -> Result<(crate::spool::SpoolManifest, Vec<String>, usize)> {
+    let reader = SpoolReader::open(path)?;
+    let _guard = ScopedSpoolTimeout::arm(reader.interrupt_handle(), SPOOL_VALIDATE_TIMEOUT);
+    let mf = reader.manifest().clone();
+    let computed_ch = reader.compute_logical_content_hash()?;
+    if computed_ch != mf.content_hash {
+        bail!(
+            "spool `{}` failed logical content_hash verification (manifest `{}`, computed `{computed_ch}`)",
+            mf.name,
+            mf.content_hash
+        );
+    }
+    let scan_flags = reader.scan_for_flags()?;
+    let item_count = reader.item_count()?;
+    Ok((mf, scan_flags, item_count))
+}
+
+/// Stage and verify a `.spool` file before committing it into the content-addressed store,
+/// without holding any workspace lock. Accepts HTTPS URLs, local `.spool` file paths, or
+/// `sha256:<64-hex>` references already present in the machine store.
 pub async fn prepare_spool_add(target: &str) -> Result<PreparedSpoolAdd> {
     let trimmed = target.trim().to_string();
     if trimmed.is_empty() {
         bail!("spool target cannot be empty");
     }
     let mut source_urls: Vec<String> = Vec::new();
-    let (file_sha256, blob_path) = if trimmed.starts_with("https://")
+    let (file_sha256, staged_opt, existing_path) = if trimmed.starts_with("https://")
         || trimmed.starts_with("http://")
     {
         source_urls.push(trimmed.clone());
-        download_spool_url_into_store(&trimmed, None).await?
+        let (sha, staged) = stage_spool_url(&trimmed, None).await?;
+        (sha, Some(staged), None)
     } else if let Some(raw_sha) = trimmed.strip_prefix("sha256:") {
         let norm = raw_sha.trim().to_ascii_lowercase();
         if !crate::spool::store::is_valid_sha256_hex(&norm) {
@@ -132,39 +152,38 @@ pub async fn prepare_spool_add(target: &str) -> Result<PreparedSpoolAdd> {
         let p_verify = p.clone();
         let expected = norm.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-                let actual = crate::spool::store::hash_file_sha256_cached(&p_verify)?;
-                if actual != expected {
-                    bail!(
-                        "cached spool blob `{}` is corrupted on disk (expected `{expected}`, got `{actual}`)",
-                        p_verify.display()
-                    );
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| anyhow!("spool verify task failed: {e}"))??;
-        (norm, p)
+            let actual = crate::spool::store::hash_file_sha256_cached(&p_verify)?;
+            if actual != expected {
+                bail!(
+                    "cached spool blob `{}` is corrupted on disk (expected `{expected}`, got `{actual}`)",
+                    p_verify.display()
+                );
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow!("spool verify task failed: {e}"))??;
+        (norm, None, Some(p))
     } else {
         let local_path = PathBuf::from(&trimmed);
-        tokio::task::spawn_blocking(move || install_spool_file_into_store(&local_path))
+        let (sha, staged) = tokio::task::spawn_blocking(move || stage_spool_file(&local_path))
             .await
-            .map_err(|e| anyhow!("spool install task failed: {e}"))??
+            .map_err(|e| anyhow!("spool stage task failed: {e}"))??;
+        (sha, Some(staged), None)
     };
 
+    let sha_commit = file_sha256.clone();
     let (mf, scan_flags, item_count) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let reader = SpoolReader::open(&blob_path)?;
-        let mf = reader.manifest().clone();
-        let computed_ch = reader.compute_logical_content_hash()?;
-        if computed_ch != mf.content_hash {
-            bail!(
-                "spool `{}` failed logical content_hash verification (manifest `{}`, computed `{computed_ch}`)",
-                mf.name,
-                mf.content_hash
-            );
+        let path_to_check = match (&staged_opt, &existing_path) {
+            (Some(s), _) => s.path(),
+            (None, Some(p)) => p.as_path(),
+            (None, None) => bail!("missing spool blob to validate"),
+        };
+        let res = validate_spool_blob(path_to_check)?;
+        if let Some(staged) = staged_opt {
+            commit_staged_spool(staged, &sha_commit)?;
         }
-        let scan_flags = reader.scan_for_flags()?;
-        let item_count = reader.item_count()?;
-        Ok((mf, scan_flags, item_count))
+        Ok(res)
     })
     .await
     .map_err(|e| anyhow!("spool open/verify task failed: {e}"))??;
@@ -293,14 +312,15 @@ pub fn commit_prepared_spool_add(
     })
 }
 
-/// Hydrate a mounted spool from an uploaded local `.spool` file by verifying its SHA-256
-/// against `spools.toml` and installing it into the machine store.
+/// Hydrate a mounted spool from an uploaded local `.spool` file by staging it in `store/tmp`,
+/// verifying its SHA-256 and logical `content_hash` against `spools.toml`, and only then
+/// committing it into the content-addressed machine store.
 pub fn hydrate_spool_from_file(root: &Path, mount: &str, uploaded_path: &Path) -> Result<String> {
     let ws = Workspace::load(root)?;
     let Some(m) = ws.spools.get_mount(mount) else {
         bail!("unknown spool mount `@{mount}`");
     };
-    let (sha, blob_path) = install_spool_file_into_store(uploaded_path)?;
+    let (sha, staged) = stage_spool_file(uploaded_path)?;
     if sha != m.file_sha256 {
         bail!(
             "uploaded `.spool` SHA-256 ({}) does not match `@{mount}` in spools.toml (expected {})",
@@ -308,11 +328,15 @@ pub fn hydrate_spool_from_file(root: &Path, mount: &str, uploaded_path: &Path) -
             &m.file_sha256[..12.min(m.file_sha256.len())]
         );
     }
-    let reader = SpoolReader::open(&blob_path)?;
+    let reader = SpoolReader::open(staged.path())?;
+    let _guard = ScopedSpoolTimeout::arm(reader.interrupt_handle(), SPOOL_VALIDATE_TIMEOUT);
     let computed_ch = reader.compute_logical_content_hash()?;
     if computed_ch != m.content_hash {
         bail!("uploaded `.spool` failed logical content_hash verification for `@{mount}`");
     }
+    drop(_guard);
+    drop(reader);
+    commit_staged_spool(staged, &sha)?;
     Ok(sha)
 }
 
@@ -351,10 +375,29 @@ pub async fn spool_fetch(
         let mut hydrated = false;
         for dir in from_dirs {
             if let Some(found) = find_local_spool_by_sha256(dir, &m.file_sha256) {
-                install_spool_file_into_store(&found)?;
-                report.hydrated_local.push(mount.clone());
-                hydrated = true;
-                break;
+                let expected_file_sha = m.file_sha256.clone();
+                let expected_ch = m.content_hash.clone();
+                let res = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let (sha, staged) = stage_spool_file(&found)?;
+                    if sha != expected_file_sha {
+                        bail!(
+                            "staged local spool file_sha256 mismatch (expected `{expected_file_sha}`, got `{sha}`)"
+                        );
+                    }
+                    let (mf, _, _) = validate_spool_blob(staged.path())?;
+                    if mf.content_hash != expected_ch {
+                        bail!("staged local spool content_hash mismatch");
+                    }
+                    commit_staged_spool(staged, &sha)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| anyhow!("spool fetch verify task failed: {e}"))?;
+                if res.is_ok() {
+                    report.hydrated_local.push(mount.clone());
+                    hydrated = true;
+                    break;
+                }
             }
         }
         if hydrated {
@@ -362,13 +405,25 @@ pub async fn spool_fetch(
         }
         if !offline {
             for url in &m.sources {
-                if download_spool_url_into_store(url, Some(&m.file_sha256))
+                if let Ok((sha, staged)) = stage_spool_url(url, Some(&m.file_sha256)).await {
+                    let expected_ch = m.content_hash.clone();
+                    let ok = tokio::task::spawn_blocking(move || -> Result<()> {
+                        let (mf, _, _) = validate_spool_blob(staged.path())?;
+                        if mf.content_hash != expected_ch {
+                            bail!("staged remote spool content_hash mismatch");
+                        }
+                        commit_staged_spool(staged, &sha)?;
+                        Ok(())
+                    })
                     .await
-                    .is_ok()
-                {
-                    report.hydrated_remote.push(mount.clone());
-                    hydrated = true;
-                    break;
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some();
+                    if ok {
+                        report.hydrated_remote.push(mount.clone());
+                        hydrated = true;
+                        break;
+                    }
                 }
             }
         }
@@ -428,15 +483,19 @@ pub async fn spool_update(
         .ok_or_else(|| anyhow!("unknown spool mount `{mount}` in `spools.toml`"))?
         .clone();
 
-    let (new_sha256, new_blob) = if let Some(p) = from_file {
-        install_spool_file_into_store(p)?
+    let (new_sha256, staged_new) = if let Some(p) = from_file {
+        let local_path = p.to_path_buf();
+        tokio::task::spawn_blocking(move || stage_spool_file(&local_path))
+            .await
+            .map_err(|e| anyhow!("spool stage task failed: {e}"))??
     } else if let Some(url) = old_mount.sources.first() {
-        download_spool_url_into_store(url, None).await?
+        stage_spool_url(url, None).await?
     } else {
         bail!("spool `{mount}` has no remote `sources` URL; pass `--from <file.spool>`");
     };
 
-    let new_reader = SpoolReader::open(&new_blob)?;
+    let new_reader = SpoolReader::open(staged_new.path())?;
+    let _guard = ScopedSpoolTimeout::arm(new_reader.interrupt_handle(), SPOOL_VALIDATE_TIMEOUT);
     let new_mf = new_reader.manifest().clone();
     if new_mf.name != old_mount.pack_name {
         bail!(
@@ -562,7 +621,11 @@ pub async fn spool_update(
         }
     }
 
+    drop(_guard);
+    drop(new_reader);
+
     if !dry_run {
+        commit_staged_spool(staged_new, &new_sha256)?;
         let mut cfg = ws.spools.config.clone();
         if let Some(entry) = cfg.spools.get_mut(mount) {
             let changed_blob = entry.file_sha256 != new_sha256;
@@ -1406,6 +1469,63 @@ pub fn adopt_spool_symbol(
         bail!(
             "macro alias `{key}` must contain only ASCII letters (A-Z, a-z) so LaTeX and KaTeX can parse \\{key}"
         );
+    }
+    if let Some(reason) =
+        crate::spool::lint::validate_adoptable_spool_macro(&key, &tex_str, &exp_tex_str)
+    {
+        bail!("refusing to adopt unsafe spool macro `{key}`: {reason}");
+    }
+    let conv_to_entry = |k: &str, cv: &crate::model::Convention| -> (String, String, String) {
+        let (stem, tex) = match cv.effective_tex_macro(k) {
+            Some((cmd, exp)) => (cmd.trim_start_matches('\\').to_string(), exp),
+            None => (k.to_string(), cv.tex.clone().unwrap_or_default()),
+        };
+        (stem, tex, cv.expanded_tex.clone().unwrap_or_default())
+    };
+    let check_scope_cycle = |existing: Vec<(String, String, String)>| -> Result<()> {
+        let mut entries: Vec<(String, String, String)> = existing
+            .into_iter()
+            .filter(|(k, _, _)| k.as_str() != key)
+            .collect();
+        entries.push((key.clone(), tex_str.clone(), exp_tex_str.clone()));
+        let (cyclic_stems, _) = crate::spool::lint::analyze_scope_macro_cycles(
+            entries
+                .iter()
+                .map(|(k, t, e)| (k.as_str(), t.as_str(), e.as_str())),
+        );
+        if cyclic_stems.contains(&key) {
+            bail!(
+                "refusing to adopt spool macro `\\{key}`: introduces a macro expansion cycle with existing conventions"
+            );
+        }
+        Ok(())
+    };
+    match scope_thread {
+        Some(th) => {
+            let entries = ws
+                .effective_conventions(th)
+                .into_iter()
+                .map(|(k, (cv, _, _))| conv_to_entry(&k, cv))
+                .collect();
+            check_scope_cycle(entries)?;
+        }
+        None => {
+            let root_entries = ws
+                .conventions
+                .symbols
+                .iter()
+                .map(|(k, cv)| conv_to_entry(k, cv))
+                .collect();
+            check_scope_cycle(root_entries)?;
+            for th in ws.threads.keys() {
+                let th_entries = ws
+                    .effective_conventions(th)
+                    .into_iter()
+                    .map(|(k, (cv, _, _))| conv_to_entry(&k, cv))
+                    .collect();
+                check_scope_cycle(th_entries)?;
+            }
+        }
     }
     let target_syms = match scope_thread {
         Some(th) => ws.threads.get(th).map(|td| &td.conventions.symbols),

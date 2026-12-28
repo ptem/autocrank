@@ -273,10 +273,6 @@ fn seed_blob_digest_cache_in(store: Option<&Path>, path: &Path, sha256: &str) {
     }
 }
 
-fn seed_blob_digest_cache(path: &Path, sha256: &str) {
-    seed_blob_digest_cache_in(None, path, sha256);
-}
-
 fn evict_paths_from_digest_cache(root: &Path, removed: &[PathBuf]) {
     if removed.is_empty() {
         return;
@@ -358,9 +354,41 @@ pub(crate) fn clear_mem_digest_cache_for_test() {
 }
 
 #[cfg(unix)]
+fn set_private_dir_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_mode(_path: &Path) {}
+
+/// Create `store` (setting `0o700` on Unix only when newly created so a pre-existing shared
+/// `AUTOCRANK_SPOOL_DIR` retains its permissions) and each nested relative directory component
+/// inside it with owner-only (`0o700`) permissions on Unix.
+pub(crate) fn ensure_store_subdir_private(store: &Path, rel_parts: &[&str]) -> Result<PathBuf> {
+    let store_existed = store.exists();
+    fs::create_dir_all(store)
+        .with_context(|| format!("create spool store root `{}`", store.display()))?;
+    if !store_existed {
+        set_private_dir_mode(store);
+    }
+    let mut cur = store.to_path_buf();
+    for part in rel_parts {
+        cur.push(part);
+        let existed = cur.exists();
+        fs::create_dir_all(&cur)
+            .with_context(|| format!("create spool store directory `{}`", cur.display()))?;
+        if !existed {
+            set_private_dir_mode(&cur);
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg(unix)]
 fn set_readonly_blob_mode(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o444));
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o400));
 }
 
 #[cfg(not(unix))]
@@ -371,22 +399,22 @@ fn set_readonly_blob_mode(path: &Path) {
     }
 }
 
-/// Copy a local `.spool` file into the content-addressed machine store (`0444`, atomic rename)
-/// in a single streaming pass (computing SHA-256 while staging) and return `(sha256, dest_path)`.
-pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf)> {
+/// Stage a local `.spool` file into a private (`0o600`, `O_EXCL`) temporary file under
+/// `<store>/tmp/` while computing its SHA-256 in one streaming pass. Call
+/// `commit_staged_spool_in` only after verifying the staged SQLite `.spool`.
+pub fn stage_spool_file(src_path: &Path) -> Result<(String, tempfile::NamedTempFile)> {
     let store = spool_store_root()?;
-    install_spool_file_into_store_in(&store, src_path)
+    stage_spool_file_in(&store, src_path)
 }
 
-pub(crate) fn install_spool_file_into_store_in(
+pub(crate) fn stage_spool_file_in(
     store: &Path,
     src_path: &Path,
-) -> Result<(String, PathBuf)> {
+) -> Result<(String, tempfile::NamedTempFile)> {
     if !src_path.is_file() {
         bail!("spool file `{}` does not exist", src_path.display());
     }
-    let tmp_dir = store.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = ensure_store_subdir_private(store, &["tmp"])?;
     let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)?;
     let mut src = fs::File::open(src_path)?;
     let mut hasher = Sha256::new();
@@ -401,82 +429,86 @@ pub(crate) fn install_spool_file_into_store_in(
     }
     tmp.as_file().sync_all()?;
     let sha = hex::encode(hasher.finalize());
-    let dest = store
-        .join("blobs")
-        .join("sha256")
-        .join(&sha[..2])
-        .join(format!("{sha}.spool"));
-    if dest.is_file() {
-        if hash_file_sha256_cached_in(Some(store), &dest)
-            .ok()
-            .as_deref()
-            == Some(sha.as_str())
-        {
-            drop(tmp);
-            return Ok((sha, dest));
-        }
-        let _ = remove_readonly_blob(&dest);
-    }
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow!("spool destination has no parent"))?;
-    fs::create_dir_all(parent)?;
-    tmp.persist(&dest)
-        .map_err(|e| anyhow!("persist spool blob: {}", e.error))?;
-    set_readonly_blob_mode(&dest);
-    seed_blob_digest_cache_in(Some(store), &dest, &sha);
-    Ok((sha, dest))
+    Ok((sha, tmp))
 }
 
-/// Download a `.spool` file from a public HTTPS URL directly into a temp file in the machine store,
-/// verify optional `expected_sha256`, move atomically to its content-addressed blob path (`0444`),
-/// and return `(sha256, dest_path)`.
-pub async fn download_spool_url_into_store(
+/// Stream a public HTTPS `.spool` download into a private (`0o600`, `O_EXCL`) temporary file
+/// under `<store>/tmp/` and verify optional `expected_sha256` without committing to `blobs/`.
+pub async fn stage_spool_url(
     url_str: &str,
     expected_sha256: Option<&str>,
-) -> Result<(String, PathBuf)> {
+) -> Result<(String, tempfile::NamedTempFile)> {
     let store = spool_store_root()?;
-    let tmp_dir = store.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staged = tmp_dir.join(format!("download-{}-{seq}.part", std::process::id()));
-    let res = crate::fetch::download_url_to_file_sha256(
+    stage_spool_url_in(&store, url_str, expected_sha256).await
+}
+
+pub(crate) async fn stage_spool_url_in(
+    store: &Path,
+    url_str: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(String, tempfile::NamedTempFile)> {
+    let tmp_dir = ensure_store_subdir_private(store, &["tmp"])?;
+    let (_bytes, sha, tmp) = crate::fetch::download_url_to_tempfile_sha256(
         url_str,
-        &staged,
+        &tmp_dir,
         MAX_SPOOL_DOWNLOAD_BYTES,
         60,
         "spool",
     )
-    .await;
-    let (_bytes, sha) = match res {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_file(&staged);
-            return Err(e);
-        }
-    };
+    .await?;
     if let Some(exp) = expected_sha256
         && !exp.eq_ignore_ascii_case(&sha)
     {
-        let _ = fs::remove_file(&staged);
         bail!("downloaded spool SHA-256 mismatch: expected `{exp}`, got `{sha}`");
     }
-    let dest = spool_blob_path(&sha)?;
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow!("spool destination has no parent"))?;
-    fs::create_dir_all(parent)?;
-    if dest.is_file() && hash_file_sha256(&dest).ok().as_deref() == Some(sha.as_str()) {
-        let _ = fs::remove_file(&staged);
-        return Ok((sha, dest));
+    Ok((sha, tmp))
+}
+
+/// Persist an already-validated staged `.spool` temporary file into its content-addressed
+/// `<store>/blobs/sha256/<ab>/<sha256>.spool` path (`0o400`, atomic rename).
+pub fn commit_staged_spool(staged: tempfile::NamedTempFile, sha: &str) -> Result<PathBuf> {
+    let store = spool_store_root()?;
+    commit_staged_spool_in(&store, staged, sha)
+}
+
+pub(crate) fn commit_staged_spool_in(
+    store: &Path,
+    staged: tempfile::NamedTempFile,
+    sha: &str,
+) -> Result<PathBuf> {
+    let norm = sha.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&norm) {
+        bail!("invalid spool sha256 `{sha}`");
     }
-    if dest.exists() {
+    let bucket_dir = ensure_store_subdir_private(store, &["blobs", "sha256", &norm[..2]])?;
+    let dest = bucket_dir.join(format!("{norm}.spool"));
+    if dest.is_file() {
+        if hash_file_sha256_cached_in(Some(store), &dest)
+            .ok()
+            .as_deref()
+            == Some(norm.as_str())
+        {
+            drop(staged);
+            set_readonly_blob_mode(&dest);
+            return Ok(dest);
+        }
         let _ = remove_readonly_blob(&dest);
     }
-    fs::rename(&staged, &dest).with_context(|| format!("move spool into {}", dest.display()))?;
+    staged
+        .persist(&dest)
+        .map_err(|e| anyhow!("persist spool blob: {}", e.error))?;
     set_readonly_blob_mode(&dest);
-    seed_blob_digest_cache(&dest, &sha);
+    seed_blob_digest_cache_in(Some(store), &dest, &norm);
+    Ok(dest)
+}
+
+#[cfg(test)]
+pub(crate) fn install_spool_file_into_store_in(
+    store: &Path,
+    src_path: &Path,
+) -> Result<(String, PathBuf)> {
+    let (sha, staged) = stage_spool_file_in(store, src_path)?;
+    let dest = commit_staged_spool_in(store, staged, &sha)?;
     Ok((sha, dest))
 }
 
@@ -629,7 +661,7 @@ fn remove_readonly_blob(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     #[cfg(not(unix))]
     {

@@ -10,7 +10,10 @@ mod tests;
 mod trails;
 mod validate;
 
-pub use fig_revs::{list_figure_revisions, revert_figure_to_revision, snapshot_figure_revision};
+pub use fig_revs::{
+    FigRevEntry, figure_has_revert_target, load_thread_figure_revisions, revert_figure_to_revision,
+    snapshot_figure_revision,
+};
 pub use trails::{
     SpawnTrailArgs, TrailMetaPatch, TrailStatus, insert_trail_backlink, parse_trail_meta,
     route_snippet_for_single_card, spawn_trail_from_note, update_trail_meta_in_raw,

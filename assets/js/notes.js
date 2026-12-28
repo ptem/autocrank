@@ -37,6 +37,8 @@
     })(),
     railLeftWasHidden: null,
     figMtimes: {},
+    figRevs: {},
+    figCanRevert: {},
     scriptsByRel: {},
     scriptRunsByRel: {},
     scriptJob: null,
@@ -56,7 +58,11 @@
   function figStamp(f) {
     return String(f && f.mtime_ms ? f.mtime_ms : 0) + ":" + String(f && f.size ? f.size : 0);
   }
-  (meta.figures || []).forEach(function (f) { state.figMtimes[f.rel] = figStamp(f); });
+  (meta.figures || []).forEach(function (f) {
+    state.figMtimes[f.rel] = figStamp(f);
+    state.figRevs[f.rel] = typeof f.rev_count === "number" ? f.rev_count : 0;
+    state.figCanRevert[f.rel] = typeof f.can_revert === "boolean" ? f.can_revert : (state.figRevs[f.rel] > 1);
+  });
   (meta.scripts || []).forEach(function (s) { state.scriptsByRel[s.rel] = s; });
   if (meta.staged_plan_json) {
     try { state.stagedPlan = JSON.parse(meta.staged_plan_json); } catch (_) {}
@@ -451,7 +457,8 @@
     var revBtn = document.getElementById("lab-fig-revert-btn");
     if (revBtn) {
       revBtn.setAttribute("data-lab-revert-fig", rel);
-      revBtn.hidden = !(revs && revs > 1);
+      var canRev = (typeof state.figCanRevert[rel] === "boolean") ? state.figCanRevert[rel] : !!(revs && revs > 1);
+      revBtn.hidden = !canRev;
     }
     var staleBar = document.getElementById("lab-fig-stale-bar");
     if (staleBar) staleBar.hidden = true;
@@ -550,7 +557,8 @@
       if (!state.activeFig) return;
       var stage = document.getElementById("lab-fig-stage");
       var ext = stage ? stage.getAttribute("data-active-ext") : "";
-      showFigureInBench(state.activeFig, ext, 2, Date.now());
+      var revs = state.figRevs[state.activeFig] || 0;
+      showFigureInBench(state.activeFig, ext, revs, Date.now());
     });
   }
 
@@ -2847,6 +2855,15 @@
         var userTyping = !!(state.inlineSec || (dom.isTypingInput && dom.isTypingInput(document.activeElement)));
         figsList.forEach(function (f) {
           var stamp = figStamp(f);
+          var revs = typeof f.rev_count === "number" ? f.rev_count : 0;
+          var canRev = typeof f.can_revert === "boolean" ? f.can_revert : (revs > 1);
+          state.figRevs[f.rel] = revs;
+          state.figCanRevert[f.rel] = canRev;
+          var btn = document.querySelector('[data-lab-select-fig="' + CSS.escape(f.rel) + '"]');
+          if (btn) {
+            btn.setAttribute("data-fig-revs", String(revs));
+            btn.setAttribute("data-fig-can-revert", canRev ? "1" : "0");
+          }
           var prev = state.figMtimes[f.rel];
           if (prev !== undefined && stamp !== prev) {
             state.figMtimes[f.rel] = stamp;
@@ -2857,7 +2874,7 @@
                 var staleBar = document.getElementById("lab-fig-stale-bar");
                 if (staleBar) staleBar.hidden = false;
                 var revBtn = document.getElementById("lab-fig-revert-btn");
-                if (revBtn) revBtn.hidden = false;
+                if (revBtn) revBtn.hidden = !canRev;
               }
             } else {
               refreshInlineFigure(f.rel, f.mtime_ms || Date.now(), false);
@@ -2865,12 +2882,15 @@
                 var img = document.getElementById("lab-fig-img");
                 if (img) img.setAttribute("src", assetUrl(f.rel, f.mtime_ms || Date.now()));
                 var revBtn2 = document.getElementById("lab-fig-revert-btn");
-                if (revBtn2) revBtn2.hidden = false;
+                if (revBtn2) revBtn2.hidden = !canRev;
               }
             }
           } else if (prev === undefined) {
             state.figMtimes[f.rel] = stamp;
             newFigAdded = true;
+          } else if (state.activeFig === f.rel) {
+            var revBtnSync = document.getElementById("lab-fig-revert-btn");
+            if (revBtnSync) revBtnSync.hidden = !canRev;
           }
         });
         if (newFigAdded || figUpdated) {

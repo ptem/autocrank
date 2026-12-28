@@ -8,12 +8,12 @@ pub mod store;
 pub use builder::{BuiltSpoolSummary, SpoolBuildSpec, build_spool_file};
 pub use import::{SpoolImportOptions, import_spool_from_jsonl};
 pub use lint::{SpoolInspectOptions, inspect_spool_file, lint_spool_file};
-pub use reader::{SpoolReader, SpoolShared, is_sqlite_interrupted};
+pub use reader::{ScopedSpoolTimeout, SpoolReader, SpoolShared, is_sqlite_interrupted};
 pub use schema::*;
 pub use store::{
-    SpoolPruneTarget, download_spool_url_into_store, find_hydrated_spool_blob,
-    find_local_spool_by_sha256, hash_file_sha256, hash_file_sha256_cached,
-    install_spool_file_into_store, is_valid_sha256_hex, list_cached_spools, prune_cached_spools,
+    SpoolPruneTarget, commit_staged_spool, find_hydrated_spool_blob, find_local_spool_by_sha256,
+    hash_file_sha256, hash_file_sha256_cached, is_valid_sha256_hex, list_cached_spools,
+    prune_cached_spools, stage_spool_file, stage_spool_url,
 };
 
 use crate::fsutil::{atomic_write_bytes, is_valid_slug};
@@ -1129,5 +1129,86 @@ mod tests {
             !cache_after.contains(&sha),
             "prune must evict deleted blob from digest-cache.json"
         );
+    }
+
+    #[test]
+    fn hardened_spool_reader_rejects_hostile_sqlite_objects_and_enforces_private_store_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("valid.spool");
+        let spec = SpoolBuildSpec {
+            name: "safe-pack".to_string(),
+            kind: "corpus".to_string(),
+            version: "1.0.0".to_string(),
+            built_at: "2026-01-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        build_spool_file(&base_path, &spec).unwrap();
+        assert!(SpoolReader::open(&base_path).is_ok());
+        assert!(SpoolReader::inspect_blob_manifest_only(&base_path).is_ok());
+
+        // Hostile view, trigger, unknown table, expression index, generated column (AS(...) and
+        // AS/**/(...)), and commented FTS4 virtual table must all fail closed.
+        for (tag, ddl) in [
+            ("view", "CREATE VIEW evil_v AS SELECT 1"),
+            (
+                "trigger",
+                "CREATE TRIGGER evil_t AFTER INSERT ON manifest BEGIN SELECT 1; END",
+            ),
+            ("extra_table", "CREATE TABLE evil_tbl (x TEXT)"),
+            (
+                "expr_index",
+                "CREATE INDEX idx_evil_expr ON items(lower(title))",
+            ),
+            (
+                "generated_col",
+                "DROP TABLE retired; CREATE TABLE retired (old_id TEXT PRIMARY KEY, reason TEXT AS(printf('%s','x')))",
+            ),
+            (
+                "commented_generated",
+                "DROP TABLE retired; CREATE TABLE retired (old_id TEXT PRIMARY KEY, reason TEXT AS/**/(printf('%s','x')))",
+            ),
+            (
+                "commented_fts4",
+                "DROP TABLE fts; CREATE VIRTUAL TABLE fts USING fts4(title /* using fts5( */)",
+            ),
+        ] {
+            let hostile = dir.path().join(format!("hostile-{tag}.spool"));
+            std::fs::copy(&base_path, &hostile).unwrap();
+            let conn = rusqlite::Connection::open(&hostile).unwrap();
+            conn.execute_batch(ddl).unwrap();
+            drop(conn);
+            assert!(
+                SpoolReader::open(&hostile).is_err(),
+                "SpoolReader::open must reject hostile SQLite {tag}"
+            );
+            assert!(
+                SpoolReader::inspect_blob_manifest_only(&hostile).is_err(),
+                "inspect_blob_manifest_only must reject hostile SQLite {tag}"
+            );
+        }
+
+        // Store directories must be 0o700 and committed blobs must be 0o400 on Unix.
+        let store_dir = dir.path().join("priv-store");
+        let (_sha, dest) = store::install_spool_file_into_store_in(&store_dir, &base_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root_mode = std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777;
+            let blobs_mode = std::fs::metadata(store_dir.join("blobs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let tmp_mode = std::fs::metadata(store_dir.join("tmp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let blob_mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(root_mode, 0o700, "store root must be 0o700");
+            assert_eq!(blobs_mode, 0o700, "store blobs dir must be 0o700");
+            assert_eq!(tmp_mode, 0o700, "store tmp dir must be 0o700");
+            assert_eq!(blob_mode, 0o400, "committed spool blob must be 0o400");
+        }
     }
 }

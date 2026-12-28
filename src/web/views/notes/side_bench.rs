@@ -1,4 +1,4 @@
-use crate::crystallize::list_figure_revisions;
+use crate::crystallize::{FigRevEntry, figure_has_revert_target, load_thread_figure_revisions};
 use crate::markdown::{escape_html, extract_trail_refs};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, EpistemicState, NoteDoc};
@@ -7,7 +7,7 @@ use crate::web::types::{
     percent_encode_query,
 };
 use crate::workspace::{ThreadData, Workspace};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -26,18 +26,18 @@ pub(super) fn collect_lab_assets(
     ) else {
         return Vec::new();
     };
+    let rev_map = load_thread_figure_revisions(&ws.root, &td.slug);
     let mut out = Vec::new();
-    collect_lab_assets_rec(ws, td, &fig_dir, &fig_dir, note_raw, 0, &mut out);
+    collect_lab_assets_rec(&fig_dir, &fig_dir, note_raw, &rev_map, 0, &mut out);
     out.sort_by(|a, b| b.referenced.cmp(&a.referenced).then(a.rel.cmp(&b.rel)));
     out
 }
 
 fn collect_lab_assets_rec(
-    ws: &Workspace,
-    td: &ThreadData,
     base: &Path,
     dir: &Path,
     note_raw: &str,
+    rev_map: &BTreeMap<String, Vec<FigRevEntry>>,
     depth: usize,
     out: &mut Vec<LabAssetItem>,
 ) {
@@ -58,7 +58,7 @@ fn collect_lab_assets_rec(
         }
         let p = entry.path();
         if ft.is_dir() {
-            collect_lab_assets_rec(ws, td, base, &p, note_raw, depth + 1, out);
+            collect_lab_assets_rec(base, &p, note_raw, rev_map, depth + 1, out);
             continue;
         }
         if !p.is_file() {
@@ -87,7 +87,9 @@ fn collect_lab_assets_rec(
             .unwrap_or(0);
         let needle = format!("figures/{rel}");
         let referenced = note_raw.contains(&needle);
-        let rev_count = list_figure_revisions(&ws.root, &td.slug, &rel).len();
+        let revs = rev_map.get(&rel).map(Vec::as_slice).unwrap_or(&[]);
+        let rev_count = revs.len();
+        let can_revert = figure_has_revert_target(revs, &p, md.len());
         out.push(LabAssetItem {
             rel,
             ext,
@@ -95,6 +97,7 @@ fn collect_lab_assets_rec(
             size_bytes: md.len(),
             referenced,
             rev_count,
+            can_revert,
         });
     }
 }
@@ -581,7 +584,7 @@ fn render_figure_panel(
     let revert_btn = if mode.is_read_only() {
         String::new()
     } else {
-        let hide_rev = if first.rev_count > 1 { "" } else { " hidden" };
+        let hide_rev = if first.can_revert { "" } else { " hidden" };
         format!(
             r#"<button type="button" id="lab-fig-revert-btn" class="lab-mini-btn" data-lab-revert-fig="{first_rel_esc}"{hide_rev}>Revert</button>"#
         )
@@ -592,7 +595,7 @@ fn render_figure_panel(
     let mut other_cnt = 0usize;
     for (idx, item) in assets.iter().enumerate() {
         let row = format!(
-            r#"<button type="button" class="lab-asset-row{act}" data-lab-select-fig="{rel}" data-fig-ext="{ext}" data-fig-url="{url}" data-fig-revs="{revs}">
+            r#"<button type="button" class="lab-asset-row{act}" data-lab-select-fig="{rel}" data-fig-ext="{ext}" data-fig-url="{url}" data-fig-revs="{revs}" data-fig-can-revert="{can_rev}">
   <span class="truncate">{rel}</span>
   <span class="mono small muted">{ext}</span>
 </button>"#,
@@ -601,6 +604,7 @@ fn render_figure_panel(
             ext = escape_html(&item.ext),
             url = escape_html(&asset_url(thread, &item.rel)),
             revs = item.rev_count,
+            can_rev = if item.can_revert { "1" } else { "0" },
         );
         if item.referenced {
             ref_list.push_str(&row);
@@ -636,6 +640,14 @@ fn render_figure_panel(
         )
     };
 
+    let open_raw_link = if mode.is_static_export() {
+        String::new()
+    } else {
+        format!(
+            r#"<a id="lab-fig-open-raw" class="lab-mini-link" href="{first_url}" target="_blank" rel="noopener">Open</a>"#
+        )
+    };
+
     format!(
         r#"<div class="lab-bench-panel" data-bench-panel="figure"{hidden}>
   {drop_zone}
@@ -643,7 +655,7 @@ fn render_figure_panel(
     <code id="lab-fig-name" class="truncate">notes/figures/{first_rel_esc}</code>
     <div class="lab-stage-actions">
       {revert_btn}
-      <a id="lab-fig-open-raw" class="lab-mini-link" href="{first_url}" target="_blank" rel="noopener">Open</a>
+      {open_raw_link}
     </div>
   </div>
   <div id="lab-fig-stale-bar" class="lab-fig-stale-bar" hidden>
