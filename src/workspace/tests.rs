@@ -2127,3 +2127,85 @@ fn convention_override_revert_and_promote_enforce_settled_and_transitive_locks()
         "lock error must name t1/def-ex-ctx: {ctx_err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn workspace_load_and_strict_evidence_reject_symlinks_oversized_and_quarantine_bad_spools() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "sec-1b", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim One", CardKind::Claim).unwrap();
+
+    // 1. Symlinked evidence file is recorded in parse_errors + invalid_evidence and rejected by read_evidence_strict.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_ev = outside.path().join("fake.json");
+    fs::write(&outside_ev, "{}\n").unwrap();
+    fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+    symlink(&outside_ev, root.join(".evidence/t1/c1.json")).unwrap();
+
+    let ws_sym = Workspace::load(root).unwrap();
+    assert!(
+        ws_sym.threads["t1"].invalid_evidence.contains_key("c1"),
+        "symlinked evidence file must populate invalid_evidence"
+    );
+    assert!(
+        read_evidence_strict(root, "t1", "c1").is_err(),
+        "read_evidence_strict must fail closed on symlinked evidence file"
+    );
+    fs::remove_file(root.join(".evidence/t1/c1.json")).unwrap();
+
+    // 2. Oversized (> 16 MiB) evidence file fails closed in BOTH Workspace::load and read_evidence_strict.
+    let big_file = root.join(".evidence/t1/c1.json");
+    let f = fs::File::create(&big_file).unwrap();
+    f.set_len(crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES + 1024)
+        .unwrap();
+    drop(f);
+    let ws_big = Workspace::load(root).unwrap();
+    assert!(ws_big.threads["t1"].invalid_evidence.contains_key("c1"));
+    assert!(
+        read_evidence_strict(root, "t1", "c1").is_err(),
+        "read_evidence_strict must enforce 16 MiB cap"
+    );
+    fs::remove_file(&big_file).unwrap();
+
+    // 3. Symlinked card file records parse_error instead of silently disappearing.
+    let outside_md = outside.path().join("evil.md");
+    fs::write(
+        &outside_md,
+        "+++\ntitle = \"Evil\"\n+++\n## Statement\nHi\n",
+    )
+    .unwrap();
+    symlink(&outside_md, root.join("threads/t1/cards/evil.md")).unwrap();
+    let ws_card_sym = Workspace::load(root).unwrap();
+    assert!(
+        ws_card_sym.threads["t1"]
+            .parse_errors
+            .iter()
+            .any(|e| e.contains("evil.md") && e.contains("symlink")),
+        "symlinked card file must emit parse_error, got: {:?}",
+        ws_card_sym.threads["t1"].parse_errors
+    );
+    fs::remove_file(root.join("threads/t1/cards/evil.md")).unwrap();
+
+    // 4. Quarantined invalid mount in spools.toml preserves valid mounts and can be removed cleanly.
+    let good_sha = "a".repeat(64);
+    let good_ch = "b".repeat(64);
+    fs::write(
+        root.join("spools.toml"),
+        format!(
+            "[spools.good]\npack_name = \"good\"\nkind = \"library\"\nfile_sha256 = \"{good_sha}\"\ncontent_hash = \"{good_ch}\"\n\n[spools.\"../bad\"]\npack_name = \"bad\"\nkind = \"library\"\nfile_sha256 = \"not-hex\"\ncontent_hash = \"{good_ch}\"\n"
+        ),
+    )
+    .unwrap();
+    let ws_sp = Workspace::load(root).unwrap();
+    assert!(ws_sp.spools.get_mount("good").is_some());
+    assert!(ws_sp.spools.invalid_mounts.contains_key("../bad"));
+    assert!(ws_sp.spools.config_error.is_some());
+    crate::workspace_ops::spool_remove(root, "../bad", true).unwrap();
+    let ws_sp_after = Workspace::load(root).unwrap();
+    assert!(ws_sp_after.spools.get_mount("good").is_some());
+    assert!(ws_sp_after.spools.invalid_mounts.is_empty());
+    assert!(ws_sp_after.spools.config_error.is_none());
+}

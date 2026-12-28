@@ -361,6 +361,16 @@ pub async fn spool_fetch(
     offline: bool,
 ) -> Result<SpoolFetchReport> {
     let ws = Workspace::load(root)?;
+    if let Some(m) = mount_filter
+        && let Some(reason) = ws.spools.invalid_mounts.get(m)
+    {
+        bail!("spool mount `{m}` in `spools.toml` is invalid: {reason}");
+    }
+    if mount_filter.is_none()
+        && let Some(ref err) = ws.spools.config_error
+    {
+        bail!("cannot fetch spools while `spools.toml` has errors: {err}");
+    }
     let mut report = SpoolFetchReport::default();
     for (mount, m) in &ws.spools.config.spools {
         if mount_filter.is_some_and(|f| f != mount) {
@@ -477,6 +487,12 @@ pub async fn spool_update(
     dry_run: bool,
 ) -> Result<SpoolUpdateReport> {
     let ws = Workspace::load(root)?;
+    if let Some(reason) = ws.spools.invalid_mounts.get(mount) {
+        bail!("spool mount `{mount}` in `spools.toml` is invalid: {reason}");
+    }
+    if let Some(ref err) = ws.spools.config_error {
+        bail!("cannot update spools while `spools.toml` has errors: {err}");
+    }
     let old_mount = ws
         .spools
         .get_mount(mount)
@@ -658,25 +674,48 @@ pub async fn spool_update(
 
 pub fn spool_remove(root: &Path, mount: &str, force: bool) -> Result<usize> {
     let ws = Workspace::load(root)?;
-    if ws.spools.get_mount(mount).is_none() {
+    let is_quarantined = ws.spools.invalid_mounts.contains_key(mount);
+    if ws.spools.get_mount(mount).is_none() && !is_quarantined {
         bail!("unknown spool mount `{mount}` in `spools.toml`");
     }
-    let citers = find_spool_citers(&ws, mount, None);
+    let citers = if is_quarantined {
+        Vec::new()
+    } else {
+        find_spool_citers(&ws, mount, None)
+    };
     if !citers.is_empty() && !force {
         bail!(
             "refusing to remove spool `{mount}`: cited by {} active card(s) (pass `--force` to detach anyway)",
             citers.len()
         );
     }
-    let mut cfg = ws.spools.config.clone();
-    cfg.spools.remove(mount);
-    save_spools_config(root, &cfg)?;
-    remove_spool_pins(root, mount);
+    if !ws.spools.invalid_mounts.is_empty() {
+        // When removing a quarantined bad entry (or when other invalid mounts exist), remove
+        // strictly from the parsed raw `spools.toml` so valid mounts stay intact and users can
+        // recover from a bad entry without hand-editing `spools.toml`.
+        let cfg_path = root.join("spools.toml");
+        let raw_bytes = crate::fsutil::read_regular_file_bounded(&cfg_path, 16 * 1024 * 1024)
+            .with_context(|| format!("read {}", cfg_path.display()))?;
+        let raw = String::from_utf8(raw_bytes)?;
+        let mut cfg: crate::model::SpoolsConfig = toml::from_str(&raw)?;
+        cfg.spools.remove(mount);
+        save_spools_config(root, &cfg)?;
+    } else {
+        let mut cfg = ws.spools.config.clone();
+        cfg.spools.remove(mount);
+        save_spools_config(root, &cfg)?;
+    }
+    if crate::identifiers::is_valid_spool_mount(mount) {
+        remove_spool_pins(root, mount);
+    }
     Ok(citers.len())
 }
 
 pub fn spool_set_trust(root: &Path, mount: &str, trust: SpoolTrust) -> Result<String> {
     let ws = Workspace::load(root)?;
+    if let Some(err) = &ws.spools.config_error {
+        bail!("cannot modify spool trust while `spools.toml` has errors: {err}");
+    }
     let mut cfg = ws.spools.config.clone();
     let entry = cfg
         .spools
@@ -692,6 +731,9 @@ pub fn spool_set_trust(root: &Path, mount: &str, trust: SpoolTrust) -> Result<St
 /// On miss, checks `retired` redirects and top-3 FTS hits for an actionable error message.
 pub fn pin_spool_item_for_link(root: &Path, mount: &str, item_id: &str) -> Result<SpoolPinEntry> {
     let ws = Workspace::load(root)?;
+    if let Some(err) = ws.spools.invalid_mounts.get(mount) {
+        bail!("cannot pin item from invalid spool mount `{mount}`: {err}");
+    }
     let m = ws
         .spools
         .get_mount(mount)
@@ -751,7 +793,13 @@ pub fn set_spool_item_suspect(
     reason: &str,
     clear: bool,
 ) -> Result<()> {
+    if !crate::identifiers::is_valid_spool_mount(mount) {
+        bail!("invalid spool mount `{mount}`");
+    }
     let ws = Workspace::load(root)?;
+    if let Some(err) = ws.spools.invalid_mounts.get(mount) {
+        bail!("spool mount `{mount}` in `spools.toml` is invalid: {err}");
+    }
     let m = ws
         .spools
         .get_mount(mount)
@@ -1185,15 +1233,21 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
 
 pub fn spool_bundle(root: &Path, out_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let ws = Workspace::load(root)?;
+    if let Some(err) = &ws.spools.config_error {
+        bail!("refusing to bundle spools while `spools.toml` has errors: {err}");
+    }
     fs::create_dir_all(out_dir)?;
     let mut copied = Vec::new();
     for (mount, m) in &ws.spools.config.spools {
+        if !crate::identifiers::is_valid_spool_mount(mount) {
+            bail!("invalid spool mount `{mount}` in `spools.toml`");
+        }
         let Some(blob) = find_hydrated_spool_blob(&m.file_sha256) else {
             bail!(
                 "spool `{mount}` is not downloaded locally; run `autocrank spool fetch {mount}` before bundling"
             );
         };
-        let short = &m.file_sha256[..8.min(m.file_sha256.len())];
+        let short: String = m.file_sha256.chars().take(8).collect();
         let dest = out_dir.join(format!("{mount}-{short}.spool"));
         fs::copy(&blob, &dest)
             .with_context(|| format!("copy spool `{mount}` to {}", dest.display()))?;

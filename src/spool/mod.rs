@@ -16,7 +16,7 @@ pub use store::{
     prune_cached_spools, stage_spool_file, stage_spool_url,
 };
 
-use crate::fsutil::{atomic_write_bytes, is_valid_slug};
+use crate::fsutil::atomic_write_bytes;
 use crate::model::{SpoolPinsFile, SpoolWorkspaceState, SpoolsConfig};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,19 +26,43 @@ use std::path::Path;
 /// Load workspace flat-file spool declarations (`spools.toml`) and CLI-owned pins
 /// (`.evidence/_spools/<mount>.json`) without opening any SQLite `.spool` files.
 pub fn load_spools_workspace_state(root: &Path) -> SpoolWorkspaceState {
+    const MAX_SPOOL_META_BYTES: u64 = 16 * 1024 * 1024;
     let mut state = SpoolWorkspaceState::default();
     let cfg_path = root.join("spools.toml");
-    if cfg_path.is_file() {
-        match fs::read_to_string(&cfg_path)
+    if fs::symlink_metadata(&cfg_path).is_ok() {
+        match crate::fsutil::read_regular_file_bounded(&cfg_path, MAX_SPOOL_META_BYTES)
             .with_context(|| format!("read {}", cfg_path.display()))
+            .and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .with_context(|| format!("decode UTF-8 {}", cfg_path.display()))
+            })
             .and_then(|raw| {
                 toml::from_str::<SpoolsConfig>(&raw)
                     .with_context(|| format!("parse {}", cfg_path.display()))
             }) {
-            Ok(cfg) => {
-                if let Err(err) = validate_spools_config(&cfg) {
-                    state.config_error = Some(err.to_string());
+            Ok(mut cfg) => {
+                // Validate per-mount so valid mounts remain usable while invalid/hostile entries
+                // are quarantined out of `state.config.spools` (preventing traversal or panics
+                // while still letting users recover via `autocrank spool remove <bad-mount>`).
+                let mut seen_packs: BTreeSet<String> = BTreeSet::new();
+                let mut clean_spools = BTreeMap::new();
+                let mut first_err: Option<String> = None;
+                for (mount, m) in std::mem::take(&mut cfg.spools) {
+                    match validate_single_spool_mount(&mount, &m, &mut seen_packs) {
+                        Ok(()) => {
+                            clean_spools.insert(mount, m);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if first_err.is_none() {
+                                first_err = Some(msg.clone());
+                            }
+                            state.invalid_mounts.insert(mount, msg);
+                        }
+                    }
                 }
+                cfg.spools = clean_spools;
+                state.config_error = first_err;
                 state.config = cfg;
             }
             Err(e) => {
@@ -47,15 +71,15 @@ pub fn load_spools_workspace_state(root: &Path) -> SpoolWorkspaceState {
         }
     }
 
-    let pins_dir = root.join(".evidence").join("_spools");
-    if pins_dir.is_dir()
+    if let Ok(pins_dir) = crate::fsutil::verify_anchored_dir_chain(root, ".evidence/_spools")
+        && pins_dir.is_dir()
         && let Ok(entries) = fs::read_dir(&pins_dir)
     {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
+            let Ok(ft) = entry.file_type() else {
                 continue;
-            }
+            };
+            let p = entry.path();
             let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
@@ -65,10 +89,17 @@ pub fn load_spools_workspace_state(root: &Path) -> SpoolWorkspaceState {
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            match fs::read_to_string(&p)
+            if !crate::identifiers::is_valid_spool_mount(stem) {
+                continue;
+            }
+            if ft.is_symlink() || ft.is_dir() {
+                state.corrupt_pins.insert(stem.to_string());
+                continue;
+            }
+            match crate::fsutil::read_regular_file_bounded(&p, MAX_SPOOL_META_BYTES)
                 .with_context(|| format!("read {}", p.display()))
                 .and_then(|raw| {
-                    serde_json::from_str::<SpoolPinsFile>(&raw)
+                    serde_json::from_slice::<SpoolPinsFile>(&raw)
                         .with_context(|| format!("parse {}", p.display()))
                 }) {
                 Ok(pf) => {
@@ -83,42 +114,49 @@ pub fn load_spools_workspace_state(root: &Path) -> SpoolWorkspaceState {
     state
 }
 
+fn validate_single_spool_mount(
+    mount: &str,
+    m: &crate::model::SpoolMount,
+    seen_packs: &mut BTreeSet<String>,
+) -> Result<()> {
+    if !crate::identifiers::is_valid_spool_mount(mount) {
+        bail!("invalid spool mount name `{mount}` in `spools.toml`");
+    }
+    if !crate::identifiers::is_valid_spool_mount(&m.pack_name) {
+        bail!(
+            "invalid `pack_name = \"{}\"` on spool `{mount}`",
+            m.pack_name
+        );
+    }
+    if !seen_packs.insert(m.pack_name.clone()) {
+        bail!(
+            "duplicate `pack_name = \"{}\"` in `spools.toml` (two mounts cannot share a canonical pack_name)",
+            m.pack_name
+        );
+    }
+    if !is_valid_sha256_hex(&m.file_sha256) {
+        bail!("invalid `file_sha256` on spool `{mount}` (expected 64 lowercase hex characters)");
+    }
+    for src in &m.sources {
+        let trimmed = src.trim();
+        if trimmed.starts_with('/')
+            || trimmed.starts_with("file://")
+            || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':')
+        {
+            bail!(
+                "spool `{mount}` has machine-local path `{trimmed}` in `sources`; keep `spools.toml` portable"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Validate `spools.toml` invariants: valid mount/pack names, no duplicate `pack_name`,
 /// valid SHA-256 hex, and no machine-local absolute paths in `sources`.
 pub fn validate_spools_config(cfg: &SpoolsConfig) -> Result<()> {
     let mut seen_packs = BTreeSet::new();
     for (mount, m) in &cfg.spools {
-        if !crate::identifiers::is_valid_spool_mount(mount) {
-            bail!("invalid spool mount name `{mount}` in `spools.toml`");
-        }
-        if !crate::identifiers::is_valid_spool_mount(&m.pack_name) {
-            bail!(
-                "invalid `pack_name = \"{}\"` on spool `{mount}`",
-                m.pack_name
-            );
-        }
-        if !seen_packs.insert(m.pack_name.as_str()) {
-            bail!(
-                "duplicate `pack_name = \"{}\"` in `spools.toml` (two mounts cannot share a canonical pack_name)",
-                m.pack_name
-            );
-        }
-        if !is_valid_sha256_hex(&m.file_sha256) {
-            bail!(
-                "invalid `file_sha256` on spool `{mount}` (expected 64 lowercase hex characters)"
-            );
-        }
-        for src in &m.sources {
-            let trimmed = src.trim();
-            if trimmed.starts_with('/')
-                || trimmed.starts_with("file://")
-                || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':')
-            {
-                bail!(
-                    "spool `{mount}` has machine-local path `{trimmed}` in `sources`; keep `spools.toml` portable"
-                );
-            }
-        }
+        validate_single_spool_mount(mount, m, &mut seen_packs)?;
     }
     Ok(())
 }
@@ -137,22 +175,31 @@ pub fn save_spools_config(root: &Path, cfg: &SpoolsConfig) -> Result<()> {
 }
 
 pub fn save_spool_pins(root: &Path, mount: &str, pins: &SpoolPinsFile) -> Result<()> {
-    if !is_valid_slug(mount) && !crate::identifiers::is_valid_spool_mount(mount) {
+    if !crate::identifiers::is_valid_spool_mount(mount) {
         bail!("invalid spool mount `{mount}`");
     }
-    let dir = root.join(".evidence").join("_spools");
+    let dir = crate::fsutil::verify_anchored_dir_chain(root, ".evidence/_spools")?;
     fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{mount}.json"));
+    let path = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        ".evidence/_spools",
+        &format!("{mount}.json"),
+    )?;
     let json = serde_json::to_string_pretty(pins)?;
     atomic_write_bytes(&path, json.as_bytes())
 }
 
 pub fn remove_spool_pins(root: &Path, mount: &str) {
-    let path = root
-        .join(".evidence")
-        .join("_spools")
-        .join(format!("{mount}.json"));
-    let _ = fs::remove_file(path);
+    if !crate::identifiers::is_valid_spool_mount(mount) {
+        return;
+    }
+    if let Ok(path) = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        ".evidence/_spools",
+        &format!("{mount}.json"),
+    ) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Open a mounted spool by mount name if its content-addressed blob is hydrated on disk.

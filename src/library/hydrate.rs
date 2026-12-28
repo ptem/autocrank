@@ -298,32 +298,89 @@ pub async fn render_pdf_pages(
 
     let clamped_dpi = dpi.clamp(72, 400);
     let target_dir = match out_dir {
-        Some(d) => d.to_path_buf(),
-        None => {
-            let base = root
-                .join("library")
-                .join("cache")
-                .join("pages")
-                .join(source_id);
-            if clamped_dpi == 180 {
-                base
-            } else {
-                base.join(format!("dpi-{clamped_dpi}"))
+        Some(d) => {
+            if fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!(
+                    "refusing to render PDF pages into symlinked `--out` directory: {}",
+                    d.display()
+                );
             }
+            let d_abs = if d.is_absolute() {
+                d.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| root.to_path_buf())
+                    .join(d)
+            };
+            let d_canon = {
+                let mut cur = d_abs.as_path();
+                let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+                while !cur.exists() {
+                    if let Some(name) = cur.file_name() {
+                        tail.push(name);
+                    }
+                    let Some(p) = cur.parent() else {
+                        break;
+                    };
+                    cur = p;
+                }
+                let mut base = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                base
+            };
+            let home_canon = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .and_then(|p| p.canonicalize().ok());
+            let config_root_canon =
+                crate::fsutil::autocrank_config_root().map(|p| p.canonicalize().unwrap_or(p));
+            let ws_root_canon = root.canonicalize().ok();
+            if crate::sandbox::is_forbidden_extra_mount(
+                &d_canon,
+                home_canon.as_deref(),
+                config_root_canon.as_deref(),
+                &[],
+                ws_root_canon.as_deref(),
+                false,
+            ) {
+                bail!(
+                    "refusing unsafe `--out` directory `{}` (targets protected system, home, config, `.git`, or `.evidence` path)",
+                    d.display()
+                );
+            }
+            d.to_path_buf()
+        }
+        None => {
+            let rel_sub = if clamped_dpi == 180 {
+                format!("library/cache/pages/{source_id}")
+            } else {
+                format!("library/cache/pages/{source_id}/dpi-{clamped_dpi}")
+            };
+            crate::fsutil::verify_anchored_dir_chain(root, &rel_sub)?
         }
     };
     fs::create_dir_all(&target_dir)?;
-    let target_dir_canon = target_dir
-        .canonicalize()
-        .unwrap_or_else(|_| target_dir.clone());
+    if fs::symlink_metadata(&target_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "refusing to render PDF pages into symlinked output directory: {}",
+            target_dir.display()
+        );
+    }
     let pdf_path_canon = pdf_path.canonicalize().unwrap_or_else(|_| pdf_path.clone());
     let sb_cfg = load_effective_sandbox_config(Some(root));
 
-    let prefix = target_dir_canon.join(format!("{source_id}-p"));
-    let mut wanted_pages = std::collections::BTreeSet::new();
+    // Render strictly inside an isolated ephemeral tempdir inside the PdfParsers sandbox so
+    // untrusted `--out` paths never punch extra writable mounts into the sandbox, then copy only
+    // validated regular `.png` outputs out in Rust after `pdftoppm` exits.
+    let prefix_name = format!("{source_id}-p-");
+    let mut rendered_by_page: std::collections::BTreeMap<u32, PathBuf> =
+        std::collections::BTreeMap::new();
     for &(first, last) in &ranges {
+        let mut range_wanted = std::collections::BTreeSet::new();
         for pg in first..=last {
-            wanted_pages.insert(pg);
+            range_wanted.insert(pg);
         }
         let page_count = u64::from(last.saturating_sub(first).saturating_add(1));
         let range_timeout = std::time::Duration::from_secs(
@@ -337,6 +394,9 @@ pub async fn render_pdf_pages(
             .path()
             .canonicalize()
             .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+        let out_stage = run_tmp_canon.join("out");
+        fs::create_dir_all(&out_stage)?;
+        let prefix = out_stage.join(format!("{source_id}-p"));
         let args = vec![
             "-png".to_string(),
             "-r".to_string(),
@@ -351,10 +411,10 @@ pub async fn render_pdf_pages(
         let sb_spec = SandboxSpec {
             surface: SandboxSurface::PdfParsers,
             network: NetworkPolicy::Deny,
-            chdir: target_dir_canon.clone(),
+            chdir: out_stage.clone(),
             ws_root_canon: None,
             ro_paths: vec![pdf_path_canon.clone()],
-            rw_paths: vec![target_dir_canon.clone(), run_tmp_canon.clone()],
+            rw_paths: vec![run_tmp_canon.clone()],
             ro_file_mounts: Vec::new(),
             mask_paths: Vec::new(),
             work_tmpfs: None,
@@ -379,7 +439,6 @@ pub async fn render_pdf_pages(
         )
         .await
         .context("failed to run `pdftoppm` (install `poppler-utils` or enter `nix develop`)")?;
-        drop(run_tmp);
         match outcome {
             crate::subprocess::RunOutcome::Completed { status, stderr, .. } => {
                 if !status.success() {
@@ -400,25 +459,40 @@ pub async fn render_pdf_pages(
                 bail!("`pdftoppm` cancelled rendering pages {first}-{last}");
             }
         }
+        const MAX_RENDERED_PNG_BYTES: u64 = 64 * 1024 * 1024;
+        for entry in fs::read_dir(&out_stage)?.filter_map(|e| e.ok()) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || ft.is_dir() {
+                continue;
+            }
+            let src_p = entry.path();
+            let Some(name) = src_p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(rest) = name.strip_prefix(&prefix_name)
+                && let Some(num_str) = rest.strip_suffix(".png")
+                && let Ok(pg) = num_str.parse::<u32>()
+                && range_wanted.contains(&pg)
+            {
+                let bytes =
+                    crate::fsutil::read_regular_file_bounded(&src_p, MAX_RENDERED_PNG_BYTES)?;
+                let dst_p = target_dir.join(name);
+                if fs::symlink_metadata(&dst_p).is_ok_and(|m| m.file_type().is_symlink()) {
+                    bail!(
+                        "refusing to overwrite symlinked output file {}",
+                        dst_p.display()
+                    );
+                }
+                crate::fsutil::atomic_write_bytes(&dst_p, &bytes)?;
+                rendered_by_page.insert(pg, dst_p);
+            }
+        }
+        drop(run_tmp);
     }
 
-    let prefix_name = format!("{source_id}-p-");
-    let mut rendered = Vec::new();
-    for entry in fs::read_dir(&target_dir)?.filter_map(|e| e.ok()) {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(rest) = name.strip_prefix(&prefix_name)
-            && let Some(num_str) = rest.strip_suffix(".png")
-            && let Ok(pg) = num_str.parse::<u32>()
-            && wanted_pages.contains(&pg)
-        {
-            rendered.push((pg, p));
-        }
-    }
-    rendered.sort_by_key(|(pg, _)| *pg);
-    Ok(rendered.into_iter().map(|(_, p)| p).collect())
+    Ok(rendered_by_page.into_values().collect())
 }
 
 /// Filtered remote hydration (and optional artifact rescanning) for `autocrank source fetch`.
@@ -448,10 +522,18 @@ pub async fn hydrate_remote_sources_filtered(
         }
         let missing_pdf =
             src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
-        let missing_tex = src
-            .tex_dir
-            .as_ref()
-            .is_some_and(|d| !root.join("library").join(d).is_dir());
+        let missing_tex = src.tex_dir.as_ref().is_some_and(|d| {
+            validate_library_tex_dir(d)
+                .and_then(|(rn, sub)| {
+                    crate::fsutil::safe_join_strict_child_anchored(
+                        root,
+                        &format!("library/{rn}"),
+                        &sub,
+                    )
+                })
+                .map(|p| !p.is_dir())
+                .unwrap_or(true)
+        });
         if missing_pdf || missing_tex {
             if let Some(ref aid) = src.arxiv_id {
                 match hydrate_arxiv_source(root, slug, src).await {
@@ -509,20 +591,25 @@ async fn rescan_hydrated_source(
     warned_missing_pdftotext: &mut bool,
     rep: &mut HydrateRemoteReport,
 ) {
-    let has_tex = src
-        .tex_dir
-        .as_ref()
-        .is_some_and(|d| lib_dir.join(d).is_dir());
+    let has_tex = src.tex_dir.as_ref().is_some_and(|d| {
+        validate_library_tex_dir(d)
+            .and_then(|(rn, sub)| {
+                crate::fsutil::safe_join_strict_child_anchored(root, &format!("library/{rn}"), &sub)
+            })
+            .map(|p| p.is_dir())
+            .unwrap_or(false)
+    });
     let default_tc = format!("cache/{slug}.pages.txt");
     let tc_rel = src.text_cache.as_deref().unwrap_or(&default_tc);
-    let cache_dir = lib_dir.join("cache");
-    let cache_missing = if !cache_dir.exists() {
-        validate_library_subpath(tc_rel, "cache").is_ok()
-    } else {
-        validate_library_subpath(tc_rel, "cache")
-            .and_then(|sub| crate::fsutil::safe_join_strict_child(&cache_dir, &sub))
+    let cache_missing = match crate::fsutil::verify_anchored_dir_chain(root, "library/cache") {
+        Ok(cache_dir) if !cache_dir.exists() => validate_library_subpath(tc_rel, "cache").is_ok(),
+        Ok(_) => validate_library_subpath(tc_rel, "cache")
+            .and_then(|sub| {
+                crate::fsutil::safe_join_strict_child_anchored(root, "library/cache", &sub)
+            })
             .map(|p| !p.is_file())
-            .unwrap_or(false)
+            .unwrap_or(false),
+        Err(_) => false,
     };
     if !has_tex
         && !src.skips_text_index()

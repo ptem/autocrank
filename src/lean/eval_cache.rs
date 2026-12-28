@@ -100,7 +100,26 @@ fn next_header_token<'a>(
 
     let tok_line = *line;
     let start = *i;
+    let mut in_guillemet = false;
     while *i < n {
+        let Some(ch) = src[*i..].chars().next() else {
+            break;
+        };
+        if in_guillemet {
+            if ch == '\n' {
+                *line += 1;
+            }
+            if ch == '»' {
+                in_guillemet = false;
+            }
+            *i += ch.len_utf8();
+            continue;
+        }
+        if ch == '«' {
+            in_guillemet = true;
+            *i += ch.len_utf8();
+            continue;
+        }
         if bytes[*i].is_ascii_whitespace() {
             break;
         }
@@ -110,8 +129,7 @@ fn next_header_token<'a>(
         {
             break;
         }
-        let ch_len = src[*i..].chars().next().map_or(1, char::len_utf8);
-        *i += ch_len;
+        *i += ch.len_utf8();
     }
     Some((tok_line, &src[start..*i]))
 }

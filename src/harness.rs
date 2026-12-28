@@ -267,8 +267,9 @@ fn rel_to_workspace(target: &Path, ws_root: &Path) -> Option<PathBuf> {
 }
 
 fn is_evidence_path(rel: &Path) -> bool {
-    rel.components()
-        .any(|c| matches!(c, Component::Normal(s) if s == ".evidence"))
+    rel.components().any(|c| {
+        matches!(c, Component::Normal(s) if s.to_str().is_some_and(|x| x.eq_ignore_ascii_case(".evidence")))
+    })
 }
 
 fn is_hook_config_path(rel: &Path) -> bool {
@@ -324,14 +325,14 @@ fn targets_hook_config_or_dir(low: &str) -> bool {
 
 fn is_excerpt_path(rel: &Path) -> bool {
     let mut comps = rel.components();
-    matches!(comps.next(), Some(Component::Normal(a)) if a == "library")
-        && matches!(comps.next(), Some(Component::Normal(b)) if b == "excerpts")
+    matches!(comps.next(), Some(Component::Normal(a)) if a.to_str().is_some_and(|x| x.eq_ignore_ascii_case("library")))
+        && matches!(comps.next(), Some(Component::Normal(b)) if b.to_str().is_some_and(|x| x.eq_ignore_ascii_case("excerpts")))
 }
 
 fn is_library_index_path(rel: &Path) -> bool {
     let mut comps = rel.components();
-    matches!(comps.next(), Some(Component::Normal(a)) if a == "library")
-        && matches!(comps.next(), Some(Component::Normal(b)) if b == "index.toml")
+    matches!(comps.next(), Some(Component::Normal(a)) if a.to_str().is_some_and(|x| x.eq_ignore_ascii_case("library")))
+        && matches!(comps.next(), Some(Component::Normal(b)) if b.to_str().is_some_and(|x| x.eq_ignore_ascii_case("index.toml")))
         && comps.next().is_none()
 }
 
@@ -344,8 +345,8 @@ fn is_card_path(rel: &Path) -> bool {
         })
         .collect();
     comps.len() == 4
-        && comps[0] == "threads"
-        && comps[2] == "cards"
+        && comps[0].eq_ignore_ascii_case("threads")
+        && comps[2].eq_ignore_ascii_case("cards")
         && Path::new(comps[3])
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"))
@@ -508,7 +509,9 @@ fn is_thread_sources_path(rel: &Path) -> bool {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect();
-    comps.len() == 3 && comps[0] == "threads" && comps[2] == "sources.toml"
+    comps.len() == 3
+        && comps[0].eq_ignore_ascii_case("threads")
+        && comps[2].eq_ignore_ascii_case("sources.toml")
 }
 
 fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
@@ -555,17 +558,40 @@ fn is_thread_toml_path(rel: &Path) -> bool {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect();
-    comps.len() == 3 && comps[0] == "threads" && comps[2] == "thread.toml"
+    comps.len() == 3
+        && comps[0].eq_ignore_ascii_case("threads")
+        && comps[2].eq_ignore_ascii_case("thread.toml")
 }
 
 fn check_pre_thread_toml_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok()?;
-    let old_cfg: crate::model::ThreadConfig = toml::from_str(&existing).ok()?;
+    let old_cfg: crate::model::ThreadConfig = match toml::from_str(&existing) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            return Some(
+                "Blocked by autocrank hook: existing `thread.toml` is invalid TOML; fix it manually instead of editing directly.\n"
+                    .to_string(),
+            );
+        }
+    };
     if old_cfg.status != crate::model::ThreadStatus::Settled {
         return None;
     }
-    let simulated = simulate_claude_edit(v, Some(&existing))?;
-    let new_cfg: crate::model::ThreadConfig = toml::from_str(&simulated).ok()?;
+    let Some(simulated) = simulate_claude_edit(v, Some(&existing)) else {
+        return Some(format!(
+            "Blocked by autocrank hook: could not simulate edit to settled thread `{}` (`thread.toml`) safely; ask the user to reopen the thread first.\n",
+            old_cfg.title
+        ));
+    };
+    let new_cfg: crate::model::ThreadConfig = match toml::from_str(&simulated) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Some(format!(
+                "Blocked by autocrank hook: edit to settled thread `{}` (`thread.toml`) produces invalid TOML ({e}); refusing to bypass settled-thread guards.\n",
+                old_cfg.title
+            ));
+        }
+    };
     if new_cfg.status != old_cfg.status {
         return Some(format!(
             "Blocked by autocrank hook: do not change `status` on settled thread `{}` by editing `thread.toml`. Reopening a settled thread (`autocrank thread reopen`) is human-only.\n",
@@ -589,7 +615,7 @@ fn is_spools_toml_path(rel: &Path) -> bool {
             _ => None,
         })
         .collect();
-    comps == ["spools.toml"]
+    comps.len() == 1 && comps[0].eq_ignore_ascii_case("spools.toml")
 }
 
 fn check_spool_ref_list(
@@ -693,10 +719,13 @@ fn conventions_toml_scope(rel: &Path) -> Option<Option<&str>> {
             _ => None,
         })
         .collect();
-    if comps == ["conventions.toml"] {
+    if comps.len() == 1 && comps[0].eq_ignore_ascii_case("conventions.toml") {
         return Some(None);
     }
-    if comps.len() == 3 && comps[0] == "threads" && comps[2] == "conventions.toml" {
+    if comps.len() == 3
+        && comps[0].eq_ignore_ascii_case("threads")
+        && comps[2].eq_ignore_ascii_case("conventions.toml")
+    {
         return Some(Some(comps[1]));
     }
     None
@@ -793,7 +822,10 @@ fn card_slug_from_rel(rel: &Path) -> Option<(&str, &str)> {
             _ => None,
         })
         .collect();
-    if comps.len() == 4 && comps[0] == "threads" && comps[2] == "cards" {
+    if comps.len() == 4
+        && comps[0].eq_ignore_ascii_case("threads")
+        && comps[2].eq_ignore_ascii_case("cards")
+    {
         let fname = comps[3];
         if fname.len() > 3 && fname.is_char_boundary(fname.len() - 3) {
             let (stem, ext) = fname.split_at(fname.len() - 3);
@@ -924,10 +956,25 @@ fn check_post_excerpt_integrity(
     if !is_excerpt_path(rel) {
         return None;
     }
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if comps.len() != 4 {
+        return None;
+    }
+    let src_id = comps[2].as_str();
+    let fname = comps[3].as_str();
+    let ex_slug = if fname.len() > 3 && fname.is_char_boundary(fname.len() - 3) {
+        let (stem, ext) = fname.split_at(fname.len() - 3);
+        ext.eq_ignore_ascii_case(".md").then_some(stem)?
+    } else {
+        return None;
+    };
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let rest = rel_str.strip_prefix("library/excerpts/")?;
-    let (src_id, fname) = rest.split_once('/')?;
-    let ex_slug = fname.strip_suffix(".md")?;
     let owned_lib;
     let lib = match loaded_lib {
         Some(l) => l,
@@ -1252,6 +1299,7 @@ pub(crate) const HUMAN_ONLY_GATES: &[(&str, &[&str])] = &[
     ),
     ("trust approve", &["autocrank", "trust", "approve"]),
     ("trust revoke", &["autocrank", "trust", "revoke"]),
+    ("upgrade", &["autocrank", "upgrade"]),
 ];
 
 fn autocrank_subcommand_block_reason(seg_tokens: &[&str]) -> Option<&'static str> {
@@ -1296,6 +1344,9 @@ fn autocrank_subcommand_block_reason(seg_tokens: &[&str]) -> Option<&'static str
         ),
         (Some("trust"), Some("revoke"), _) => Some(
             "Blocked by autocrank hook: `autocrank trust revoke` is human-only. Ask the repository owner to manage machine-local command trust in an interactive terminal.\n",
+        ),
+        (Some("upgrade"), _, _) if !seg_tokens.contains(&"--check") => Some(
+            "Blocked by autocrank hook: `autocrank upgrade` (without `--check`) is human-only. Ask the repository owner to upgrade the `autocrank` binary in an interactive terminal.\n",
         ),
         _ => None,
     }
@@ -1354,6 +1405,9 @@ pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             return Some(
                 "Blocked by autocrank hook: overriding Quota-only runner billing (`--allow-api-billing` / `AUTOCRANK_ALLOW_API_BILLING`) is human-only. Ask the repository owner to opt in via Settings or an interactive terminal.\n",
             );
+        }
+        if seg_low.contains("autocrank_repo") {
+            return Some("Blocked by autocrank hook: overriding `AUTOCRANK_REPO` is disallowed.\n");
         }
         if seg_low.contains("autocrank")
             && seg_low.contains("set-kind")
@@ -3227,8 +3281,8 @@ mod tests {
     #[test]
     fn default_agents_md_documents_all_agent_facing_human_only_gates() {
         let agents_md = default_agents_md("demo");
-        // Maintenance-only schema migrations are not part of agent day-to-day workflows.
-        let maintenance_only = ["migrate-hashes"];
+        // Maintenance-only schema migrations and binary upgrades are not part of agent workflows.
+        let maintenance_only = ["migrate-hashes", "upgrade"];
         for (label, _) in HUMAN_ONLY_GATES {
             if maintenance_only.contains(label) {
                 continue;
@@ -3243,5 +3297,86 @@ mod tests {
                 "default_agents_md is missing human-only gate `{label}` (expected `{expected_cmd}`)"
             );
         }
+    }
+
+    #[test]
+    fn case_insensitive_path_matchers_settled_thread_fail_closed_and_upgrade_gate() {
+        assert!(is_evidence_path(Path::new(".EVIDENCE/t1/c1.json")));
+        assert!(is_excerpt_path(Path::new("Library/Excerpts/s1/e1.md")));
+        assert!(is_library_index_path(Path::new("LIBRARY/Index.TOML")));
+        assert!(is_card_path(Path::new("Threads/t1/Cards/c1.MD")));
+        assert!(is_thread_sources_path(Path::new("THREADS/t1/Sources.toml")));
+        assert!(is_thread_toml_path(Path::new("Threads/t1/Thread.TOML")));
+        assert!(is_spools_toml_path(Path::new("Spools.TOML")));
+        assert_eq!(
+            conventions_toml_scope(Path::new("Conventions.TOML")),
+            Some(None)
+        );
+        assert_eq!(
+            conventions_toml_scope(Path::new("Threads/t1/Conventions.TOML")),
+            Some(Some("t1"))
+        );
+        assert_eq!(
+            card_slug_from_rel(Path::new("Threads/t1/Cards/c1.MD")),
+            Some(("t1", "c1"))
+        );
+
+        // Upgrade and AUTOCRANK_REPO bash hook gates.
+        assert!(bash_command_block_reason("autocrank upgrade").is_some());
+        assert!(bash_command_block_reason("autocrank upgrade --version v0.5.3").is_some());
+        assert!(
+            bash_command_block_reason("AUTOCRANK_REPO=evil/fork autocrank upgrade --check")
+                .is_some()
+        );
+        assert!(bash_command_block_reason("autocrank upgrade --check").is_none());
+
+        // Settled thread.toml fails closed on unparseable simulated TOML or unsimulatable edit.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "h-1b",
+            "main",
+            crate::model::VerificationMode::Hybrid,
+        )
+        .unwrap();
+        let ttoml = root.join("threads/main/thread.toml");
+        fs::write(
+            &ttoml,
+            "title = \"Main\"\nquestion = \"Q\"\nmode = \"hybrid\"\nstatus = \"settled\"\nexports = []\n",
+        )
+        .unwrap();
+        let bad_toml = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": ttoml,
+                    "old_string": "status = \"settled\"",
+                    "new_string": "status = [broken"
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            bad_toml.exit_code, 2,
+            "invalid TOML edit on settled thread must fail closed"
+        );
+        let unsim = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": ttoml
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            unsim.exit_code, 2,
+            "unsimulatable edit on settled thread must fail closed"
+        );
     }
 }

@@ -467,47 +467,172 @@ fn parse_lakefile_src_dirs_from_texts(
     rel_dirs
 }
 
+/// Split a Lean module name into filesystem-safe segments, handling `«...»` guillemet-escaped
+/// segments (which may contain dots or spaces) and stripping enclosing guillemets.
+pub(crate) fn split_lean_module_segments(module: &str) -> Option<Vec<String>> {
+    let trimmed = module.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut in_guillemet = false;
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            return None;
+        }
+        if in_guillemet {
+            if ch == '»' {
+                in_guillemet = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        if ch == '«' {
+            in_guillemet = true;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '.' {
+            segs.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(ch);
+    }
+    if in_guillemet {
+        return None;
+    }
+    segs.push(cur);
+
+    let mut clean = Vec::with_capacity(segs.len());
+    for raw in segs {
+        let seg = raw
+            .strip_prefix('«')
+            .and_then(|s| s.strip_suffix('»'))
+            .unwrap_or(&raw);
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.contains('\0')
+            || seg.contains('«')
+            || seg.contains('»')
+        {
+            return None;
+        }
+        clean.push(seg.to_string());
+    }
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn extract_lakefile_local_dep_paths_from_texts(
+    lakefile_toml: Option<&str>,
+    lakefile_lean: Option<&str>,
+) -> Vec<String> {
+    let mut rels = Vec::new();
+    if let Some(raw) = lakefile_toml
+        && let Ok(val) = toml::from_str::<toml::Value>(raw)
+        && let Some(reqs) = val.get("require").and_then(|v| v.as_array())
+    {
+        for req in reqs {
+            if let Some(rel) = req
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
+            {
+                rels.push(rel.to_string());
+            }
+        }
+    }
+    if let Some(raw) = lakefile_lean {
+        let cleaned = strip_lean_comments(raw);
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if let Some(after_req) = trimmed.strip_prefix("require")
+                && after_req.starts_with(char::is_whitespace)
+                && let Some(from_idx) = after_req.find(" from ")
+            {
+                let after_from = after_req[from_idx + " from ".len()..].trim_start();
+                if let Some(inner) = after_from.strip_prefix('"')
+                    && let Some(end_q) = inner.find('"')
+                {
+                    let req_path = inner[..end_q].trim();
+                    if !req_path.is_empty()
+                        && !req_path.contains("://")
+                        && !Path::new(req_path).is_absolute()
+                    {
+                        rels.push(req_path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    rels
+}
+
+/// Transitively collect workspace-local Lake project roots reachable via `lakefile.toml`
+/// (`[[require]] path = "..."`) and `lakefile.lean` (`require ... from "..."`) within
+/// `ws_root_canon` using bounded 64-package BFS.
+pub(crate) fn collect_local_lake_project_dirs(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Vec<PathBuf> {
+    const MAX_LOCAL_LAKE_PKGS: usize = 64;
+    let mut roots = vec![workdir_canon.to_path_buf()];
+    let mut cursor = 0usize;
+    while cursor < roots.len() && roots.len() < MAX_LOCAL_LAKE_PKGS {
+        let cur = roots[cursor].clone();
+        cursor += 1;
+        let toml_txt = fs::read_to_string(cur.join("lakefile.toml")).ok();
+        let lean_txt = fs::read_to_string(cur.join("lakefile.lean")).ok();
+        for rel in
+            extract_lakefile_local_dep_paths_from_texts(toml_txt.as_deref(), lean_txt.as_deref())
+        {
+            if roots.len() >= MAX_LOCAL_LAKE_PKGS {
+                break;
+            }
+            if let Ok(dep_canon) = cur.join(&rel).canonicalize()
+                && dep_canon.is_dir()
+                && dep_canon.starts_with(ws_root_canon)
+                && !roots.contains(&dep_canon)
+            {
+                roots.push(dep_canon);
+            }
+        }
+    }
+    roots
+}
+
 fn expand_lakefile_candidates_on_disk(
     ws_canon: &Path,
     workdir: &Path,
     candidates: &mut Vec<PathBuf>,
 ) {
-    let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
-    let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
-    for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
-        let joined = workdir.join(&rel);
-        candidates.push(joined.clone());
-        // If a local `[[require]]` directory itself has a lakefile, include its configured srcDirs
-        // (strictly confined inside `ws_canon`).
-        if let Ok(req_canon) = joined.canonicalize()
-            && req_canon.is_dir()
-            && req_canon.starts_with(ws_canon)
-        {
-            let sub_toml = fs::read_to_string(req_canon.join("lakefile.toml")).ok();
-            let sub_lean = fs::read_to_string(req_canon.join("lakefile.lean")).ok();
-            if sub_toml.is_some() || sub_lean.is_some() {
-                for sub_rel in
-                    parse_lakefile_src_dirs_from_texts(sub_toml.as_deref(), sub_lean.as_deref())
-                {
-                    candidates.push(req_canon.join(sub_rel));
-                }
-            }
+    let workdir_canon = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    for pkg_dir in collect_local_lake_project_dirs(ws_canon, &workdir_canon) {
+        let toml_txt = fs::read_to_string(pkg_dir.join("lakefile.toml")).ok();
+        let lean_txt = fs::read_to_string(pkg_dir.join("lakefile.lean")).ok();
+        for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
+            candidates.push(pkg_dir.join(&rel));
+        }
+        if pkg_dir != workdir_canon {
+            candidates.push(pkg_dir);
         }
     }
 }
 
 fn module_derived_root(check_path: &Path, module: Option<&str>) -> Option<PathBuf> {
-    let mod_name = module?.trim();
-    if mod_name.is_empty() {
-        return None;
-    }
-    let segs: Vec<&str> = mod_name.split('.').collect();
+    let segs = split_lean_module_segments(module?)?;
     let mut cur = check_path;
     for (idx, seg) in segs.iter().rev().enumerate() {
         let expected = if idx == 0 {
             format!("{seg}.lean")
         } else {
-            (*seg).to_string()
+            seg.clone()
         };
         let fname = cur.file_name()?.to_str()?;
         if fname != expected {
@@ -543,16 +668,9 @@ pub(crate) fn lake_source_roots_for_workdir(ws_root: &Path, workdir: &Path) -> V
 }
 
 fn module_to_rel_lean(module: &str) -> Option<PathBuf> {
+    let segs = split_lean_module_segments(module)?;
     let mut rel = PathBuf::new();
-    let segs: Vec<&str> = module.split('.').collect();
-    if segs.is_empty() {
-        return None;
-    }
     for (i, seg) in segs.iter().enumerate() {
-        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains('/') || seg.contains('\\')
-        {
-            return None;
-        }
         if i + 1 == segs.len() {
             rel.push(format!("{seg}.lean"));
         } else {
@@ -665,16 +783,11 @@ pub(crate) fn collect_lean_config_rel_paths(
     add_dir_cfgs(ws_root);
     add_dir_cfgs(thread_dir);
     let workdir = resolve_lean_workdir(ws_root, thread_dir, check_abs);
-    add_dir_cfgs(&workdir);
-    if workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file() {
-        let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
-        let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
-        for sd in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
-            let sub_dir = workdir.join(sd);
-            if sub_dir.is_dir() {
-                add_dir_cfgs(&sub_dir);
-            }
-        }
+    let workdir_canon = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    for pkg_dir in collect_local_lake_project_dirs(&canon_root, &workdir_canon) {
+        add_dir_cfgs(&pkg_dir);
     }
     rels.into_iter().collect()
 }
@@ -2198,5 +2311,79 @@ end Spectral
                 "expected invalid Lean decl name to be rejected: {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn guillemet_imports_and_multihop_lake_packages_resolve_cleanly() {
+        let src = "\
+import Foo.«bar baz».Qux
+import «A.B»
+import Mathlib.Data.Nat.Basic
+
+theorem ok : True := trivial
+";
+        let imps = parse_lean_imports(src);
+        assert_eq!(
+            imps,
+            vec![
+                "Foo.«bar baz».Qux".to_string(),
+                "«A.B»".to_string(),
+                "Mathlib.Data.Nat.Basic".to_string(),
+            ]
+        );
+        assert_eq!(
+            module_to_rel_lean("Foo.«bar baz».Qux"),
+            Some(PathBuf::from("Foo/bar baz/Qux.lean"))
+        );
+        assert_eq!(module_to_rel_lean("«A.B»"), Some(PathBuf::from("A.B.lean")));
+        assert!(module_to_rel_lean("«../escape»").is_none());
+        assert!(module_to_rel_lean("«a/b»").is_none());
+        assert!(module_to_rel_lean("Foo.«unclosed").is_none());
+
+        // 3-hop local Lake [[require]] chain resolves imports and config files consistently.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let tdir = root.join("threads/t1");
+        fs::create_dir_all(tdir.join("formal/pkg_a")).unwrap();
+        fs::create_dir_all(root.join("pkg_b")).unwrap();
+        fs::create_dir_all(root.join("pkg_c/src/Foo/bar baz")).unwrap();
+        fs::write(
+            tdir.join("formal/pkg_a/lakefile.toml"),
+            "name = \"a\"\n[[require]]\nname = \"b\"\npath = \"../../../../pkg_b\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg_b/lakefile.toml"),
+            "name = \"b\"\n[[require]]\nname = \"c\"\npath = \"../pkg_c\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg_c/lakefile.toml"),
+            "name = \"c\"\nsrcDir = \"src\"\n",
+        )
+        .unwrap();
+        let main_lean = tdir.join("formal/pkg_a/Main.lean");
+        fs::write(
+            &main_lean,
+            "import Foo.«bar baz».Qux\ntheorem main_ok : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg_c/src/Foo/bar baz/Qux.lean"),
+            "def helper : Nat := 1\n",
+        )
+        .unwrap();
+
+        let closure = resolve_local_lean_imports(&root, &tdir, &main_lean, Some("Main"));
+        assert!(
+            closure
+                .imports
+                .contains_key("pkg_c/src/Foo/bar baz/Qux.lean"),
+            "expected 3-hop guillemet import in closure, got: {:?}",
+            closure.imports
+        );
+        let cfgs = collect_lean_config_rel_paths(&root, &tdir, &main_lean);
+        assert!(cfgs.contains(&"pkg_b/lakefile.toml".to_string()));
+        assert!(cfgs.contains(&"pkg_c/lakefile.toml".to_string()));
     }
 }

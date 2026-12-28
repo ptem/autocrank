@@ -561,7 +561,7 @@ pub fn validate_manuscript_slug(slug: &str) -> Result<()> {
 
 pub fn manuscript_dir(root: &Path, slug: &str) -> Result<PathBuf> {
     validate_manuscript_slug(slug)?;
-    safe_join(root, &format!("manuscripts/{slug}"))
+    crate::fsutil::verify_anchored_dir_chain(root, &format!("manuscripts/{slug}"))
 }
 
 /// Resolve the source file path corresponding to a manuscript receipt path under `.evidence/`
@@ -584,10 +584,13 @@ pub(crate) fn resolve_manuscript_receipt_source_path(
 }
 
 pub fn load_paper_manifest(root: &Path, slug: &str) -> Result<PaperManifest> {
+    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
     let dir = manuscript_dir(root, slug)?;
     let path = dir.join("paper.toml");
-    let raw = fs::read_to_string(&path)
+    let raw_bytes = crate::fsutil::read_regular_file_bounded(&path, MAX_MANIFEST_BYTES)
         .with_context(|| format!("failed reading manuscript manifest {}", path.display()))?;
+    let raw = String::from_utf8(raw_bytes)
+        .with_context(|| format!("manuscript manifest {} is not UTF-8", path.display()))?;
     let mut manifest: PaperManifest = toml::from_str(&raw)
         .with_context(|| format!("failed parsing manuscript manifest {}", path.display()))?;
     manifest.normalize_headings();
@@ -613,13 +616,16 @@ pub fn read_optional_file(path: &Path) -> Result<String> {
 }
 
 pub fn load_prose_stash(root: &Path, slug: &str) -> Result<ProseStashFile> {
+    const MAX_STASH_BYTES: u64 = 16 * 1024 * 1024;
     let dir = manuscript_dir(root, slug)?;
     let path = dir.join("stash.toml");
-    if !path.is_file() {
+    if fs::symlink_metadata(&path).is_err() {
         return Ok(ProseStashFile::default());
     }
-    let raw = fs::read_to_string(&path)
+    let raw_bytes = crate::fsutil::read_regular_file_bounded(&path, MAX_STASH_BYTES)
         .with_context(|| format!("failed reading prose stash {}", path.display()))?;
+    let raw = String::from_utf8(raw_bytes)
+        .with_context(|| format!("prose stash {} is not UTF-8", path.display()))?;
     toml::from_str(&raw).with_context(|| format!("failed parsing prose stash {}", path.display()))
 }
 
@@ -638,18 +644,26 @@ pub fn save_prose_stash(root: &Path, slug: &str, stash: &ProseStashFile) -> Resu
 }
 
 pub fn list_manuscripts(root: &Path) -> Result<Vec<ManuscriptSummary>> {
-    let base = root.join("manuscripts");
+    let Ok(base) = crate::fsutil::verify_anchored_dir_chain(root, "manuscripts") else {
+        return Ok(Vec::new());
+    };
     if !base.is_dir() {
         return Ok(Vec::new());
     }
     let mut slugs: Vec<String> = Vec::new();
     for entry in fs::read_dir(&base)? {
         let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() || !path.join("paper.toml").is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
             continue;
         }
-        if let Some(name) = entry.file_name().to_str()
+        let path = entry.path();
+        if fs::symlink_metadata(path.join("paper.toml"))
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+            && let Some(name) = entry.file_name().to_str()
             && validate_manuscript_slug(name).is_ok()
         {
             slugs.push(name.to_string());

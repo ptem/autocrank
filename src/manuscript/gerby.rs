@@ -327,17 +327,36 @@ struct GerbyBundle<'a> {
     cards_skipped_unverified: usize,
 }
 
+fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
+    if let Ok(md) = fs::symlink_metadata(path)
+        && md.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write Gerby export through symlinked {label}: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn write_gerby_bundle(
     ws: &Workspace,
     out_dir: &Path,
     bundle: GerbyBundle<'_>,
 ) -> Result<GerbyExportStats> {
+    reject_symlink_path(out_dir, "output directory")?;
     let chapters_dir = out_dir.join("chapters");
+    let tags_dir = out_dir.join("tags");
+    reject_symlink_path(&chapters_dir, "chapters directory")?;
+    reject_symlink_path(&tags_dir, "tags directory")?;
     fs::create_dir_all(&chapters_dir)?;
     // Remove stale chapter files from prior exports so removed sections don't linger.
     let expected_names: BTreeSet<String> = bundle.chapters.iter().map(|(n, _)| n.clone()).collect();
     if let Ok(rd) = fs::read_dir(&chapters_dir) {
         for entry in rd.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                continue;
+            }
             if let Some(name) = entry.file_name().to_str()
                 && Path::new(name)
                     .extension()
@@ -350,8 +369,15 @@ fn write_gerby_bundle(
     }
 
     for (fname, content) in bundle.chapters {
-        atomic_write_bytes(&chapters_dir.join(fname), content.as_bytes())?;
+        let p = chapters_dir.join(fname);
+        reject_symlink_path(&p, "chapter file")?;
+        atomic_write_bytes(&p, content.as_bytes())?;
     }
+
+    for rel in ["preamble.tex", "my.bib", "document.tex", "README.md"] {
+        reject_symlink_path(&out_dir.join(rel), rel)?;
+    }
+    reject_symlink_path(&tags_dir.join("tags"), "tags/tags")?;
 
     atomic_write_bytes(
         &out_dir.join("preamble.tex"),

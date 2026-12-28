@@ -14,7 +14,8 @@ fn default_trust_version() -> u32 {
 
 /// Out-of-repo machine-local trust store (`~/.config/autocrank/repos/<repo_key>/trust.toml`).
 /// Stores exact user-approved `argv` arrays for non-allowlisted `[runners]` and `pdf_compiler`
-/// commands declared in committed `project.toml` or `threads/<t>/thread.toml`.
+/// commands declared in committed `project.toml` or `threads/<t>/thread.toml`, plus SHA-256-pinned
+/// approvals for executable `lakefile.lean` build scripts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustFile {
     #[serde(default = "default_trust_version")]
@@ -23,6 +24,8 @@ pub struct TrustFile {
     pub runners: BTreeMap<String, Vec<Vec<String>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_compilers: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lakefiles: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +207,7 @@ fn load_trust_file_strict(path: &Path) -> Result<TrustFile> {
 }
 
 fn save_trust_file(path: &Path, trust: &TrustFile) -> Result<()> {
-    if trust.runners.is_empty() && trust.pdf_compilers.is_empty() {
+    if trust.runners.is_empty() && trust.pdf_compilers.is_empty() && trust.lakefiles.is_empty() {
         if path.is_file() {
             fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
         }
@@ -213,6 +216,97 @@ fn save_trust_file(path: &Path, trust: &TrustFile) -> Result<()> {
     let body = toml::to_string_pretty(trust).context("serialize trust.toml")?;
     atomic_write_private_bytes(path, body.as_bytes())
         .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+fn discover_lakefiles_under_roots(
+    ws_root_canon: &Path,
+    seed_dirs: &[PathBuf],
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let mut visited_dirs = BTreeSet::new();
+    for seed in seed_dirs {
+        let Ok(seed_canon) = seed.canonicalize() else {
+            continue;
+        };
+        if !seed_canon.is_dir() || !seed_canon.starts_with(ws_root_canon) {
+            continue;
+        }
+        for pkg_dir in crate::lean::collect_local_lake_project_dirs(ws_root_canon, &seed_canon) {
+            if !visited_dirs.insert(pkg_dir.clone()) {
+                continue;
+            }
+            let lf = pkg_dir.join("lakefile.lean");
+            match fs::symlink_metadata(&lf) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() || !md.is_file() {
+                        bail!("refusing symlink or non-regular lakefile {}", lf.display());
+                    }
+                    let bytes = crate::fsutil::read_regular_file_bounded(
+                        &lf,
+                        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                    )
+                    .with_context(|| format!("read {}", lf.display()))?;
+                    let sha = crate::fsutil::sha256_bytes(&bytes);
+                    let rel = lf
+                        .canonicalize()
+                        .with_context(|| format!("canonicalize {}", lf.display()))?
+                        .strip_prefix(ws_root_canon)
+                        .map_err(|_| {
+                            anyhow::anyhow!("lakefile escapes workspace: {}", lf.display())
+                        })?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.insert(rel, sha);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("stat {}", lf.display())),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn discover_workspace_lakefiles(ws: &Workspace) -> BTreeMap<String, String> {
+    let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+    let mut seeds = vec![ws_root_canon.clone(), ws_root_canon.join("formal")];
+    for td in ws.threads.values() {
+        seeds.push(td.dir.clone());
+        seeds.push(td.dir.join("formal"));
+        for card in td.claims.values() {
+            for check in &card.frontmatter.checks {
+                if check.kind == CheckKind::FormalProof
+                    && let Ok(check_abs) = crate::fsutil::safe_join(&td.dir, &check.path)
+                {
+                    let wd = crate::lean::resolve_lean_workdir(&ws.root, &td.dir, &check_abs);
+                    seeds.push(wd);
+                }
+            }
+        }
+    }
+    discover_lakefiles_under_roots(&ws_root_canon, &seeds).unwrap_or_default()
+}
+
+/// Require explicit machine-local SHA-256 trust approval for any executable `lakefile.lean`
+/// governing `workdir_canon` (or its transitive local `require` packages inside `ws_root_canon`).
+pub fn verify_or_require_lakefile_trust(
+    ws_root: &Path,
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Result<()> {
+    let lakefiles = discover_lakefiles_under_roots(ws_root_canon, &[workdir_canon.to_path_buf()])?;
+    if lakefiles.is_empty() {
+        return Ok(());
+    }
+    let trust = load_trust_file(ws_root);
+    for (rel, sha) in &lakefiles {
+        if trust.lakefiles.get(rel).map(String::as_str) != Some(sha.as_str()) {
+            let short = &sha[..12.min(sha.len())];
+            bail!(
+                "refusing to execute untrusted executable Lean build config `{rel}` (sha256:{short}); inspect with `autocrank trust show` and approve with `autocrank trust approve`"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -398,6 +492,22 @@ pub fn inspect_workspace_trust(ws: &Workspace) -> WorkspaceTrustReport {
         );
     }
 
+    for (rel, sha) in discover_workspace_lakefiles(ws) {
+        let status = if trust.lakefiles.get(&rel).map(String::as_str) == Some(sha.as_str()) {
+            CommandTrustStatus::Trusted
+        } else {
+            CommandTrustStatus::Untrusted
+        };
+        entries.push(CommandTrustEntry {
+            scope: rel.clone(),
+            kind: "lakefile",
+            key: rel,
+            argv: vec![format!("sha256:{sha}")],
+            status,
+            sandbox_wrapper: None,
+        });
+    }
+
     WorkspaceTrustReport {
         trust_path,
         entries,
@@ -419,6 +529,10 @@ pub fn approve_workspace_commands(ws: &Workspace) -> Result<WorkspaceTrustApprov
             if !list.iter().any(|e| e == &entry.argv) {
                 list.push(entry.argv.clone());
                 list.sort();
+            }
+        } else if entry.kind == "lakefile" {
+            if let Some(sha) = entry.argv.first().and_then(|s| s.strip_prefix("sha256:")) {
+                trust.lakefiles.insert(entry.key.clone(), sha.to_string());
             }
         } else if !trust.pdf_compilers.iter().any(|e| e == &entry.argv) {
             trust.pdf_compilers.push(entry.argv.clone());

@@ -201,7 +201,10 @@ pub(crate) fn current_release_target() -> Option<&'static str> {
 }
 
 fn resolve_repo() -> Result<String> {
+    #[cfg(test)]
     let raw = std::env::var("AUTOCRANK_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_string());
+    #[cfg(not(test))]
+    let raw = DEFAULT_REPO.to_string();
     let trimmed = raw.trim();
     let Some((owner, name)) = trimmed.split_once('/') else {
         bail!("invalid AUTOCRANK_REPO `{trimmed}` (expected owner/repo)");
@@ -504,6 +507,9 @@ pub(crate) async fn run_upgrade_command(
     version: Option<String>,
     refresh_harness: bool,
 ) -> Result<()> {
+    if !check {
+        crate::cli::require_human_tty("upgrade")?;
+    }
     let repo = resolve_repo()?;
     let raw_exe = std::env::current_exe().context("cannot determine current autocrank binary")?;
     let canonical_exe = raw_exe.canonicalize().unwrap_or_else(|_| raw_exe.clone());

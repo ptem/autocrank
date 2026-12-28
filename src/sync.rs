@@ -557,6 +557,7 @@ fn load_remote_interface_workspace(
             config: spools_cfg,
             pins: spool_pins,
             corrupt_pins,
+            invalid_mounts: BTreeMap::new(),
             config_error: None,
         },
         parse_errors,

@@ -119,12 +119,26 @@ fn load_optional_toml<T: serde::de::DeserializeOwned + Default>(
     rel_label: &str,
     parse_errors: &mut Vec<String>,
 ) -> T {
-    if !path.is_file() {
-        return T::default();
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                parse_errors.push(format!("{rel_label}: refusing symlink or non-regular file"));
+                return T::default();
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => {
+            parse_errors.push(format!("{rel_label}: {e}"));
+            return T::default();
+        }
     }
-    match fs::read_to_string(path).and_then(|s| {
-        toml::from_str::<T>(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }) {
+    match crate::fsutil::read_regular_file_bounded(
+        path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .and_then(|bytes| String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}")))
+    .and_then(|s| toml::from_str::<T>(&s).map_err(|e| anyhow!("{e}")))
+    {
         Ok(val) => val,
         Err(e) => {
             parse_errors.push(format!("{rel_label}: {e}"));
@@ -159,8 +173,13 @@ impl Workspace {
             None
         };
         let proj_path = root.join("project.toml");
-        let proj_str = fs::read_to_string(&proj_path)
-            .with_context(|| format!("read {}", proj_path.display()))?;
+        let proj_bytes = crate::fsutil::read_regular_file_bounded(
+            &proj_path,
+            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+        )
+        .with_context(|| format!("read {}", proj_path.display()))?;
+        let proj_str = String::from_utf8(proj_bytes)
+            .with_context(|| format!("decode UTF-8 {}", proj_path.display()))?;
         let config: ProjectConfig =
             toml::from_str(&proj_str).with_context(|| format!("parse {}", proj_path.display()))?;
 
@@ -173,32 +192,48 @@ impl Workspace {
 
         let mut threads = BTreeMap::new();
         let threads_dir = root.join("threads");
-        if fs::symlink_metadata(&threads_dir)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        {
-            let mut entries: Vec<_> = fs::read_dir(&threads_dir)?.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_dir() {
-                    continue;
-                }
-                let path = entry.path();
-                let slug = entry.file_name().to_string_lossy().to_string();
-                if slug.starts_with('.') {
-                    continue;
-                }
-                let tc_path = path.join("thread.toml");
-                if !fs::symlink_metadata(&tc_path)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-                {
-                    continue;
-                }
-                let td = Self::load_thread(&root, &slug, &path)?;
-                threads.insert(slug, td);
+        match fs::symlink_metadata(&threads_dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                parse_errors.push("threads: refusing symlinked threads directory".to_string());
             }
+            Ok(md) if md.is_dir() => {
+                let mut entries: Vec<_> =
+                    fs::read_dir(&threads_dir)?.filter_map(|e| e.ok()).collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let slug = entry.file_name().to_string_lossy().to_string();
+                    if slug.starts_with('.') {
+                        continue;
+                    }
+                    if ft.is_symlink() {
+                        parse_errors.push(format!(
+                            "threads/{slug}: refusing symlinked thread directory"
+                        ));
+                        continue;
+                    }
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    let tc_path = path.join("thread.toml");
+                    match fs::symlink_metadata(&tc_path) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            parse_errors.push(format!(
+                                "threads/{slug}/thread.toml: refusing symlinked thread.toml"
+                            ));
+                            continue;
+                        }
+                        Ok(m) if m.is_file() => {}
+                        _ => continue,
+                    }
+                    let td = Self::load_thread(&root, &slug, &path)?;
+                    threads.insert(slug, td);
+                }
+            }
+            _ => {}
         }
 
         let library = load_library(&root);
@@ -222,10 +257,15 @@ impl Workspace {
     fn load_thread(root: &Path, slug: &str, dir: &Path) -> Result<ThreadData> {
         let mut parse_errors = Vec::new();
         let tc_path = dir.join("thread.toml");
-        let config: ThreadConfig = toml::from_str(
-            &fs::read_to_string(&tc_path).with_context(|| format!("read {}", tc_path.display()))?,
+        let tc_bytes = crate::fsutil::read_regular_file_bounded(
+            &tc_path,
+            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
         )
-        .with_context(|| format!("parse {}", tc_path.display()))?;
+        .with_context(|| format!("read {}", tc_path.display()))?;
+        let tc_str = String::from_utf8(tc_bytes)
+            .with_context(|| format!("decode UTF-8 {}", tc_path.display()))?;
+        let config: ThreadConfig =
+            toml::from_str(&tc_str).with_context(|| format!("parse {}", tc_path.display()))?;
 
         let conventions: ConventionsFile = load_optional_toml(
             &dir.join("conventions.toml"),
@@ -245,44 +285,56 @@ impl Workspace {
 
         let mut claims = BTreeMap::new();
         let cards_dir = dir.join("cards");
-        if fs::symlink_metadata(&cards_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        {
-            let mut entries: Vec<_> = fs::read_dir(&cards_dir)?.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let p = entry.path();
-                if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
-                    continue;
-                }
-                let id = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let rel = format!("threads/{slug}/cards/{id}.md");
-                match crate::fsutil::read_regular_file_bounded(
-                    &p,
-                    crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
-                )
-                .and_then(|bytes| {
-                    String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}"))
-                })
-                .and_then(|raw| parse_claim_file(&raw))
-                {
-                    Ok(doc) => {
-                        claims.insert(id, doc);
+        match fs::symlink_metadata(&cards_dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                parse_errors.push(format!(
+                    "threads/{slug}/cards: refusing symlinked cards directory"
+                ));
+            }
+            Ok(md) if md.is_dir() => {
+                let mut entries: Vec<_> =
+                    fs::read_dir(&cards_dir)?.filter_map(|e| e.ok()).collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("md") {
+                        continue;
                     }
-                    Err(e) => {
-                        parse_errors.push(format!("{rel}: {e}"));
+                    let id = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let rel = format!("threads/{slug}/cards/{id}.md");
+                    if ft.is_symlink() {
+                        parse_errors.push(format!("{rel}: refusing symlinked card file"));
+                        continue;
+                    }
+                    if !p.is_file() {
+                        continue;
+                    }
+                    match crate::fsutil::read_regular_file_bounded(
+                        &p,
+                        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                    )
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}"))
+                    })
+                    .and_then(|raw| parse_claim_file(&raw))
+                    {
+                        Ok(doc) => {
+                            claims.insert(id, doc);
+                        }
+                        Err(e) => {
+                            parse_errors.push(format!("{rel}: {e}"));
+                        }
                     }
                 }
             }
+            _ => {}
         }
 
         // Load CLI-owned evidence files
@@ -290,59 +342,74 @@ impl Workspace {
         let mut invalid_evidence = BTreeMap::new();
         let ev_root = root.join(".evidence");
         let ev_dir = ev_root.join(slug);
-        if fs::symlink_metadata(&ev_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-            && fs::symlink_metadata(&ev_dir)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        {
-            for entry in fs::read_dir(&ev_dir)?.filter_map(|e| e.ok()) {
-                if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-                    continue;
-                }
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let id = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let raw = match crate::fsutil::read_regular_file_bounded(
-                    &p,
-                    crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
-                )
-                .and_then(|bytes| {
-                    String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}"))
-                }) {
-                    Ok(raw) => raw,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
-                        invalid_evidence.insert(id, msg);
-                        continue;
-                    }
-                };
-                // Legacy whole-manuscript verification receipts lived under
-                // `.evidence/<thread>/manuscript-<slug>.json` before moving to
-                // `.evidence/_manuscripts/<thread>/<slug>-<hash8>.json`. Skip them only when
-                // no real card shares that slug and the file parses as a manuscript receipt.
-                if id.starts_with("manuscript-")
-                    && !claims.contains_key(&id)
-                    && serde_json::from_str::<crate::model::ManuscriptVerifyReceipt>(&raw).is_ok()
-                {
-                    continue;
-                }
-                match serde_json::from_str::<EvidenceFile>(&raw) {
-                    Ok(ev) => {
-                        evidence.insert(id, ev);
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
-                        invalid_evidence.insert(id, msg);
-                    }
-                }
+        match fs::symlink_metadata(&ev_root) {
+            Ok(md) if md.file_type().is_symlink() => {
+                parse_errors.push(".evidence: refusing symlinked evidence directory".to_string());
             }
+            Ok(md) if md.is_dir() => match fs::symlink_metadata(&ev_dir) {
+                Ok(em) if em.file_type().is_symlink() => {
+                    parse_errors.push(format!(
+                        ".evidence/{slug}: refusing symlinked thread evidence directory"
+                    ));
+                }
+                Ok(em) if em.is_dir() => {
+                    for entry in fs::read_dir(&ev_dir)?.filter_map(|e| e.ok()) {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                            continue;
+                        }
+                        let id = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                            let msg = "refusing symlinked evidence file".to_string();
+                            parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
+                            invalid_evidence.insert(id, msg);
+                            continue;
+                        }
+                        let raw = match crate::fsutil::read_regular_file_bounded(
+                            &p,
+                            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                        )
+                        .and_then(|bytes| {
+                            String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}"))
+                        }) {
+                            Ok(raw) => raw,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
+                                invalid_evidence.insert(id, msg);
+                                continue;
+                            }
+                        };
+                        // Legacy whole-manuscript verification receipts lived under
+                        // `.evidence/<thread>/manuscript-<slug>.json` before moving to
+                        // `.evidence/_manuscripts/<thread>/<slug>-<hash8>.json`. Skip them only when
+                        // no real card shares that slug and the file parses as a manuscript receipt.
+                        if id.starts_with("manuscript-")
+                            && !claims.contains_key(&id)
+                            && serde_json::from_str::<crate::model::ManuscriptVerifyReceipt>(&raw)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        match serde_json::from_str::<EvidenceFile>(&raw) {
+                            Ok(ev) => {
+                                evidence.insert(id, ev);
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
+                                invalid_evidence.insert(id, msg);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
         }
 
         // Load thread scratch / reading notes (explicitly outside the epistemic state machine)
@@ -403,6 +470,7 @@ impl Workspace {
         })
     }
 
+    #[cfg(test)]
     pub fn evidence_path(&self, thread: &str, claim: &str) -> PathBuf {
         self.root
             .join(".evidence")
@@ -438,7 +506,14 @@ impl Workspace {
             .unwrap_or_default();
         let (changed, res) = f(&mut ev)?;
         if changed {
-            let p = self.evidence_path(thread, claim);
+            let ev_dir = crate::fsutil::verify_anchored_dir_chain(
+                &self.root,
+                &format!(".evidence/{thread}"),
+            )?;
+            let p = ev_dir.join(format!("{claim}.json"));
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!("refusing to write symlinked evidence file {}", p.display());
+            }
             let data = serde_json::to_string_pretty(&ev)? + "\n";
             atomic_write_bytes(&p, data.as_bytes())?;
         }
@@ -731,12 +806,10 @@ pub fn create_card(
     if !is_valid_slug(slug) {
         bail!("invalid card slug `{slug}`");
     }
-    let path = root
-        .join("threads")
-        .join(thread)
-        .join("cards")
-        .join(format!("{slug}.md"));
-    if path.exists() {
+    let cards_dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
+    let path = cards_dir.join(format!("{slug}.md"));
+    if fs::symlink_metadata(&path).is_ok() {
         bail!("card `{thread}/{slug}` already exists");
     }
     let content = render_card_template(slug, title, kind, None, None);
@@ -778,11 +851,14 @@ pub fn create_dead_end_card(
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
-    let tdir = root.join("threads").join(thread);
-    if !tdir.join("thread.toml").is_file() {
+    let tdir = crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}"))?;
+    if !fs::symlink_metadata(tdir.join("thread.toml"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
         bail!("unknown thread `{thread}`");
     }
-    let cards_dir = tdir.join("cards");
+    let cards_dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
     fs::create_dir_all(&cards_dir)?;
     let slug = match explicit_slug {
         Some(s) if !s.trim().is_empty() => {
@@ -790,7 +866,7 @@ pub fn create_dead_end_card(
             if !is_valid_slug(trimmed) {
                 bail!("invalid card slug `{trimmed}`");
             }
-            if cards_dir.join(format!("{trimmed}.md")).exists() {
+            if fs::symlink_metadata(cards_dir.join(format!("{trimmed}.md"))).is_ok() {
                 bail!("card `{thread}/{trimmed}` already exists");
             }
             trimmed.to_string()
@@ -904,8 +980,10 @@ pub fn create_card_with_seed(
     if clean_title.is_empty() {
         bail!("card title cannot be empty");
     }
-    let tdir = root.join("threads").join(thread);
-    if !tdir.join("thread.toml").is_file() {
+    let tdir = crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}"))?;
+    if !fs::symlink_metadata(tdir.join("thread.toml"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
         bail!("unknown thread `{thread}`");
     }
     let clean_seed = match seed_body {
@@ -948,7 +1026,8 @@ pub fn create_card_with_seed(
         );
     }
 
-    let cards_dir = tdir.join("cards");
+    let cards_dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
     fs::create_dir_all(&cards_dir)?;
     let slug = match explicit_slug {
         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -962,7 +1041,7 @@ pub fn create_card_with_seed(
         bail!("invalid card slug `{slug}`");
     }
     let path = cards_dir.join(format!("{slug}.md"));
-    if path.exists() {
+    if fs::symlink_metadata(&path).is_ok() {
         bail!("card `{thread}/{slug}` already exists");
     }
     let content = render_card_template(
@@ -1974,21 +2053,37 @@ pub fn lock_card_statement_with_interface(
 }
 
 /// Strictly read and parse `.evidence/<thread>/<card_id>.json` if it exists on disk, failing
-/// closed on I/O or JSON parse errors (unlike `Workspace::load_evidence`).
+/// closed on symlinked directories/files, invalid slugs, oversized files (> 16 MiB), or JSON
+/// parse errors (unlike `Workspace::load_evidence`).
 pub fn read_evidence_strict(
     root: &Path,
     thread: &str,
     card_id: &str,
 ) -> Result<Option<EvidenceFile>> {
-    let p = root
-        .join(".evidence")
-        .join(thread)
-        .join(format!("{card_id}.json"));
-    if !p.exists() {
-        return Ok(None);
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
     }
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-    let ev: EvidenceFile = serde_json::from_str(&raw).with_context(|| {
+    if !is_valid_slug(card_id) {
+        bail!("invalid card slug `{card_id}`");
+    }
+    let ev_dir = crate::fsutil::verify_anchored_dir_chain(root, &format!(".evidence/{thread}"))?;
+    let p = ev_dir.join(format!("{card_id}.json"));
+    match fs::symlink_metadata(&p) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                bail!(
+                    "refusing symlink or non-regular evidence file {}",
+                    p.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
+    }
+    let bytes =
+        crate::fsutil::read_regular_file_bounded(&p, crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .with_context(|| format!("read {}", p.display()))?;
+    let ev: EvidenceFile = serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "parse {} (refusing to bypass evidence checks on corrupt receipt)",
             p.display()

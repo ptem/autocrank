@@ -3,6 +3,9 @@ pub(crate) mod config;
 pub(crate) mod env;
 mod seatbelt;
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) use bwrap::collect_lean_toolchain_dirs;
+pub(crate) use config::is_forbidden_extra_mount;
 #[cfg(test)]
 pub use config::validate_extra_path_entry;
 pub use config::{

@@ -280,20 +280,29 @@ fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() 
     let entries4: serde_json::Value = serde_json::from_slice(&st4.stdout).unwrap();
     assert!(entries4.as_array().unwrap().is_empty());
 
-    // 8. `autocrank upgrade` on a local Cargo dev build prints source-update guidance without overwriting,
-    //    and is blocked inside AUTOCRANK_COOK_WORKER=1.
-    let upg = Command::new(env!("CARGO_BIN_EXE_autocrank"))
-        .arg("upgrade")
+    // 8. `autocrank upgrade --check --version ...` on a local Cargo dev build prints source-update
+    //    guidance without network access, while mutating `autocrank upgrade` is gated as human-only
+    //    and blocked inside AUTOCRANK_COOK_WORKER=1.
+    let upg_check = ac_raw_cmd(dir.path())
+        .args(["upgrade", "--check", "--version", "v99.0.0"])
         .output()
         .unwrap();
     assert!(
-        upg.status.success(),
-        "upgrade on cargo dev build failed:\n{}",
-        String::from_utf8_lossy(&upg.stderr)
+        upg_check.status.success(),
+        "upgrade --check on cargo dev build failed:\n{}",
+        String::from_utf8_lossy(&upg_check.stderr)
     );
-    let upg_out = String::from_utf8_lossy(&upg.stdout);
+    let upg_out = String::from_utf8_lossy(&upg_check.stdout);
     assert!(upg_out.contains("local Cargo build"), "got: {upg_out}");
     assert!(upg_out.contains("cargo build --release"), "got: {upg_out}");
+
+    let upg_non_tty = ac_raw_cmd(dir.path()).arg("upgrade").output().unwrap();
+    assert!(!upg_non_tty.status.success());
+    assert!(
+        String::from_utf8_lossy(&upg_non_tty.stderr).contains("human-only"),
+        "mutating upgrade without human TTY must fail closed: {}",
+        String::from_utf8_lossy(&upg_non_tty.stderr)
+    );
 
     let upg_worker = Command::new(env!("CARGO_BIN_EXE_autocrank"))
         .env("AUTOCRANK_COOK_WORKER", "1")

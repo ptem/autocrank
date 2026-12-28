@@ -1,6 +1,6 @@
 use super::{
-    LibraryData, MAX_TRANSCRIPT_BYTES, load_library, safe_join_strict_child,
-    validate_library_subpath, validate_library_tex_dir,
+    LibraryData, MAX_TRANSCRIPT_BYTES, load_library, validate_library_subpath,
+    validate_library_tex_dir,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -488,7 +488,6 @@ pub fn search_library_in_data_with_options(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let lib_dir = root.join("library");
     let mut st = SearchState {
         rare_ascii_byte: pick_rare_ascii_alnum(&phrase, &norm_terms),
         norm_scratch: String::with_capacity(256),
@@ -596,7 +595,11 @@ pub fn search_library_in_data_with_options(
             }
             if let Some(ref td) = src.tex_dir
                 && let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(td)
-                && let Ok(dir_path) = safe_join_strict_child(&lib_dir.join(tex_root_name), &tex_sub)
+                && let Ok(dir_path) = crate::fsutil::safe_join_strict_child_anchored(
+                    root,
+                    &format!("library/{tex_root_name}"),
+                    &tex_sub,
+                )
             {
                 search_tex_dir(&dir_path, src_id, 0, &mut st);
             }
@@ -604,7 +607,6 @@ pub fn search_library_in_data_with_options(
     }
 
     // Tier 3: Tracked Markdown/text transcripts (strictly confined under `library/transcripts/`)
-    let transcripts_dir = lib_dir.join("transcripts");
     let mut searched_files: BTreeSet<PathBuf> = BTreeSet::new();
     if st.allow_tier(SearchTier::Transcript) {
         for (src_id, src) in &lib.index.sources {
@@ -616,16 +618,17 @@ pub fn search_library_in_data_with_options(
             let Ok(tr_sub) = validate_library_subpath(rel, "transcripts") else {
                 continue;
             };
-            let Ok(p) = safe_join_strict_child(&transcripts_dir, &tr_sub) else {
+            let Ok(p) = crate::fsutil::safe_join_strict_child_anchored(
+                root,
+                "library/transcripts",
+                &tr_sub,
+            ) else {
                 continue;
             };
-            if !p.is_file() {
-                continue;
-            }
-            if fs::metadata(&p).is_ok_and(|m| m.len() as usize > MAX_TRANSCRIPT_BYTES) {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&p) {
+            if let Ok(bytes) =
+                crate::fsutil::read_regular_file_bounded(&p, MAX_TRANSCRIPT_BYTES as u64)
+                && let Ok(content) = String::from_utf8(bytes)
+            {
                 searched_files.insert(p);
                 search_anchored_text(&content, "transcript", src_id, &mut st);
             }
@@ -634,7 +637,7 @@ pub fn search_library_in_data_with_options(
 
     // Tier 4: Born-digital PDF page caches (strictly confined under `library/cache/`)
     if st.allow_tier(SearchTier::PdfCache) {
-        let cache_dir = lib_dir.join("cache");
+        const MAX_PDF_CACHE_BYTES: u64 = 16 * 1024 * 1024;
         for (src_id, src) in &lib.index.sources {
             if !st.allow_source(src_id) {
                 continue;
@@ -642,9 +645,11 @@ pub fn search_library_in_data_with_options(
             let default_tc = format!("cache/{src_id}.pages.txt");
             let tc = src.text_cache.as_deref().unwrap_or(&default_tc);
             if let Ok(tc_sub) = validate_library_subpath(tc, "cache")
-                && let Ok(p) = safe_join_strict_child(&cache_dir, &tc_sub)
+                && let Ok(p) =
+                    crate::fsutil::safe_join_strict_child_anchored(root, "library/cache", &tc_sub)
                 && !searched_files.contains(&p)
-                && let Ok(content) = fs::read_to_string(&p)
+                && let Ok(bytes) = crate::fsutil::read_regular_file_bounded(&p, MAX_PDF_CACHE_BYTES)
+                && let Ok(content) = String::from_utf8(bytes)
             {
                 search_anchored_text(&content, "pdf-cache", src_id, &mut st);
             }

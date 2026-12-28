@@ -21,7 +21,7 @@ pub(super) fn collect_manuscript_post_feedback(
             _ => None,
         })
         .collect();
-    if comps.len() < 3 || comps[0] != "manuscripts" {
+    if comps.len() < 3 || !comps[0].eq_ignore_ascii_case("manuscripts") {
         return (errs, warnings);
     }
     let slug = comps[1].as_str();

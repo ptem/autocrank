@@ -115,7 +115,9 @@ pub struct SpoolWorkspaceState {
     pub pins: BTreeMap<String, SpoolPinsFile>,
     /// Mount names whose `.evidence/_spools/<mount>.json` failed to parse (fail closed).
     pub corrupt_pins: BTreeSet<String>,
-    /// Error message if `spools.toml` itself was malformed (fail closed).
+    /// Quarantined invalid mount entries stripped from `config.spools` (`mount -> reason`).
+    pub invalid_mounts: BTreeMap<String, String>,
+    /// Error message if `spools.toml` itself was malformed or had quarantined mounts (fail closed).
     pub config_error: Option<String>,
 }
 

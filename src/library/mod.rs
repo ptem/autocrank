@@ -397,26 +397,61 @@ pub(crate) fn validate_library_tex_dir(rel: &str) -> Result<(&'static str, Strin
 
 /// Strictly load `library/index.toml` for write paths: returns an empty index ONLY when the file
 /// does not exist, and fails closed with parse errors if the file is unreadable, malformed TOML,
-/// or contains invalid source keys.
+/// or contains invalid source keys or paths.
 pub(crate) fn load_library_index_strict(root: &Path) -> Result<LibraryIndex> {
-    let idx_path = root.join("library").join("index.toml");
-    if !idx_path.exists() {
+    const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+    let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
+    let idx_path = lib_dir.join("index.toml");
+    if fs::symlink_metadata(&idx_path).is_err() {
         return Ok(LibraryIndex::default());
     }
-    let raw = fs::read_to_string(&idx_path).with_context(|| {
+    let raw_bytes = crate::fsutil::read_regular_file_bounded(&idx_path, MAX_INDEX_BYTES)
+        .with_context(|| {
+            format!(
+                "refusing to update `library/index.toml` while parse errors exist: failed reading {}",
+                idx_path.display()
+            )
+        })?;
+    let raw = String::from_utf8(raw_bytes).with_context(|| {
         format!(
-            "refusing to update `library/index.toml` while parse errors exist: failed reading {}",
+            "refusing to update `library/index.toml` while parse errors exist: {} is not UTF-8",
             idx_path.display()
         )
     })?;
     let idx: LibraryIndex = toml::from_str(&raw).map_err(|e| {
         anyhow!("refusing to update `library/index.toml` while parse errors exist: {e}")
     })?;
-    for slug in idx.sources.keys() {
+    for (slug, src) in &idx.sources {
         if !is_valid_slug(slug) {
             bail!(
                 "refusing to update `library/index.toml` while parse errors exist: invalid source slug `{slug}`"
             );
+        }
+        if let Some(ref p) = src.pdf_blob {
+            validate_library_subpath(p, "blobs").with_context(|| {
+                format!(
+                    "refusing to update `library/index.toml`: invalid [sources.{slug}].pdf_blob"
+                )
+            })?;
+        }
+        if let Some(ref p) = src.tex_dir {
+            validate_library_tex_dir(p).with_context(|| {
+                format!("refusing to update `library/index.toml`: invalid [sources.{slug}].tex_dir")
+            })?;
+        }
+        if let Some(ref p) = src.text_cache {
+            validate_library_subpath(p, "cache").with_context(|| {
+                format!(
+                    "refusing to update `library/index.toml`: invalid [sources.{slug}].text_cache"
+                )
+            })?;
+        }
+        if let Some(ref p) = src.transcript {
+            validate_library_subpath(p, "transcripts").with_context(|| {
+                format!(
+                    "refusing to update `library/index.toml`: invalid [sources.{slug}].transcript"
+                )
+            })?;
         }
     }
     Ok(idx)
@@ -455,12 +490,13 @@ pub(super) fn next_unique_pdf_source_slug(
 }
 
 fn load_library_index(lib_dir: &Path, data: &mut LibraryData) {
+    const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
     let idx_path = lib_dir.join("index.toml");
-    if !idx_path.is_file() {
+    if fs::symlink_metadata(&idx_path).is_err() {
         return;
     }
-    let idx = match fs::read_to_string(&idx_path)
-        .map_err(anyhow::Error::from)
+    let idx = match crate::fsutil::read_regular_file_bounded(&idx_path, MAX_INDEX_BYTES)
+        .and_then(|b| String::from_utf8(b).map_err(anyhow::Error::from))
         .and_then(|s| Ok(toml::from_str::<LibraryIndex>(&s)?))
     {
         Ok(idx) => idx,
@@ -469,7 +505,7 @@ fn load_library_index(lib_dir: &Path, data: &mut LibraryData) {
             return;
         }
     };
-    for (slug, src) in idx.sources {
+    for (slug, mut src) in idx.sources {
         if !is_valid_slug(&slug) {
             data.parse_errors.push(format!(
                 "library/index.toml: invalid source id `{slug}` (must be lowercase slug)"
@@ -481,12 +517,14 @@ fn load_library_index(lib_dir: &Path, data: &mut LibraryData) {
         {
             data.parse_errors
                 .push(format!("library/index.toml [sources.{slug}].pdf_blob: {e}"));
+            src.pdf_blob = None;
         }
         if let Some(ref p) = src.tex_dir
             && let Err(e) = validate_library_tex_dir(p)
         {
             data.parse_errors
                 .push(format!("library/index.toml [sources.{slug}].tex_dir: {e}"));
+            src.tex_dir = None;
         }
         if let Some(ref p) = src.text_cache
             && let Err(e) = validate_library_subpath(p, "cache")
@@ -494,6 +532,7 @@ fn load_library_index(lib_dir: &Path, data: &mut LibraryData) {
             data.parse_errors.push(format!(
                 "library/index.toml [sources.{slug}].text_cache: {e}"
             ));
+            src.text_cache = None;
         }
         if let Some(ref p) = src.transcript
             && let Err(e) = validate_library_subpath(p, "transcripts")
@@ -501,6 +540,7 @@ fn load_library_index(lib_dir: &Path, data: &mut LibraryData) {
             data.parse_errors.push(format!(
                 "library/index.toml [sources.{slug}].transcript: {e}"
             ));
+            src.transcript = None;
         }
         data.index.sources.insert(slug, src);
     }
@@ -554,8 +594,14 @@ fn load_source_excerpts_dir(
     map
 }
 
-fn load_library_excerpts(lib_dir: &Path, data: &mut LibraryData) {
-    let ex_root = lib_dir.join("excerpts");
+fn load_library_excerpts(root: &Path, data: &mut LibraryData) {
+    let ex_root = match crate::fsutil::verify_anchored_dir_chain(root, "library/excerpts") {
+        Ok(p) => p,
+        Err(e) => {
+            data.parse_errors.push(format!("library/excerpts: {e}"));
+            return;
+        }
+    };
     let Ok(src_dirs) = (ex_root.is_dir().then(|| fs::read_dir(&ex_root))).transpose() else {
         return;
     };
@@ -658,9 +704,15 @@ fn load_library_excerpt_receipts(root: &Path, data: &mut LibraryData) {
 
 pub fn load_library(root: &Path) -> LibraryData {
     let mut data = LibraryData::default();
-    let lib_dir = root.join("library");
-    load_library_index(&lib_dir, &mut data);
-    load_library_excerpts(&lib_dir, &mut data);
+    match crate::fsutil::verify_anchored_dir_chain(root, "library") {
+        Ok(lib_dir) => {
+            load_library_index(&lib_dir, &mut data);
+            load_library_excerpts(root, &mut data);
+        }
+        Err(e) => {
+            data.parse_errors.push(format!("library: {e}"));
+        }
+    }
     load_library_excerpt_receipts(root, &mut data);
     data
 }

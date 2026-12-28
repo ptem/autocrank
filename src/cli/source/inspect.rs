@@ -397,21 +397,24 @@ struct ExcerptShowJson {
 }
 
 fn read_source_digest(root: &Path, slug: &str, src: &LibrarySource) -> Option<String> {
-    let lib_dir = root.join("library");
-    if let Some(ref tr) = src.transcript {
-        let p = lib_dir.join(tr);
-        if let Ok(text) = fs::read_to_string(p) {
-            let trimmed: String = text.chars().take(1200).collect();
-            return Some(trimmed);
-        }
+    const MAX_DIGEST_BYTES: u64 = 16 * 1024 * 1024;
+    if let Some(ref tr) = src.transcript
+        && let Ok(tr_sub) = crate::library::validate_library_subpath(tr, "transcripts")
+        && let Ok(p) =
+            crate::fsutil::safe_join_strict_child_anchored(root, "library/transcripts", &tr_sub)
+        && let Ok(bytes) = crate::fsutil::read_regular_file_bounded(&p, MAX_DIGEST_BYTES)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        let trimmed: String = text.chars().take(1200).collect();
+        return Some(trimmed);
     }
     let default_tc = format!("cache/{slug}.pages.txt");
     let tc = src.text_cache.as_deref().unwrap_or(&default_tc);
-    let cache_dir = lib_dir.join("cache");
-    if cache_dir.is_dir()
-        && let Ok(tc_sub) = crate::library::validate_library_subpath(tc, "cache")
-        && let Ok(p) = crate::fsutil::safe_join_strict_child(&cache_dir, &tc_sub)
-        && let Ok(text) = fs::read_to_string(p)
+    if let Ok(tc_sub) = crate::library::validate_library_subpath(tc, "cache")
+        && let Ok(p) =
+            crate::fsutil::safe_join_strict_child_anchored(root, "library/cache", &tc_sub)
+        && let Ok(bytes) = crate::fsutil::read_regular_file_bounded(&p, MAX_DIGEST_BYTES)
+        && let Ok(text) = String::from_utf8(bytes)
     {
         let trimmed: String = text.chars().take(1200).collect();
         return Some(trimmed);
@@ -543,11 +546,9 @@ pub(super) fn run_source_show(root: &Path, args: SourceShowArgs) -> Result<()> {
         .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
     let impact = collect_source_ref_impact(root, source_id, None);
     let has_blob = source_has_local_blob(root, source_id, src);
-    let blob_bytes = src.pdf_blob.as_deref().and_then(|rel| {
-        fs::metadata(root.join("library").join(rel))
-            .ok()
-            .map(|m| m.len())
-    });
+    let blob_bytes = crate::library::resolve_local_pdf_blob(root, source_id, src)
+        .ok()
+        .and_then(|p| fs::metadata(p).ok().map(|m| m.len()));
     let tr_pages = transcript_page_coverage(root, src);
     let tex_envs = if args.tex_envs {
         Some(list_source_tex_envs(root, source_id)?)

@@ -196,14 +196,26 @@ pub(super) async fn try_extract_pdf_pages(
     if non_ws < 120 {
         return PdfTextProbe::SparseOrScan;
     }
-    let cache_dir = lib_dir.join("cache");
+    if fs::symlink_metadata(lib_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return PdfTextProbe::SparseOrScan;
+    }
+    let Ok(cache_dir) = crate::fsutil::verify_anchored_dir_chain(lib_dir, "cache") else {
+        return PdfTextProbe::SparseOrScan;
+    };
     if fs::create_dir_all(&cache_dir).is_err() {
         return PdfTextProbe::SparseOrScan;
     }
     let rel = format!("cache/{slug}.pages.txt");
-    let Ok(dest) = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")) else {
+    let Ok(dest) = crate::fsutil::safe_join_strict_child_anchored(
+        lib_dir,
+        "cache",
+        &format!("{slug}.pages.txt"),
+    ) else {
         return PdfTextProbe::SparseOrScan;
     };
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return PdfTextProbe::SparseOrScan;
+    }
     let mut formatted = String::new();
     for (idx, page) in text.split('\x0c').enumerate() {
         if page.trim().is_empty() {

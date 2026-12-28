@@ -2,9 +2,9 @@ use super::scan::scan_source_artifacts_sync_preserving_pdf;
 use super::{
     MAX_TRANSCRIPT_BYTES, append_note_to_excerpt_body, canonicalize_whitespace, collect_tex_files,
     collect_theorem_env_sets, excerpt_matches_source_tex, extract_matching_env_blocks,
-    load_library, mutate_library_index, resolve_local_pdf_blob, safe_join_strict_child,
-    split_excerpt_body, split_excerpt_frontmatter, strip_leading_opt_bracket, strip_tex_comments,
-    strip_tex_labels, validate_library_subpath, validate_library_tex_dir,
+    load_library, mutate_library_index, resolve_local_pdf_blob, split_excerpt_body,
+    split_excerpt_frontmatter, strip_leading_opt_bracket, strip_tex_comments, strip_tex_labels,
+    validate_library_subpath, validate_library_tex_dir,
 };
 use crate::fsutil::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
 use crate::model::*;
@@ -50,7 +50,11 @@ pub fn list_source_tex_envs_for_source(
         );
     };
     let (tex_root_name, tex_sub) = validate_library_tex_dir(tex_rel)?;
-    let tex_dir = safe_join_strict_child(&root.join("library").join(tex_root_name), &tex_sub)?;
+    let tex_dir = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        &format!("library/{tex_root_name}"),
+        &tex_sub,
+    )?;
     if !tex_dir.is_dir() {
         bail!("unpacked `.tex` directory missing for `{source_id}`; run `autocrank source fetch`");
     }
@@ -509,13 +513,18 @@ pub fn parse_transcript_page_coverage(text: &str) -> Vec<String> {
 
 /// Count page anchors (`=== PAGE N ===`) inside a source's tracked transcript or cache.
 pub fn transcript_page_coverage(root: &Path, src: &LibrarySource) -> Vec<String> {
-    let lib_dir = root.join("library");
+    const MAX_TRANSCRIPT_COVERAGE_BYTES: u64 = 16 * 1024 * 1024;
     let raw = src
         .transcript
         .as_deref()
         .and_then(|rel| validate_library_subpath(rel, "transcripts").ok())
-        .and_then(|sub| safe_join_strict_child(&lib_dir.join("transcripts"), &sub).ok())
-        .and_then(|p| fs::read_to_string(p).ok());
+        .and_then(|sub| {
+            crate::fsutil::safe_join_strict_child_anchored(root, "library/transcripts", &sub).ok()
+        })
+        .and_then(|p| {
+            crate::fsutil::read_regular_file_bounded(&p, MAX_TRANSCRIPT_COVERAGE_BYTES).ok()
+        })
+        .and_then(|b| String::from_utf8(b).ok());
     let Some(text) = raw else {
         return Vec::new();
     };

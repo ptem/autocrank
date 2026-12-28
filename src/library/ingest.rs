@@ -157,8 +157,15 @@ pub(super) fn remove_local_text_cache(lib_dir: &Path, slug: &str) {
     if !is_valid_slug(slug) {
         return;
     }
-    let cache_dir = lib_dir.join("cache");
-    if let Ok(p) = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")) {
+    if fs::symlink_metadata(lib_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    if let Ok(p) = crate::fsutil::safe_join_strict_child_anchored(
+        lib_dir,
+        "cache",
+        &format!("{slug}.pages.txt"),
+    ) && !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
+    {
         let _ = fs::remove_file(p);
     }
 }

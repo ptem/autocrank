@@ -138,9 +138,15 @@ pub fn inspect_manuscript(
     ws_eval: &WorkspaceEvaluation,
     slug: &str,
 ) -> Result<ManuscriptInspection> {
+    const MAX_MANUSCRIPT_FILE_BYTES: u64 = 16 * 1024 * 1024;
     let dir = manuscript_dir(&ws.root, slug)?;
-    let manifest_raw = fs::read_to_string(dir.join("paper.toml"))
-        .with_context(|| format!("missing manuscripts/{slug}/paper.toml"))?;
+    let manifest_bytes = crate::fsutil::read_regular_file_bounded(
+        &dir.join("paper.toml"),
+        MAX_MANUSCRIPT_FILE_BYTES,
+    )
+    .with_context(|| format!("missing or invalid manuscripts/{slug}/paper.toml"))?;
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .with_context(|| format!("manuscripts/{slug}/paper.toml is not UTF-8"))?;
     let manifest_sha256 = sha256_bytes(manifest_raw.as_bytes());
     let mut manifest: PaperManifest = toml::from_str(&manifest_raw)
         .with_context(|| format!("invalid manuscripts/{slug}/paper.toml"))?;
@@ -149,9 +155,12 @@ pub fn inspect_manuscript(
     let macros = collect_manuscript_macros(ws, &manifest);
 
     let src_path = dir.join(manifest.engine.source_filename());
-    let source_raw = if src_path.is_file() {
-        fs::read_to_string(&src_path)
-            .with_context(|| format!("failed reading {}", src_path.display()))?
+    let source_raw = if fs::symlink_metadata(&src_path).is_ok() {
+        let raw_bytes =
+            crate::fsutil::read_regular_file_bounded(&src_path, MAX_MANUSCRIPT_FILE_BYTES)
+                .with_context(|| format!("failed reading {}", src_path.display()))?;
+        String::from_utf8(raw_bytes)
+            .with_context(|| format!("manuscript source {} is not UTF-8", src_path.display()))?
     } else {
         String::new()
     };

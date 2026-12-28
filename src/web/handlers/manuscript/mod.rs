@@ -846,11 +846,13 @@ pub async fn export_gerby_handler(
     };
     let ws = &cw.ws;
     let ws_eval = cw.eval().await;
-    let dir = match manuscript_dir(&ws.root, &slug) {
+    let out_dir = match crate::fsutil::verify_anchored_dir_chain(
+        &ws.root,
+        &format!("manuscripts/{slug}/gerby"),
+    ) {
         Ok(d) => d,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let out_dir = dir.join("gerby");
     match export_manuscript_to_gerby_with_backing(
         ws,
         &ws_eval,
