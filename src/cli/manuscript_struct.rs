@@ -168,6 +168,8 @@ pub(crate) fn run_manuscript_add_section(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let insert_idx = if let Some(ref before_id) = args.before {
@@ -224,6 +226,8 @@ pub(crate) fn run_manuscript_edit_section(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let pos = manifest
@@ -320,6 +324,8 @@ pub(crate) fn run_manuscript_remove_section(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let dir = manuscript_dir(&root, &args.slug)?;
@@ -366,6 +372,8 @@ pub(crate) fn run_manuscript_place(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let cmode = CardRenderMode::parse(&args.mode).ok_or_else(|| {
@@ -440,6 +448,8 @@ pub(crate) fn run_manuscript_move(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let (src_si, src_ii) = find_item_location(&manifest, &args.item)?;
@@ -474,6 +484,8 @@ pub(crate) fn run_manuscript_remove(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let (si, ii) = find_item_location(&manifest, &args.item)?;

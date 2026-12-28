@@ -19,6 +19,90 @@ pub struct HarnessWriteReport {
     pub skipped: Vec<PathBuf>,
 }
 
+fn is_autocrank_hook_cmd(entry: &Value) -> bool {
+    entry
+        .get("command")
+        .and_then(|v| v.as_str())
+        .is_some_and(|cmd| cmd.contains("autocrank hook "))
+}
+
+fn merge_claude_settings_json(existing_raw: &str, template_raw: &str) -> Result<String> {
+    let mut existing: Value = serde_json::from_str(existing_raw).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot merge `.claude/settings.json`: existing file is not valid JSON ({e}); fix or remove it manually before running `setup-harness --force`"
+        )
+    })?;
+    let Some(existing_obj) = existing.as_object_mut() else {
+        anyhow::bail!("cannot merge `.claude/settings.json`: existing file must be a JSON object");
+    };
+    let template: Value = serde_json::from_str(template_raw)?;
+    let Some(tmpl_hooks) = template.get("hooks").and_then(|v| v.as_object()) else {
+        anyhow::bail!("internal error: claude_settings_json template missing `hooks` object");
+    };
+    if !existing_obj.contains_key("hooks") {
+        existing_obj.insert("hooks".to_string(), Value::Object(serde_json::Map::new()));
+    }
+    let Some(existing_hooks) = existing_obj
+        .get_mut("hooks")
+        .and_then(|v| v.as_object_mut())
+    else {
+        anyhow::bail!(
+            "cannot merge `.claude/settings.json`: existing `hooks` field is not a JSON object"
+        );
+    };
+
+    for (event_name, tmpl_entries_val) in tmpl_hooks {
+        let Some(tmpl_entries) = tmpl_entries_val.as_array() else {
+            continue;
+        };
+        if !existing_hooks.contains_key(event_name) {
+            existing_hooks.insert(event_name.clone(), Value::Array(Vec::new()));
+        }
+        let Some(arr) = existing_hooks
+            .get_mut(event_name)
+            .and_then(|v| v.as_array_mut())
+        else {
+            anyhow::bail!(
+                "cannot merge `.claude/settings.json`: existing `hooks.{event_name}` is not a JSON array"
+            );
+        };
+        let mut kept = Vec::with_capacity(arr.len() + tmpl_entries.len());
+        for mut item in arr.drain(..) {
+            if let Some(sub_hooks) = item.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                let had_any = !sub_hooks.is_empty();
+                sub_hooks.retain(|h| !is_autocrank_hook_cmd(h));
+                if had_any && sub_hooks.is_empty() {
+                    continue;
+                }
+            }
+            kept.push(item);
+        }
+        kept.extend(tmpl_entries.iter().cloned());
+        *arr = kept;
+    }
+
+    Ok(format!("{}\n", serde_json::to_string_pretty(&existing)?))
+}
+
+fn merge_agy_hooks_json(existing_raw: &str, template_raw: &str) -> Result<String> {
+    let mut existing: Value = serde_json::from_str(existing_raw).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot merge `.agents/hooks.json`: existing file is not valid JSON ({e}); fix or remove it manually before running `setup-harness --force`"
+        )
+    })?;
+    let Some(existing_obj) = existing.as_object_mut() else {
+        anyhow::bail!("cannot merge `.agents/hooks.json`: existing file must be a JSON object");
+    };
+    let template: Value = serde_json::from_str(template_raw)?;
+    let Some(tmpl_obj) = template.as_object() else {
+        anyhow::bail!("internal error: agy_hooks_json template is not a JSON object");
+    };
+    for (k, v) in tmpl_obj {
+        existing_obj.insert(k.clone(), v.clone());
+    }
+    Ok(format!("{}\n", serde_json::to_string_pretty(&existing)?))
+}
+
 /// Scaffold repo-native instructions, portable skills (Claude Code, OpenAI Codex, Antigravity),
 /// and fast deterministic hooks inside an `autocrank` workspace.
 pub fn write_harness_files(
@@ -102,7 +186,16 @@ pub fn write_harness_files(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dest, content)?;
+        let final_content = if dest.exists() && force && rel == ".claude/settings.json" {
+            let existing_raw = fs::read_to_string(&dest)?;
+            merge_claude_settings_json(&existing_raw, content)?
+        } else if dest.exists() && force && rel == ".agents/hooks.json" {
+            let existing_raw = fs::read_to_string(&dest)?;
+            merge_agy_hooks_json(&existing_raw, content)?
+        } else {
+            content.to_string()
+        };
+        crate::workspace::atomic_write_bytes(&dest, final_content.as_bytes())?;
         report.written.push(dest);
     }
 
@@ -3377,6 +3470,88 @@ mod tests {
         assert_eq!(
             unsim.exit_code, 2,
             "unsimulatable edit on settled thread must fail closed"
+        );
+    }
+
+    #[test]
+    fn setup_harness_force_merges_hook_json_preserving_custom_settings_and_fails_on_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::create_dir_all(root.join(".agents")).unwrap();
+
+        fs::write(
+            root.join(".claude/settings.json"),
+            r#"{
+  "permissions": {
+    "allow": ["Bash(pytest:*)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "echo custom-check"}]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{"type": "command", "command": "autocrank hook claude-pre-edit"}]
+      }
+    ]
+  }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join(".agents/hooks.json"),
+            r#"{
+  "my-custom-hook": {
+    "PostToolUse": []
+  },
+  "autocrank-check": {
+    "PostToolUse": []
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        write_harness_files(root, "merge-demo", true).unwrap();
+
+        let claude_after: Value =
+            serde_json::from_str(&fs::read_to_string(root.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_after["permissions"]["allow"][0], "Bash(pytest:*)");
+        let pre_arr = claude_after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert!(
+            pre_arr
+                .iter()
+                .any(|e| { e["hooks"][0]["command"].as_str() == Some("echo custom-check") }),
+            "custom user PreToolUse hook must be preserved: {pre_arr:?}"
+        );
+        // Old autocrank hook was replaced rather than duplicated (exactly 2 autocrank PreToolUse matchers).
+        let ac_pre_count = pre_arr
+            .iter()
+            .filter(|e| {
+                e["hooks"]
+                    .as_array()
+                    .is_some_and(|hs| hs.iter().any(is_autocrank_hook_cmd))
+            })
+            .count();
+        assert_eq!(ac_pre_count, 2);
+
+        let agy_after: Value =
+            serde_json::from_str(&fs::read_to_string(root.join(".agents/hooks.json")).unwrap())
+                .unwrap();
+        assert!(agy_after.get("my-custom-hook").is_some());
+        assert!(agy_after["autocrank-check"]["PostToolUse"].is_array());
+
+        // Corrupt existing JSON must fail closed without clobbering the file.
+        fs::write(root.join(".claude/settings.json"), "{broken json").unwrap();
+        assert!(write_harness_files(root, "merge-demo", true).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join(".claude/settings.json")).unwrap(),
+            "{broken json"
         );
     }
 }

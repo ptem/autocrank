@@ -1,10 +1,10 @@
 use crate::katex_lint::{
     advance_code_or_fence, is_escaped_backslash_parity, scan_markdown_math_spans,
 };
-use crate::manuscript::{PaperItem, load_paper_manifest, manuscript_dir, save_paper_manifest};
+use crate::manuscript::{PaperItem, load_paper_manifest, manuscript_dir};
 use crate::merkle::parse_card_ref;
-use crate::workspace::{FenceState, atomic_write_bytes, is_h2_heading, match_h2_keyword};
-use anyhow::Result;
+use crate::workspace::{FenceState, is_h2_heading, match_h2_keyword};
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -225,6 +225,7 @@ pub(super) fn rewrite_manuscript_card_refs(
     src_thread: &str,
     dst_thread: &str,
     moved_set: &BTreeSet<String>,
+    tx: &mut crate::fsutil::FsTransaction,
 ) -> Result<()> {
     let mut manifest = load_paper_manifest(root, slug)?;
     let mut card_renames: BTreeMap<String, String> = BTreeMap::new();
@@ -285,9 +286,12 @@ pub(super) fn rewrite_manuscript_card_refs(
             }
         }
     }
-    save_paper_manifest(root, slug, &manifest)?;
-
     let mdir = manuscript_dir(root, slug)?;
+    let manifest_path = mdir.join("paper.toml");
+    let manifest_body = toml::to_string_pretty(&manifest)
+        .with_context(|| format!("serialize paper.toml for manuscript `{slug}`"))?;
+    tx.overwrite(&manifest_path, manifest_body.as_bytes())?;
+
     let src_file = mdir.join(manifest.engine.source_filename());
     if src_file.is_file() && (!card_renames.is_empty() || !slot_renames.is_empty()) {
         let prefix = manifest.engine.comment_prefix();
@@ -345,7 +349,7 @@ pub(super) fn rewrite_manuscript_card_refs(
             if raw.ends_with('\n') {
                 out.push('\n');
             }
-            atomic_write_bytes(&src_file, out.as_bytes())?;
+            tx.overwrite(&src_file, out.as_bytes())?;
         }
     }
     let _ = crate::manuscript::rekey_slot_receipts_file(root, slug, &card_renames, &slot_renames)?;

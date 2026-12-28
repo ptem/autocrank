@@ -1,6 +1,6 @@
 use crate::fsutil::{
-    atomic_write_bytes, is_valid_slug, safe_join_anchored, safe_join_strict_child_anchored,
-    serialize_toml_frontmatter, verify_anchored_dir_chain,
+    is_valid_slug, safe_join_anchored, safe_join_strict_child_anchored, serialize_toml_frontmatter,
+    verify_anchored_dir_chain,
 };
 use crate::library::{
     load_library, load_library_index_strict, mutate_library_index, validate_library_subpath,
@@ -8,11 +8,11 @@ use crate::library::{
 };
 use crate::model::{ExcerptVerifyReceipt, LibrarySource, SourceProvenance};
 use crate::workspace::Workspace;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Workspace reference graph impact for a source or single excerpt.
 #[derive(Debug, Default, Clone, Serialize)]
@@ -113,7 +113,12 @@ pub fn collect_source_ref_impact(
 }
 
 /// Rewrite all references from `old_id` -> `new_id` across cards, excerpt `context`, and receipts.
-fn rewrite_source_references(root: &Path, old_id: &str, new_id: &str) -> Result<usize> {
+fn rewrite_source_references_in_tx(
+    root: &Path,
+    old_id: &str,
+    new_id: &str,
+    tx: &mut crate::fsutil::FsTransaction,
+) -> Result<usize> {
     let mut touched = 0usize;
     let ws = Workspace::load(root)?;
     for td in ws.threads.values() {
@@ -146,7 +151,7 @@ fn rewrite_source_references(root: &Path, old_id: &str, new_id: &str) -> Result<
             if changed {
                 let updated = serialize_toml_frontmatter(&fm, &card.body)?;
                 let card_path = td.dir.join("cards").join(format!("{c_slug}.md"));
-                atomic_write_bytes(&card_path, updated.as_bytes())?;
+                tx.overwrite(&card_path, updated.as_bytes())?;
                 touched += 1;
             }
         }
@@ -172,7 +177,7 @@ fn rewrite_source_references(root: &Path, old_id: &str, new_id: &str) -> Result<
             if changed {
                 let p = safe_join_anchored(root, "library/excerpts", &format!("{sid}/{ex}.md"))?;
                 let updated = serialize_toml_frontmatter(&fm, &doc.body)?;
-                atomic_write_bytes(&p, updated.as_bytes())?;
+                tx.overwrite(&p, updated.as_bytes())?;
                 touched += 1;
             }
         }
@@ -265,58 +270,86 @@ pub struct SourceRefactorSummary {
     pub impact: LibraryRefImpact,
 }
 
-fn move_excerpts_and_receipts(root: &Path, src_id: &str, dst_id: &str) -> Result<(usize, usize)> {
+fn move_excerpts_and_receipts_in_tx(
+    root: &Path,
+    src_id: &str,
+    dst_id: &str,
+    tx: &mut crate::fsutil::FsTransaction,
+) -> Result<(usize, usize)> {
     let old_ex_dir = safe_join_strict_child_anchored(root, "library/excerpts", src_id)?;
     let new_ex_dir = safe_join_strict_child_anchored(root, "library/excerpts", dst_id)?;
-    let mut moved_ex = 0usize;
-    let mut moved_rec = 0usize;
+    let old_rec_dir = safe_join_strict_child_anchored(root, ".evidence/_excerpts", src_id)?;
+    let new_rec_dir = safe_join_strict_child_anchored(root, ".evidence/_excerpts", dst_id)?;
+
+    // Upfront validation: verify zero excerpt/receipt collisions AND parse every existing
+    // verification receipt strictly BEFORE moving any file on disk.
+    let mut planned_ex_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     if fs::symlink_metadata(&old_ex_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        fs::create_dir_all(&new_ex_dir)?;
         for entry in fs::read_dir(&old_ex_dir)?.filter_map(|e| e.ok()) {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let name = entry.file_name();
-            let dst_p = new_ex_dir.join(&name);
-            if dst_p.exists() {
+            let dst_p = new_ex_dir.join(entry.file_name());
+            if fs::symlink_metadata(&dst_p).is_ok() {
                 bail!(
                     "excerpt collision moving `{src_id}` -> `{dst_id}`: {} already exists",
                     dst_p.display()
                 );
             }
-            fs::rename(&p, &dst_p)?;
-            moved_ex += 1;
+            planned_ex_moves.push((p, dst_p));
         }
-        let _ = fs::remove_dir(&old_ex_dir);
     }
-    let old_rec_dir = safe_join_strict_child_anchored(root, ".evidence/_excerpts", src_id)?;
-    let new_rec_dir = safe_join_strict_child_anchored(root, ".evidence/_excerpts", dst_id)?;
+
+    let mut planned_rec_rewrites: Vec<(PathBuf, PathBuf, Vec<u8>)> = Vec::new();
     if fs::symlink_metadata(&old_rec_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        fs::create_dir_all(&new_rec_dir)?;
         for entry in fs::read_dir(&old_rec_dir)?.filter_map(|e| e.ok()) {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read_to_string(&p)?;
-            let mut rec: ExcerptVerifyReceipt = serde_json::from_str(&raw)?;
+            let raw = fs::read_to_string(&p)
+                .with_context(|| format!("read excerpt receipt {}", p.display()))?;
+            let mut rec: ExcerptVerifyReceipt = serde_json::from_str(&raw)
+                .with_context(|| format!("parse excerpt receipt {}", p.display()))?;
             rec.source_id = dst_id.to_string();
             let dst_p = new_rec_dir.join(entry.file_name());
-            atomic_write_bytes(&dst_p, serde_json::to_string_pretty(&rec)?.as_bytes())?;
-            fs::remove_file(&p)?;
-            moved_rec += 1;
+            if fs::symlink_metadata(&dst_p).is_ok() {
+                bail!(
+                    "excerpt receipt collision moving `{src_id}` -> `{dst_id}`: {} already exists",
+                    dst_p.display()
+                );
+            }
+            let body = serde_json::to_string_pretty(&rec)?.into_bytes();
+            planned_rec_rewrites.push((p, dst_p, body));
         }
-        let _ = fs::remove_dir(&old_rec_dir);
+    }
+
+    let moved_ex = planned_ex_moves.len();
+    for (src_p, dst_p) in planned_ex_moves {
+        tx.rename(&src_p, &dst_p)?;
+    }
+    if old_ex_dir.is_dir() {
+        tx.defer_remove_empty_dir(old_ex_dir);
+    }
+
+    let moved_rec = planned_rec_rewrites.len();
+    for (src_p, dst_p, body) in planned_rec_rewrites {
+        tx.write_new(&dst_p, &body)?;
+        tx.remove_file(&src_p)?;
+    }
+    if old_rec_dir.is_dir() {
+        tx.defer_remove_empty_dir(old_rec_dir);
     }
     Ok((moved_ex, moved_rec))
 }
 
-fn relocate_source_artifact_files(
+fn relocate_source_artifact_files_in_tx(
     root: &Path,
     src: &mut LibrarySource,
     old_id: &str,
     new_id: &str,
+    tx: &mut crate::fsutil::FsTransaction,
 ) -> Result<()> {
     if src.pdf_blob.as_deref() == Some(&format!("blobs/{old_id}.pdf")) {
         let blobs_dir = verify_anchored_dir_chain(root, "library/blobs")?;
@@ -328,7 +361,7 @@ fn relocate_source_artifact_files(
                     "artifact collision relocating `{old_id}` -> `{new_id}`: `library/blobs/{new_id}.pdf` already exists on disk"
                 );
             }
-            fs::rename(&old_p, &new_p)?;
+            tx.rename(&old_p, &new_p)?;
         }
         src.pdf_blob = Some(format!("blobs/{new_id}.pdf"));
     }
@@ -350,7 +383,7 @@ fn relocate_source_artifact_files(
                     "artifact collision relocating `{old_id}` -> `{new_id}`: `library/{base_dir}/{new_sub}` already exists on disk"
                 );
             }
-            fs::rename(&old_p, &new_p)?;
+            tx.rename(&old_p, &new_p)?;
         }
         src.tex_dir = Some(format!("{base_dir}/{new_sub}"));
     }
@@ -365,7 +398,7 @@ fn relocate_source_artifact_files(
                     "artifact collision relocating `{old_id}` -> `{new_id}`: `library/cache/{new_id}.pages.txt` already exists on disk"
                 );
             }
-            fs::rename(&old_p, &new_p)?;
+            tx.rename(&old_p, &new_p)?;
         }
         src.text_cache = Some(format!("cache/{new_id}.pages.txt"));
     } else if src.text_cache.is_none()
@@ -376,7 +409,7 @@ fn relocate_source_artifact_files(
         && fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
         && new_p.symlink_metadata().is_err()
     {
-        let _ = fs::rename(&old_p, &new_p);
+        tx.rename(&old_p, &new_p)?;
     }
     if src.transcript.as_deref() == Some(&format!("transcripts/{old_id}.md")) {
         let old_p =
@@ -389,16 +422,16 @@ fn relocate_source_artifact_files(
                     "artifact collision relocating `{old_id}` -> `{new_id}`: `library/transcripts/{new_id}.md` already exists on disk"
                 );
             }
-            fs::rename(&old_p, &new_p)?;
+            tx.rename(&old_p, &new_p)?;
         }
         src.transcript = Some(format!("transcripts/{new_id}.md"));
     }
     if let Ok(old_pages) = safe_join_strict_child_anchored(root, "library/cache/pages", old_id)
         && let Ok(new_pages) = safe_join_strict_child_anchored(root, "library/cache/pages", new_id)
         && fs::symlink_metadata(&old_pages).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        && !new_pages.exists()
+        && new_pages.symlink_metadata().is_err()
     {
-        let _ = fs::rename(&old_pages, &new_pages);
+        tx.rename(&old_pages, &new_pages)?;
     }
     Ok(())
 }
@@ -540,15 +573,32 @@ pub fn rename_source(
         });
     }
 
-    relocate_source_artifact_files(root, &mut src, old_id, new_id)?;
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::LibraryIndex,
+        ],
+    )?;
+    let mut tx = crate::fsutil::FsTransaction::new(root);
+    let (moved_excerpts, moved_receipts) =
+        move_excerpts_and_receipts_in_tx(root, old_id, new_id, &mut tx)?;
+    relocate_source_artifact_files_in_tx(root, &mut src, old_id, new_id, &mut tx)?;
 
-    let (moved_excerpts, moved_receipts) = move_excerpts_and_receipts(root, old_id, new_id)?;
-    mutate_library_index(root, |idx| {
-        idx.sources.remove(old_id);
-        idx.sources.insert(new_id.to_string(), src);
-        Ok(())
-    })?;
-    let rewritten_files = rewrite_source_references(root, old_id, new_id)?;
+    let mut idx_next = load_library_index_strict(root)?;
+    idx_next.sources.remove(old_id);
+    idx_next.sources.insert(new_id.to_string(), src);
+    let lib_dir = verify_anchored_dir_chain(root, "library")?;
+    let idx_path = lib_dir.join("index.toml");
+    let idx_body = format!(
+        "# Workspace literature library index (managed by `autocrank source`).\n\n{}",
+        toml::to_string_pretty(&idx_next)?
+    );
+    tx.overwrite(&idx_path, idx_body.as_bytes())?;
+
+    let rewritten_files = rewrite_source_references_in_tx(root, old_id, new_id, &mut tx)?;
+    tx.commit();
     Ok(SourceRefactorSummary {
         from: old_id.to_string(),
         to: new_id.to_string(),
@@ -767,20 +817,36 @@ pub fn merge_sources(
         standing_assumptions: None,
         defaults: BTreeMap::new(),
     };
-    relocate_source_artifact_files(root, &mut inherited, src_id, dst_id)?;
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::LibraryIndex,
+        ],
+    )?;
+    let mut tx = crate::fsutil::FsTransaction::new(root);
+    let (moved_excerpts, moved_receipts) =
+        move_excerpts_and_receipts_in_tx(root, src_id, dst_id, &mut tx)?;
+    relocate_source_artifact_files_in_tx(root, &mut inherited, src_id, dst_id, &mut tx)?;
 
-    let (moved_excerpts, moved_receipts) = move_excerpts_and_receipts(root, src_id, dst_id)?;
+    let mut idx_next = load_library_index_strict(root)?;
     let mut final_dst: Option<LibrarySource> = None;
-    mutate_library_index(root, |idx| {
-        if let Some(dst) = idx.sources.get_mut(dst_id) {
-            apply_merged_source_fields(dst, &src_entry, &inherited);
-            final_dst = Some(dst.clone());
-        }
-        idx.sources.remove(src_id);
-        Ok(())
-    })?;
+    if let Some(dst) = idx_next.sources.get_mut(dst_id) {
+        apply_merged_source_fields(dst, &src_entry, &inherited);
+        final_dst = Some(dst.clone());
+    }
+    idx_next.sources.remove(src_id);
+    let lib_dir = verify_anchored_dir_chain(root, "library")?;
+    let idx_path = lib_dir.join("index.toml");
+    let idx_body = format!(
+        "# Workspace literature library index (managed by `autocrank source`).\n\n{}",
+        toml::to_string_pretty(&idx_next)?
+    );
+    tx.overwrite(&idx_path, idx_body.as_bytes())?;
+    let rewritten_files = rewrite_source_references_in_tx(root, src_id, dst_id, &mut tx)?;
+    tx.commit();
     cleanup_redundant_source_files(root, src_id, &src_entry, final_dst.as_ref());
-    let rewritten_files = rewrite_source_references(root, src_id, dst_id)?;
     Ok(SourceRefactorSummary {
         from: src_id.to_string(),
         to: dst_id.to_string(),

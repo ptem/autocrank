@@ -1,11 +1,12 @@
-use super::cards::{MoveCardsOutcome, execute_move_cards_with_ws, plan_move_cards};
+use super::cards::{MoveCardsOutcome, execute_move_cards_in_tx, plan_move_cards};
+use crate::fsutil::{FsTransaction, LockDomain, acquire_domain_locks};
 use crate::merkle::{ThreadEvaluation, WorkspaceEvaluation, evaluate_workspace, parse_card_ref};
 use crate::model::{
     CardKind, ConventionsFile, EpistemicState, ThreadConfig, ThreadStatus, VerificationMode,
 };
 use crate::workspace::{
-    ThreadData, Workspace, atomic_write_bytes, create_thread_with_imports,
-    git_clean_thread_cards_at_head, is_valid_slug, parse_claim_file,
+    ThreadData, Workspace, atomic_write_bytes, git_clean_thread_cards_at_head, is_valid_slug,
+    parse_claim_file,
 };
 use crate::workspace_ops::compute_thread_graph;
 use anyhow::{Context, Result, anyhow, bail};
@@ -36,6 +37,23 @@ pub fn write_thread_config(root: &Path, slug: &str, cfg: &ThreadConfig) -> Resul
     }
     let raw = toml::to_string_pretty(cfg).context("serialize thread.toml")?;
     atomic_write_bytes(&path, raw.as_bytes())
+}
+
+pub(super) fn write_thread_config_in_tx(
+    root: &Path,
+    slug: &str,
+    cfg: &ThreadConfig,
+    tx: &mut FsTransaction,
+) -> Result<()> {
+    if !is_valid_slug(slug) {
+        bail!("invalid thread slug `{slug}`");
+    }
+    let path = root.join("threads").join(slug).join("thread.toml");
+    if !path.is_file() {
+        bail!("unknown thread `{slug}`");
+    }
+    let raw = toml::to_string_pretty(cfg).context("serialize thread.toml")?;
+    tx.overwrite(&path, raw.as_bytes())
 }
 
 #[derive(Debug, Default)]
@@ -392,6 +410,19 @@ pub fn set_thread_parked(root: &Path, slug: &str, parked: bool) -> Result<()> {
 
 /// Promote a thread-local convention into `<root>/conventions.toml` and remove the thread copy.
 pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
+    let _locks = acquire_domain_locks(root, &[LockDomain::Conventions])?;
+    let mut tx = FsTransaction::new(root);
+    promote_convention_in_tx(root, thread, key, &mut tx)?;
+    tx.commit();
+    Ok(())
+}
+
+pub(super) fn promote_convention_in_tx(
+    root: &Path,
+    thread: &str,
+    key: &str,
+    tx: &mut FsTransaction,
+) -> Result<()> {
     if !is_valid_slug(thread) || !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
@@ -407,7 +438,7 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
         .symbols
         .remove(key)
         .ok_or_else(|| anyhow!("thread convention `{key}` not found in `{thread}`"))?;
-    crate::workspace::upsert_convention_entry(
+    let validated = crate::workspace::validate_convention_upsert(
         root,
         None,
         key,
@@ -423,7 +454,69 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
             origin: cv.origin,
         },
     )?;
-    atomic_write_bytes(&tpath, toml::to_string_pretty(&tcf)?.as_bytes())?;
+    let rpath = root.join("conventions.toml");
+    let mut rcf: ConventionsFile = if rpath.is_file() {
+        toml::from_str(&fs::read_to_string(&rpath)?)
+            .with_context(|| format!("parse {}", rpath.display()))?
+    } else {
+        ConventionsFile::default()
+    };
+    rcf.symbols.insert(key.to_string(), validated);
+    tx.overwrite(&rpath, toml::to_string_pretty(&rcf)?.as_bytes())?;
+    tx.overwrite(&tpath, toml::to_string_pretty(&tcf)?.as_bytes())?;
+    Ok(())
+}
+
+fn create_thread_scaffold_in_tx(
+    root: &Path,
+    slug: &str,
+    title: &str,
+    question: &str,
+    mode: VerificationMode,
+    tx: &mut FsTransaction,
+) -> Result<()> {
+    if !is_valid_slug(slug) || crate::workspace::is_reserved_thread_slug(slug) {
+        bail!("invalid thread slug `{slug}`");
+    }
+    let tdir = root.join("threads").join(slug);
+    if tdir.exists() {
+        bail!("thread `{slug}` already exists");
+    }
+    tx.create_dir_all(&tdir.join("cards"))?;
+    tx.create_dir_all(&tdir.join("checks"))?;
+    tx.create_dir_all(&tdir.join("notes"))?;
+    if matches!(mode, VerificationMode::Hybrid | VerificationMode::Formal) {
+        tx.create_dir_all(&tdir.join("formal"))?;
+    }
+    let tools = match mode {
+        VerificationMode::Informal => vec!["python".into()],
+        VerificationMode::Hybrid => vec!["python".into(), "lean4".into()],
+        VerificationMode::Formal => vec!["lean4".into()],
+    };
+    let tc = ThreadConfig {
+        title: title.to_string(),
+        question: question.to_string(),
+        mode,
+        status: ThreadStatus::Active,
+        exports: Vec::new(),
+        imports: Vec::new(),
+        tools,
+        runners: std::collections::BTreeMap::new(),
+        pdf_compiler: None,
+        extra: std::collections::BTreeMap::new(),
+    };
+    tx.write_new(
+        &tdir.join("thread.toml"),
+        toml::to_string_pretty(&tc)?.as_bytes(),
+    )?;
+    tx.write_new(
+        &tdir.join("conventions.toml"),
+        b"# Thread-scoped notation and conventions. Duplicate symbol keys fail parsing.\n\n",
+    )?;
+    tx.write_new(
+        &tdir.join("notes/scratch.md"),
+        format!("# {title} - Scratch Notes\n\n").as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -495,21 +588,33 @@ pub fn extract_thread(root: &Path, opts: ExtractThreadOptions<'_>) -> Result<Mov
         });
     }
 
+    let _locks = acquire_domain_locks(
+        root,
+        &[
+            LockDomain::Cards,
+            LockDomain::Evidence,
+            LockDomain::Conventions,
+            LockDomain::Manuscript,
+            LockDomain::LibraryIndex,
+        ],
+    )?;
     let resolved_title = opts
         .title
         .map(str::to_string)
         .unwrap_or_else(|| format!("Extracted from {}", opts.src_thread));
     let resolved_question = opts.question.unwrap_or("Extracted foundation sub-thread.");
-    create_thread_with_imports(
+    let mut tx = FsTransaction::new(root);
+    create_thread_scaffold_in_tx(
         root,
         opts.new_slug,
         &resolved_title,
         resolved_question,
         resolved_mode,
-        Vec::new(),
+        &mut tx,
     )?;
 
-    let (outcome, mut ws_after, eval_after) = execute_move_cards_with_ws(&ws, &eval_before, plan)?;
+    let (outcome, mut ws_after, eval_after) =
+        execute_move_cards_in_tx(&ws, &eval_before, plan, &mut tx)?;
 
     // Mark the explicitly requested non-dead-end cards as initial `exports` of the extracted thread.
     let mut cfg = ws_after.threads[opts.new_slug].config.clone();
@@ -524,11 +629,12 @@ pub fn extract_thread(root: &Path, opts: ExtractThreadOptions<'_>) -> Result<Mov
         }
     }
     cfg.exports = exp_set.into_iter().collect();
-    write_thread_config(root, opts.new_slug, &cfg)?;
+    write_thread_config_in_tx(root, opts.new_slug, &cfg, &mut tx)?;
     if let Some(td_mut) = ws_after.threads.get_mut(opts.new_slug) {
         td_mut.config = cfg;
     }
 
+    tx.commit();
     if opts.settle {
         settle_thread_with_ws(&ws_after, &eval_after, opts.new_slug, opts.allow_unrefereed)?;
     }
@@ -830,10 +936,21 @@ pub fn merge_thread(
         });
     }
 
+    let _locks = acquire_domain_locks(
+        root,
+        &[
+            LockDomain::Cards,
+            LockDomain::Evidence,
+            LockDomain::Conventions,
+            LockDomain::Manuscript,
+            LockDomain::LibraryIndex,
+        ],
+    )?;
+    let mut tx = FsTransaction::new(root);
     let (move_outcome, ws_post_opt) = match plan_opt {
         Some(plan) => {
             let eval_before = evaluate_workspace(&ws);
-            let (out, ws_after, _) = execute_move_cards_with_ws(&ws, &eval_before, plan)?;
+            let (out, ws_after, _) = execute_move_cards_in_tx(&ws, &eval_before, plan, &mut tx)?;
             (Some(out), Some(ws_after))
         }
         None => (None, None),
@@ -842,10 +959,7 @@ pub fn merge_thread(
 
     let mut merged_notes = Vec::new();
     for (from, to, name) in note_moves {
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&from, &to)?;
+        tx.rename(&from, &to)?;
         merged_notes.push(name);
     }
 
@@ -860,7 +974,7 @@ pub fn merge_thread(
     }
     dst_imp.remove(src_thread);
     dst_cfg.imports = dst_imp.into_iter().collect();
-    write_thread_config(root, dst_thread, &dst_cfg)?;
+    write_thread_config_in_tx(root, dst_thread, &dst_cfg, &mut tx)?;
 
     for ts in &updated_thread_imports {
         if ts == dst_thread {
@@ -871,22 +985,23 @@ pub fn merge_thread(
         imps.remove(src_thread);
         imps.insert(dst_thread.to_string());
         cfg.imports = imps.into_iter().collect();
-        write_thread_config(root, ts, &cfg)?;
+        write_thread_config_in_tx(root, ts, &cfg, &mut tx)?;
     }
 
     let mut deleted_src = false;
     if delete_src {
         let src_dir = root.join("threads").join(src_thread);
         if src_dir.is_dir() {
-            fs::remove_dir_all(&src_dir)?;
+            tx.remove_dir_staged(&src_dir)?;
         }
         let src_ev = root.join(".evidence").join(src_thread);
         if src_ev.is_dir() {
-            fs::remove_dir_all(&src_ev)?;
+            tx.remove_dir_staged(&src_ev)?;
         }
         deleted_src = true;
     }
 
+    tx.commit();
     Ok(MergeThreadOutcome {
         move_outcome,
         merged_notes,

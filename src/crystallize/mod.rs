@@ -32,7 +32,7 @@ use crate::model::{
 };
 use crate::workspace::{
     CardLinkField, Workspace, atomic_write_bytes, is_valid_slug, parse_claim_file, safe_join,
-    sanitize_flat_note_name, serialize_toml_frontmatter, slugify, write_new_file_exclusive,
+    sanitize_flat_note_name, serialize_toml_frontmatter, slugify,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -366,7 +366,9 @@ pub fn apply_plan(
         bail!("crystallize blocked: {}", msgs.join("; "));
     }
 
-    commit_writes_atomically(&sim.file_writes)?;
+    let _cards_lock =
+        crate::fsutil::acquire_domain_lock(&ws.root, crate::fsutil::LockDomain::Cards)?;
+    commit_writes_atomically(&ws.root, &sim.file_writes)?;
     Ok(CrystallizeReceipt {
         thread: plan.thread.clone(),
         trail_file: plan.trail_file.clone(),
@@ -378,48 +380,17 @@ pub fn apply_plan(
     })
 }
 
-fn commit_writes_atomically(writes: &[(PathBuf, Vec<u8>, bool)]) -> Result<()> {
-    let mut created: Vec<PathBuf> = Vec::new();
-    let mut backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-
+fn commit_writes_atomically(root: &Path, writes: &[(PathBuf, Vec<u8>, bool)]) -> Result<()> {
+    let mut tx = crate::fsutil::FsTransaction::new(root);
     for (path, bytes, is_new) in writes {
-        if let Some(parent) = path.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            rollback_writes(&created, &backups);
-            return Err(e.into());
-        }
         if *is_new {
-            if let Err(e) = write_new_file_exclusive(path, bytes) {
-                rollback_writes(&created, &backups);
-                return Err(e);
-            }
-            created.push(path.clone());
+            tx.write_new(path, bytes)?;
         } else {
-            let old = match fs::read(path) {
-                Ok(b) => b,
-                Err(e) => {
-                    rollback_writes(&created, &backups);
-                    return Err(e.into());
-                }
-            };
-            backups.push((path.clone(), old));
-            if let Err(e) = atomic_write_bytes(path, bytes) {
-                rollback_writes(&created, &backups);
-                return Err(e);
-            }
+            tx.overwrite(path, bytes)?;
         }
     }
+    tx.commit();
     Ok(())
-}
-
-fn rollback_writes(created: &[PathBuf], backups: &[(PathBuf, Vec<u8>)]) {
-    for p in created.iter().rev() {
-        let _ = fs::remove_file(p);
-    }
-    for (p, old) in backups.iter().rev() {
-        let _ = atomic_write_bytes(p, old);
-    }
 }
 
 fn check_preconditions(

@@ -168,23 +168,28 @@ pub async fn save_convention_handler(
         (!t.is_empty()).then(|| t.to_string())
     };
     let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
-    let input = ConventionEntryInput {
-        symbol: sym,
-        definition: def,
-        katex_macro,
-        source_notation: src_note,
-        tex: tex_opt,
-        expanded_tex: expanded_tex_opt,
-        typst: typst_opt,
-        expanded_typst: expanded_typst_opt,
-        origin: origin_opt,
-    };
-    let res = upsert_convention_entry(
-        &state.root,
-        (!is_shared).then_some(thread.as_str()),
-        key,
-        input,
-    );
+    let root_owned = state.root.clone();
+    let thread_scope = (!is_shared).then(|| thread.clone());
+    let key_owned = key.to_string();
+    let sym_owned = sym.to_string();
+    let def_owned = def.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let input = ConventionEntryInput {
+            symbol: &sym_owned,
+            definition: &def_owned,
+            katex_macro,
+            source_notation: src_note,
+            tex: tex_opt,
+            expanded_tex: expanded_tex_opt,
+            typst: typst_opt,
+            expanded_typst: expanded_typst_opt,
+            origin: origin_opt,
+        };
+        upsert_convention_entry(&root_owned, thread_scope.as_deref(), &key_owned, input)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("convention save task failed: {e}"))
+    .and_then(|r| r);
     let anchor = if is_shared {
         format!("shared-conv-{}", percent_encode_query(key))
     } else {
@@ -359,11 +364,19 @@ pub async fn delete_convention_handler(
     }
 
     let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
-    let res = if is_shared {
-        remove_shared_convention(&state.root, key)
-    } else {
-        remove_convention(&state.root, &thread, key)
-    };
+    let root_owned = state.root.clone();
+    let thread_owned = thread.clone();
+    let key_owned = key.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        if is_shared {
+            remove_shared_convention(&root_owned, &key_owned)
+        } else {
+            remove_convention(&root_owned, &thread_owned, &key_owned)
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("convention delete task failed: {e}"))
+    .and_then(|r| r);
     match res {
         Ok(out) if is_json => axum::Json(serde_json::json!({
             "ok": true,

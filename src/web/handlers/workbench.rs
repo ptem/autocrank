@@ -850,17 +850,28 @@ pub async fn new_claim_handler(
             }
         }
     };
-    let seed = (!form.seed_body.trim().is_empty()).then_some(form.seed_body.as_str());
-    let src_note = (!form.source_note.trim().is_empty()).then_some(form.source_note.as_str());
-    match create_card_with_seed(
-        &state.root,
-        &thread,
-        form.title.trim(),
-        kind,
-        form.slug.as_deref(),
-        seed,
-        src_note,
-    ) {
+    let seed = (!form.seed_body.trim().is_empty()).then(|| form.seed_body.clone());
+    let src_note = (!form.source_note.trim().is_empty()).then(|| form.source_note.clone());
+    let src_note_for_task = src_note.clone();
+    let root_owned = state.root.clone();
+    let thread_owned = thread.clone();
+    let title_owned = form.title.trim().to_string();
+    let slug_owned = form.slug.clone();
+    let create_res = tokio::task::spawn_blocking(move || {
+        create_card_with_seed(
+            &root_owned,
+            &thread_owned,
+            &title_owned,
+            kind,
+            slug_owned.as_deref(),
+            seed.as_deref(),
+            src_note_for_task.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("card create task failed: {e}"))
+    .and_then(|r| r);
+    match create_res {
         Ok((slug, _)) => card_action_ok(
             &headers,
             &format!("/t/{thread}/c/{slug}"),
@@ -886,7 +897,7 @@ pub async fn new_claim_handler(
                 let url = if safe_note {
                     format!(
                         "/t/{thread}/notes?file={}&err={err_enc}",
-                        percent_encode_query(sn)
+                        percent_encode_query(&sn)
                     )
                 } else {
                     format!("/t/{thread}/notes?err={err_enc}")

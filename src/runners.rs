@@ -1056,12 +1056,48 @@ pub async fn persist_check_receipt_with_lock(
         Some(m) => Some(m.lock().await),
         None => None,
     };
-    // Strictly re-read fresh evidence from disk so running multiple bound checks on the same claim
-    // sequentially on one Workspace handle never clobbers earlier check receipts or corrupt JSON.
-    ws.update_evidence_strict(thread_slug, claim_id, |ev| {
-        ev.record_check_receipt(receipt.clone(), card_kind, statement_hash, git_sha);
-        Ok(())
+    let root = ws.root.clone();
+    let thread_owned = thread_slug.to_string();
+    let claim_owned = claim_id.to_string();
+    let receipt_owned = receipt.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let _locks = crate::fsutil::acquire_domain_locks(
+            &root,
+            &[
+                crate::fsutil::LockDomain::Cards,
+                crate::fsutil::LockDomain::Evidence,
+            ],
+        )?;
+        // Re-verify the card still lives at `threads/<thread>/cards/<claim>.md` inside the
+        // cross-process lock so a concurrent `card move` or deletion never gets an orphan receipt.
+        let cards_dir = crate::fsutil::verify_anchored_dir_chain(
+            &root,
+            &format!("threads/{thread_owned}/cards"),
+        )?;
+        let card_path = cards_dir.join(format!("{claim_owned}.md"));
+        if !std::fs::symlink_metadata(&card_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            bail!(
+                "card `{thread_owned}/{claim_owned}` no longer exists at `threads/{thread_owned}/cards/{claim_owned}.md` (moved or deleted while check was running); refusing to write orphan receipt"
+            );
+        }
+        let mut ev = crate::workspace::read_evidence_strict(&root, &thread_owned, &claim_owned)?
+            .unwrap_or_default();
+        ev.record_check_receipt(receipt_owned, card_kind, statement_hash, git_sha);
+        let ev_dir = crate::fsutil::verify_anchored_dir_chain(
+            &root,
+            &format!(".evidence/{thread_owned}"),
+        )?;
+        let p = ev_dir.join(format!("{claim_owned}.json"));
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("refusing to write symlinked evidence file {}", p.display());
+        }
+        let data = serde_json::to_string_pretty(&ev)? + "\n";
+        crate::fsutil::atomic_write_bytes(&p, data.as_bytes())
     })
+    .await
+    .map_err(|e| anyhow!("evidence persistence task failed: {e}"))?
 }
 
 /// Like `run_bound_check`, acquiring `evidence_lock` ONLY around the fast `.evidence/`

@@ -501,6 +501,8 @@ impl Workspace {
         claim: &str,
         f: impl FnOnce(&mut EvidenceFile) -> Result<(bool, R)>,
     ) -> Result<R> {
+        let _lock =
+            crate::fsutil::acquire_domain_lock(&self.root, crate::fsutil::LockDomain::Evidence)?;
         let mut ev = self
             .load_evidence_strict(thread, claim)?
             .unwrap_or_default();
@@ -793,6 +795,7 @@ fn render_card_template(
     }
 }
 
+#[cfg(test)]
 pub fn create_card(
     root: &Path,
     thread: &str,
@@ -860,93 +863,111 @@ pub fn create_dead_end_card(
     let cards_dir =
         crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
     fs::create_dir_all(&cards_dir)?;
-    let slug = match explicit_slug {
-        Some(s) if !s.trim().is_empty() => {
-            let trimmed = s.trim();
-            if !is_valid_slug(trimmed) {
-                bail!("invalid card slug `{trimmed}`");
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)?;
+    let explicit = explicit_slug.map(str::trim).filter(|s| !s.is_empty());
+    let base_slug = slugify(title);
+    let mut attempt = 0usize;
+    let (slug, path) = loop {
+        let cand_slug = match explicit {
+            Some(trimmed) => {
+                if !is_valid_slug(trimmed) {
+                    bail!("invalid card slug `{trimmed}`");
+                }
+                if fs::symlink_metadata(cards_dir.join(format!("{trimmed}.md"))).is_ok() {
+                    bail!("card `{thread}/{trimmed}` already exists");
+                }
+                trimmed.to_string()
             }
-            if fs::symlink_metadata(cards_dir.join(format!("{trimmed}.md"))).is_ok() {
-                bail!("card `{thread}/{trimmed}` already exists");
-            }
-            trimmed.to_string()
-        }
-        _ => unique_slug_in(&cards_dir, &slugify(title), ".md"),
-    };
+            None => unique_slug_in(&cards_dir, &base_slug, ".md"),
+        };
 
-    let clean_refs = |vals: Vec<String>| -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for raw in vals {
-            let v = raw.trim();
-            if v.is_empty() {
-                continue;
+        let clean_refs = |vals: &[String]| -> Result<Vec<String>> {
+            let mut out = Vec::new();
+            for raw in vals {
+                let v = raw.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                let (rt, rc) = crate::identifiers::parse_card_ref(thread, v);
+                if !is_valid_slug(rt) || !is_valid_slug(rc) {
+                    bail!("invalid card reference `{v}`");
+                }
+                if rt == thread && rc == cand_slug {
+                    continue;
+                }
+                let norm = if rt == thread {
+                    rc.to_string()
+                } else {
+                    format!("{rt}/{rc}")
+                };
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
             }
-            let (rt, rc) = crate::identifiers::parse_card_ref(thread, v);
-            if !is_valid_slug(rt) || !is_valid_slug(rc) {
-                bail!("invalid card reference `{v}`");
-            }
-            if rt == thread && rc == slug {
-                continue;
-            }
-            let norm = if rt == thread {
-                rc.to_string()
-            } else {
-                format!("{rt}/{rc}")
-            };
-            if !out.contains(&norm) {
-                out.push(norm);
-            }
-        }
-        Ok(out)
-    };
+            Ok(out)
+        };
 
-    let fm = ClaimFrontmatter {
-        title: title.trim().to_string(),
-        kind: CardKind::DeadEnd,
-        lifecycle: Lifecycle::Active,
-        priority: crate::model::CardPriority::Normal,
-        superseded_by: None,
-        deps: clean_refs(deps)?,
-        targets: clean_refs(targets)?,
-        revisit_when: revisit_when
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from),
-        conventions: Vec::new(),
-        sources: Vec::new(),
-        audited_excerpt: None,
-        proof_file: None,
-        pdf_file: None,
-        lean_file: None,
-        lean_decls: Vec::new(),
-        checks: Vec::new(),
+        let fm = ClaimFrontmatter {
+            title: title.trim().to_string(),
+            kind: CardKind::DeadEnd,
+            lifecycle: Lifecycle::Active,
+            priority: crate::model::CardPriority::Normal,
+            superseded_by: None,
+            deps: clean_refs(&deps)?,
+            targets: clean_refs(&targets)?,
+            revisit_when: revisit_when
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            conventions: Vec::new(),
+            sources: Vec::new(),
+            audited_excerpt: None,
+            proof_file: None,
+            pdf_file: None,
+            lean_file: None,
+            lean_decls: Vec::new(),
+            checks: Vec::new(),
+        };
+        let app_norm = approach.replace("\r\n", "\n");
+        let app_txt = if app_norm.trim().is_empty() {
+            "Describe the strategy or branch attempted here.".to_string()
+        } else {
+            demote_h2_outside_fences(app_norm.trim())
+        };
+        let obs_norm = obstruction.replace("\r\n", "\n");
+        let obs_txt = if obs_norm.trim().is_empty() {
+            "Record the concrete obstruction or counterexample here.".to_string()
+        } else {
+            demote_h2_outside_fences(obs_norm.trim())
+        };
+        let notes_txt = notes
+            .map(|s| s.replace("\r\n", "\n"))
+            .map(|s| demote_h2_outside_fences(s.trim()))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("{s}\n"))
+            .unwrap_or_default();
+        let content = serialize_toml_frontmatter(
+            &fm,
+            &format!(
+                "\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n{notes_txt}"
+            ),
+        )?;
+        let cand_path = cards_dir.join(format!("{cand_slug}.md"));
+        match write_new_file_exclusive(&cand_path, content.as_bytes()) {
+            Ok(()) => break (cand_slug, cand_path),
+            Err(e)
+                if explicit.is_none()
+                    && attempt < 32
+                    && e.chain().any(|c| {
+                        c.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+                    }) =>
+            {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
     };
-    let app_norm = approach.replace("\r\n", "\n");
-    let app_txt = if app_norm.trim().is_empty() {
-        "Describe the strategy or branch attempted here.".to_string()
-    } else {
-        demote_h2_outside_fences(app_norm.trim())
-    };
-    let obs_norm = obstruction.replace("\r\n", "\n");
-    let obs_txt = if obs_norm.trim().is_empty() {
-        "Record the concrete obstruction or counterexample here.".to_string()
-    } else {
-        demote_h2_outside_fences(obs_norm.trim())
-    };
-    let notes_txt = notes
-        .map(|s| s.replace("\r\n", "\n"))
-        .map(|s| demote_h2_outside_fences(s.trim()))
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!("{s}\n"))
-        .unwrap_or_default();
-    let content = serialize_toml_frontmatter(
-        &fm,
-        &format!(
-            "\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n{notes_txt}"
-        ),
-    )?;
-    let path = cards_dir.join(format!("{slug}.md"));
-    write_new_file_exclusive(&path, content.as_bytes())?;
     Ok((slug, path))
 }
 
@@ -1029,30 +1050,44 @@ pub fn create_card_with_seed(
     let cards_dir =
         crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
     fs::create_dir_all(&cards_dir)?;
-    let slug = match explicit_slug {
-        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => unique_slug_in(&cards_dir, &slugify(clean_title), ".md"),
-    };
-    if clean_seed.is_none() && note_prov.is_none() {
-        let path = create_card(root, thread, &slug, clean_title, kind)?;
-        return Ok((slug, path));
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)?;
+    let explicit = explicit_slug.map(str::trim).filter(|s| !s.is_empty());
+    let base_slug = slugify(clean_title);
+    let mut attempt = 0usize;
+    loop {
+        let slug = match explicit {
+            Some(s) => s.to_string(),
+            None => unique_slug_in(&cards_dir, &base_slug, ".md"),
+        };
+        if !is_valid_slug(&slug) {
+            bail!("invalid card slug `{slug}`");
+        }
+        let path = cards_dir.join(format!("{slug}.md"));
+        if explicit.is_some() && fs::symlink_metadata(&path).is_ok() {
+            bail!("card `{thread}/{slug}` already exists");
+        }
+        let content = render_card_template(
+            &slug,
+            clean_title,
+            kind,
+            clean_seed.as_deref(),
+            note_prov.as_deref(),
+        );
+        match write_new_file_exclusive(&path, content.as_bytes()) {
+            Ok(()) => return Ok((slug, path)),
+            Err(e)
+                if explicit.is_none()
+                    && attempt < 32
+                    && e.chain().any(|c| {
+                        c.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+                    }) =>
+            {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    if !is_valid_slug(&slug) {
-        bail!("invalid card slug `{slug}`");
-    }
-    let path = cards_dir.join(format!("{slug}.md"));
-    if fs::symlink_metadata(&path).is_ok() {
-        bail!("card `{thread}/{slug}` already exists");
-    }
-    let content = render_card_template(
-        &slug,
-        clean_title,
-        kind,
-        clean_seed.as_deref(),
-        note_prov.as_deref(),
-    );
-    write_new_file_exclusive(&path, content.as_bytes())?;
-    Ok((slug, path))
 }
 
 /// Create a new Markdown, LaTeX, or Typst note in `threads/<thread>/notes/` from a name.
@@ -1157,11 +1192,10 @@ pub fn update_claim_link(
     if val.is_empty() {
         bail!("link value cannot be empty");
     }
-    let path = root
-        .join("threads")
-        .join(thread)
-        .join("cards")
-        .join(format!("{claim}.md"));
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)?;
+    let cards_dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
+    let path = cards_dir.join(format!("{claim}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
     let old_fm = fm.clone();
@@ -1431,11 +1465,14 @@ fn build_validated_convention(key: &str, input: ConventionEntryInput<'_>) -> Res
 }
 
 pub(crate) fn upsert_convention_file_entry(
+    root: &Path,
     cpath: &Path,
     key: &str,
     input: ConventionEntryInput<'_>,
 ) -> Result<()> {
     let cv = build_validated_convention(key, input)?;
+    let _conv_lock =
+        crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
     let mut cf: ConventionsFile = if cpath.is_file() {
         toml::from_str(&fs::read_to_string(cpath)?)
             .with_context(|| format!("parse {}", cpath.display()))?
@@ -1693,32 +1730,28 @@ where
     false
 }
 
-/// Add or update a symbol entry in `threads/<thread>/conventions.toml` (or root when `thread` is `None`).
-pub fn upsert_convention_entry(
+/// Validate a convention upsert against macro cycles and statement-locked cards without writing.
+pub(crate) fn validate_convention_upsert(
     root: &Path,
     thread: Option<&str>,
     key: &str,
     input: ConventionEntryInput<'_>,
-) -> Result<()> {
+) -> Result<Convention> {
     if !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid convention key `{key}`");
     }
-    let path = match thread {
-        Some(t) => {
-            if !is_valid_slug(t) {
-                bail!("invalid thread slug `{t}`");
-            }
-            card_edit::check_thread_not_settled(root, t)
-                .map_err(card_edit::CardEditError::into_anyhow)?;
-            let tdir = root.join("threads").join(t);
-            if !tdir.join("thread.toml").is_file() {
-                bail!("unknown thread `{t}`");
-            }
-            tdir.join("conventions.toml")
+    if let Some(t) = thread {
+        if !is_valid_slug(t) {
+            bail!("invalid thread slug `{t}`");
         }
-        None => root.join("conventions.toml"),
-    };
-    let candidate = build_validated_convention(key, input.clone())?;
+        card_edit::check_thread_not_settled(root, t)
+            .map_err(card_edit::CardEditError::into_anyhow)?;
+        let tdir = root.join("threads").join(t);
+        if !tdir.join("thread.toml").is_file() {
+            bail!("unknown thread `{t}`");
+        }
+    }
+    let candidate = build_validated_convention(key, input)?;
     let ws = Workspace::load(root)?;
     check_candidate_macro_cycles(&ws, thread, key, &candidate)?;
     let prev_eff = match thread {
@@ -1742,7 +1775,22 @@ pub fn upsert_convention_entry(
             );
         }
     }
-    upsert_convention_file_entry(&path, key, input)
+    Ok(candidate)
+}
+
+/// Add or update a symbol entry in `threads/<thread>/conventions.toml` (or root when `thread` is `None`).
+pub fn upsert_convention_entry(
+    root: &Path,
+    thread: Option<&str>,
+    key: &str,
+    input: ConventionEntryInput<'_>,
+) -> Result<()> {
+    validate_convention_upsert(root, thread, key, input.clone())?;
+    let path = match thread {
+        Some(t) => root.join("threads").join(t).join("conventions.toml"),
+        None => root.join("conventions.toml"),
+    };
+    upsert_convention_file_entry(root, &path, key, input)
 }
 
 /// Add or update a symbol entry in `threads/<thread>/conventions.toml`.
@@ -1764,6 +1812,7 @@ pub fn add_convention(
         bail!("unknown thread `{thread}`");
     }
     upsert_convention_file_entry(
+        root,
         &tdir.join("conventions.toml"),
         key,
         ConventionEntryInput {
@@ -1790,6 +1839,7 @@ pub fn add_shared_convention(
         bail!("invalid convention key `{key}`");
     }
     upsert_convention_file_entry(
+        root,
         &root.join("conventions.toml"),
         key,
         ConventionEntryInput {
@@ -1906,7 +1956,9 @@ fn check_convention_unused(ws: &Workspace, scope_thread: Option<&str>, key: &str
     Ok(false)
 }
 
-fn remove_from_convention_file(cpath: &Path, key: &str) -> Result<()> {
+fn remove_from_convention_file(root: &Path, cpath: &Path, key: &str) -> Result<()> {
+    let _conv_lock =
+        crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
     if !cpath.is_file() {
         bail!("convention `{key}` not found in {}", cpath.display());
     }
@@ -1955,7 +2007,7 @@ pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<RemoveC
             }
         }
     }
-    remove_from_convention_file(&tdir.join("conventions.toml"), key)?;
+    remove_from_convention_file(root, &tdir.join("conventions.toml"), key)?;
     Ok(RemoveConventionOutcome { reverted_override })
 }
 
@@ -1967,7 +2019,7 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     }
     let ws = Workspace::load(root)?;
     let reverted_override = check_convention_unused(&ws, None, key)?;
-    remove_from_convention_file(&root.join("conventions.toml"), key)?;
+    remove_from_convention_file(root, &root.join("conventions.toml"), key)?;
     Ok(RemoveConventionOutcome { reverted_override })
 }
 

@@ -209,6 +209,8 @@ pub fn apply_ambient_scope_edit(
     let impact = preview_ambient_scope_edit(&ws, target, patch)?;
     match target {
         AmbientScopeTarget::Shared => {
+            let _conv_lock =
+                crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
             let path = root.join("conventions.toml");
             let mut cf: ConventionsFile = if path.is_file() {
                 toml::from_str(&fs::read_to_string(&path)?)
@@ -230,6 +232,8 @@ pub fn apply_ambient_scope_edit(
             if td.config.status == crate::model::ThreadStatus::Settled {
                 bail!("thread `{t}` is settled; reopen it before modifying its standing setup");
             }
+            let _conv_lock =
+                crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
             let tdir = root.join("threads").join(t);
             let path = tdir.join("conventions.toml");
             let mut cf: ConventionsFile = if path.is_file() {

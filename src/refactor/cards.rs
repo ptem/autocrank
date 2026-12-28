@@ -1,8 +1,7 @@
 use super::refactor_rewrite::{
-    WikilinkRewriteCtx, normalize_card_ref_for_move, rewrite_card_notes_section,
-    rewrite_manuscript_card_refs, rewrite_ref_list, rewrite_unhashed_wikilinks,
+    WikilinkRewriteCtx, normalize_card_ref_for_move, rewrite_card_notes_section, rewrite_ref_list,
+    rewrite_unhashed_wikilinks,
 };
-use super::thread_ops::{promote_convention, write_thread_config};
 use crate::library::parse_source_ref;
 use crate::manuscript::{PaperItem, list_manuscripts, load_paper_manifest};
 use crate::merkle::{
@@ -11,8 +10,7 @@ use crate::merkle::{
 use crate::model::{CheckKind, ThreadStatus};
 use crate::proof_file::{proof_file_path_str, resolve_proof_file};
 use crate::workspace::{
-    ThreadData, Workspace, atomic_write_bytes, is_valid_slug, safe_join,
-    serialize_toml_frontmatter, split_frontmatter,
+    ThreadData, Workspace, is_valid_slug, safe_join, serialize_toml_frontmatter, split_frontmatter,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -537,13 +535,14 @@ pub fn plan_move_cards(
     })
 }
 
-fn rewrite_card_file_for_move(
+fn rewrite_card_file_for_move_in_tx(
     src_path: &Path,
     dst_path: &Path,
     owner_pre_thread: &str,
     owner_post_thread: &str,
     wctx: &WikilinkRewriteCtx<'_>,
     always_write: bool,
+    tx: &mut crate::fsutil::FsTransaction,
 ) -> Result<()> {
     let raw = fs::read_to_string(src_path)?;
     let (mut fm, body) = split_frontmatter(&raw)?;
@@ -590,18 +589,23 @@ fn rewrite_card_file_for_move(
         }
         let final_body = new_body_opt.as_deref().unwrap_or(&body);
         let serialized = serialize_toml_frontmatter(&fm, final_body)?;
-        atomic_write_bytes(dst_path, serialized.as_bytes())?;
+        if src_path == dst_path {
+            tx.overwrite(dst_path, serialized.as_bytes())?;
+        } else {
+            tx.write_new(dst_path, serialized.as_bytes())?;
+        }
     }
     Ok(())
 }
 
-/// Execute a validated `MoveCardsPlan` using an already-loaded pre-move `(ws_before, eval_before)`
-/// pair (eliminating redundant workspace loads in chained operations like `extract --settle`).
-/// Returns `(outcome, ws_after, eval_after)`.
-pub(super) fn execute_move_cards_with_ws(
+/// Execute a validated `MoveCardsPlan` inside caller-owned `tx` using an already-loaded pre-move
+/// `(ws_before, eval_before)` pair. Caller is responsible for holding the required domain locks
+/// and calling `tx.commit()` after any chained operations complete.
+pub(super) fn execute_move_cards_in_tx(
     ws_before: &Workspace,
     eval_before: &WorkspaceEvaluation,
     plan: MoveCardsPlan,
+    tx: &mut crate::fsutil::FsTransaction,
 ) -> Result<(MoveCardsOutcome, Workspace, WorkspaceEvaluation)> {
     let root = &ws_before.root;
     // Re-stamp any legacy-matched receipts to canonical relocation-invariant hashes first so
@@ -636,7 +640,7 @@ pub(super) fn execute_move_cards_with_ws(
 
     // 1. Promote required thread-local conventions to workspace root.
     for ck in &plan.promoted_conventions {
-        promote_convention(root, &plan.src_thread, ck)?;
+        super::thread_ops::promote_convention_in_tx(root, &plan.src_thread, ck, tx)?;
     }
 
     // 2. Move dedicated check / proof files.
@@ -645,15 +649,12 @@ pub(super) fn execute_move_cards_with_ws(
     for rel in &plan.moved_files {
         let from = safe_join(&src_dir, rel)?;
         let to = safe_join(&dst_dir, rel)?;
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&from, &to)
+        tx.rename(&from, &to)
             .with_context(|| format!("move {} -> {}", from.display(), to.display()))?;
     }
 
     // 3. Rewrite and relocate moved cards + their `.evidence/` receipts.
-    fs::create_dir_all(dst_dir.join("cards"))?;
+    tx.create_dir_all(&dst_dir.join("cards"))?;
     for cid in &plan.cards {
         let src_card_path = src_dir.join("cards").join(format!("{cid}.md"));
         let dst_card_path = dst_dir.join("cards").join(format!("{cid}.md"));
@@ -665,15 +666,16 @@ pub(super) fn execute_move_cards_with_ws(
             moved_cards: &moved_set,
             remaining_src_cards: &remaining_src_cards,
         };
-        rewrite_card_file_for_move(
+        rewrite_card_file_for_move_in_tx(
             &src_card_path,
             &dst_card_path,
             &plan.src_thread,
             &plan.dst_thread,
             &wctx,
             true,
+            tx,
         )?;
-        fs::remove_file(&src_card_path)?;
+        tx.remove_file(&src_card_path)?;
 
         let src_ev = root
             .join(".evidence")
@@ -681,9 +683,8 @@ pub(super) fn execute_move_cards_with_ws(
             .join(format!("{cid}.json"));
         if src_ev.is_file() {
             let dst_ev_dir = root.join(".evidence").join(&plan.dst_thread);
-            fs::create_dir_all(&dst_ev_dir)?;
             let dst_ev = dst_ev_dir.join(format!("{cid}.json"));
-            fs::rename(&src_ev, &dst_ev)?;
+            tx.rename(&src_ev, &dst_ev)?;
         }
     }
 
@@ -702,7 +703,7 @@ pub(super) fn execute_move_cards_with_ws(
             moved_cards: &moved_set,
             remaining_src_cards: &remaining_src_cards,
         };
-        rewrite_card_file_for_move(&card_path, &card_path, t_slug, t_slug, &wctx, false)?;
+        rewrite_card_file_for_move_in_tx(&card_path, &card_path, t_slug, t_slug, &wctx, false, tx)?;
     }
     for (t_slug, note_slug) in &plan.affected_thread_notes {
         let np = root
@@ -721,7 +722,7 @@ pub(super) fn execute_move_cards_with_ws(
                 remaining_src_cards: &remaining_src_cards,
             };
             if let Some(new_raw) = rewrite_unhashed_wikilinks(&raw, &wctx) {
-                atomic_write_bytes(&np, new_raw.as_bytes())?;
+                tx.overwrite(&np, new_raw.as_bytes())?;
             }
         }
     }
@@ -745,18 +746,19 @@ pub(super) fn execute_move_cards_with_ws(
         let mut dst_exp: BTreeSet<String> = dst_cfg.exports.iter().cloned().collect();
         dst_exp.extend(carried_exports);
         dst_cfg.exports = dst_exp.into_iter().collect();
-        write_thread_config(root, &plan.src_thread, &src_cfg)?;
-        write_thread_config(root, &plan.dst_thread, &dst_cfg)?;
+        super::thread_ops::write_thread_config_in_tx(root, &plan.src_thread, &src_cfg, tx)?;
+        super::thread_ops::write_thread_config_in_tx(root, &plan.dst_thread, &dst_cfg, tx)?;
     }
 
     // 6. Rewrite affected workspace manuscripts and library excerpt `superseded_by` refs.
     for ms_slug in &plan.updated_manuscripts {
-        rewrite_manuscript_card_refs(
+        super::refactor_rewrite::rewrite_manuscript_card_refs(
             root,
             ms_slug,
             &plan.src_thread,
             &plan.dst_thread,
             &moved_set,
+            tx,
         )?;
     }
     for (sid, ex_map) in &ws_before.library.excerpts {
@@ -776,7 +778,7 @@ pub(super) fn execute_move_cards_with_ws(
                     let (mut fm, body) = crate::library::split_excerpt_frontmatter(&raw)?;
                     fm.superseded_by = Some(format!("{}/{sc}", plan.dst_thread));
                     let updated = serialize_toml_frontmatter(&fm, &body)?;
-                    atomic_write_bytes(&ex_path, updated.as_bytes())?;
+                    tx.overwrite(&ex_path, updated.as_bytes())?;
                 }
             }
         }
@@ -809,9 +811,21 @@ pub(super) fn execute_move_cards_with_ws(
 
 /// Execute a validated `MoveCardsPlan` (destination thread must already exist on disk).
 pub fn execute_move_cards(root: &Path, plan: MoveCardsPlan) -> Result<MoveCardsOutcome> {
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::Conventions,
+            crate::fsutil::LockDomain::Manuscript,
+            crate::fsutil::LockDomain::LibraryIndex,
+        ],
+    )?;
     let ws_before = Workspace::load(root)?;
     let eval_before = evaluate_workspace(&ws_before);
-    let (out, _, _) = execute_move_cards_with_ws(&ws_before, &eval_before, plan)?;
+    let mut tx = crate::fsutil::FsTransaction::new(root);
+    let (out, _, _) = execute_move_cards_in_tx(&ws_before, &eval_before, plan, &mut tx)?;
+    tx.commit();
     Ok(out)
 }
 

@@ -407,7 +407,7 @@ fn crystallize_commit_writes_atomically_rolls_back_and_blocks_stale_precondition
         (collider.clone(), b"should-fail-exclusive".to_vec(), true),
     ];
     assert!(
-        commit_writes_atomically(&writes).is_err(),
+        commit_writes_atomically(root, &writes).is_err(),
         "exclusive create collision must fail atomically"
     );
     assert_eq!(

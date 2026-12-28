@@ -1618,6 +1618,472 @@ pub(crate) fn match_h2_keyword<'a>(
     None
 }
 
+/// Canonical cross-process lock domains ordered to prevent multi-domain deadlocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockDomain {
+    Cards = 0,
+    Evidence = 1,
+    Conventions = 2,
+    Manuscript = 3,
+    LibraryIndex = 4,
+}
+
+impl LockDomain {
+    pub fn file_stem(self) -> &'static str {
+        match self {
+            Self::Cards => "cards",
+            Self::Evidence => "evidence",
+            Self::Conventions => "conventions",
+            Self::Manuscript => "manuscript",
+            Self::LibraryIndex => "library-index",
+        }
+    }
+}
+
+const DOMAIN_LOCK_STALE_SECS: u64 = 30;
+const DOMAIN_RECLAIM_STALE_SECS: u64 = 60;
+const DOMAIN_LOCK_TIMEOUT_SECS: u64 = 15;
+
+thread_local! {
+    static HELD_DOMAIN_LOCKS: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn generate_lock_token() -> String {
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_ok() {
+        format!("{}:{}", std::process::id(), hex::encode(buf))
+    } else {
+        format!(
+            "{}:{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        )
+    }
+}
+
+fn resolve_gitfile_common_dir_leaf(cur: &Path, dot_git: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(dot_git).ok()?;
+    let gd_trimmed = raw.trim().strip_prefix("gitdir:")?.trim();
+    let gd_path = if Path::new(gd_trimmed).is_absolute() {
+        PathBuf::from(gd_trimmed)
+    } else {
+        cur.join(gd_trimmed)
+    };
+    let gd_canon = gd_path.canonicalize().ok()?;
+    if let Ok(cd_raw) = fs::read_to_string(gd_canon.join("commondir")) {
+        let cd_trimmed = cd_raw.trim();
+        if !cd_trimmed.is_empty() {
+            let cd_path = if Path::new(cd_trimmed).is_absolute() {
+                PathBuf::from(cd_trimmed)
+            } else {
+                gd_canon.join(cd_trimmed)
+            };
+            if let Ok(cd_canon) = cd_path.canonicalize() {
+                return Some(cd_canon);
+            }
+        }
+    }
+    Some(gd_canon)
+}
+
+/// Pure-leaf helper to find the Git common directory containing `root_canon` without importing
+/// `crate::git`, so domain locks stay inside `.git/autocrank-locks/` (invisible to `git status`)
+/// on Git workspaces and fall back to `<root>/.autocrank/locks/` on `--no-git` workspaces.
+fn resolve_git_common_dir_leaf(root_canon: &Path) -> Option<PathBuf> {
+    let mut cur = root_canon;
+    for _ in 0..8 {
+        let dot_git = cur.join(".git");
+        if let Ok(md) = fs::symlink_metadata(&dot_git)
+            && !md.file_type().is_symlink()
+        {
+            if md.is_dir() {
+                return dot_git.canonicalize().ok();
+            }
+            if md.is_file()
+                && let Some(cd) = resolve_gitfile_common_dir_leaf(cur, &dot_git)
+            {
+                return Some(cd);
+            }
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn resolve_domain_lock_dir(root: &Path) -> Result<PathBuf> {
+    let root_canon = root
+        .canonicalize()
+        .with_context(|| format!("canonicalize workspace root {}", root.display()))?;
+    if let Some(common_dir) = resolve_git_common_dir_leaf(&root_canon) {
+        let ws_key = sha256_bytes(root_canon.to_string_lossy().as_bytes());
+        let dir = common_dir.join("autocrank-locks").join(&ws_key[..12]);
+        fs::create_dir_all(&dir).with_context(|| format!("create lock dir {}", dir.display()))?;
+        return Ok(dir);
+    }
+    let dir = verify_anchored_dir_chain(&root_canon, ".autocrank/locks")?;
+    fs::create_dir_all(&dir).with_context(|| format!("create lock dir {}", dir.display()))?;
+    Ok(dir)
+}
+
+struct ReclaimLockGuard(PathBuf);
+
+impl Drop for ReclaimLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn try_acquire_reclaim_lock(reclaim_path: &Path) -> Option<ReclaimLockGuard> {
+    if let Ok(md) = fs::symlink_metadata(reclaim_path) {
+        let is_stale = md.file_type().is_symlink()
+            || md
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(DOMAIN_RECLAIM_STALE_SECS));
+        if is_stale {
+            let _ = fs::remove_file(reclaim_path);
+        }
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(reclaim_path)
+        .ok()
+        .map(|_| ReclaimLockGuard(reclaim_path.to_path_buf()))
+}
+
+fn is_domain_lock_stale(lock_path: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    md.file_type().is_symlink()
+        || md
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(DOMAIN_LOCK_STALE_SECS))
+}
+
+/// Exclusive cross-process, same-thread-reentrant domain lock guard.
+/// Must never be held across `.await` points (use `tokio::task::spawn_blocking` in async code).
+pub struct FileLock {
+    path: PathBuf,
+    token: Option<String>,
+}
+
+impl FileLock {
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let release_os_lock = HELD_DOMAIN_LOCKS.with(|map| {
+            let mut m = map.borrow_mut();
+            if let Some(cnt) = m.get_mut(&self.path) {
+                if *cnt > 1 {
+                    *cnt -= 1;
+                    return false;
+                }
+                m.remove(&self.path);
+            }
+            true
+        });
+        if release_os_lock
+            && let Some(ref tok) = self.token
+            && let Ok(existing) = fs::read_to_string(&self.path)
+            && existing.trim() == tok
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Acquire an exclusive cross-process domain lock for `root` (reentrant on the same OS thread).
+pub fn acquire_domain_lock(root: &Path, domain: LockDomain) -> Result<FileLock> {
+    let lock_dir = resolve_domain_lock_dir(root)?;
+    let lock_path = lock_dir.join(format!("{}.lock", domain.file_stem()));
+
+    let already_held = HELD_DOMAIN_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if let Some(cnt) = m.get_mut(&lock_path) {
+            *cnt += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(FileLock {
+            path: lock_path,
+            token: None,
+        });
+    }
+
+    let reclaim_path = lock_dir.join(format!("{}.lock.reclaim", domain.file_stem()));
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(DOMAIN_LOCK_TIMEOUT_SECS);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let token = generate_lock_token();
+                if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+                    let _ = fs::remove_file(&lock_path);
+                    return Err(e)
+                        .with_context(|| format!("write lock token {}", lock_path.display()));
+                }
+                HELD_DOMAIN_LOCKS.with(|map| {
+                    map.borrow_mut().insert(lock_path.clone(), 1);
+                });
+                return Ok(FileLock {
+                    path: lock_path,
+                    token: Some(token),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_domain_lock_stale(&lock_path)
+                    && let Some(_reclaim) = try_acquire_reclaim_lock(&reclaim_path)
+                    && is_domain_lock_stale(&lock_path)
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for `{}` domain lock at {}",
+                        domain.file_stem(),
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("acquire lock {}", lock_path.display()));
+            }
+        }
+    }
+}
+
+/// Acquire multiple domain locks in strict canonical order (`Cards < Evidence < Conventions <
+/// Manuscript < LibraryIndex`) to prevent cross-process deadlocks.
+pub fn acquire_domain_locks(root: &Path, domains: &[LockDomain]) -> Result<Vec<FileLock>> {
+    let mut ordered: Vec<LockDomain> = domains.to_vec();
+    ordered.sort();
+    ordered.dedup();
+    let mut guards = Vec::with_capacity(ordered.len());
+    for d in ordered {
+        guards.push(acquire_domain_lock(root, d)?);
+    }
+    Ok(guards)
+}
+
+enum FsUndo {
+    RemoveFile(PathBuf),
+    RestoreFile { path: PathBuf, bytes: Vec<u8> },
+    RenameBack { from: PathBuf, to: PathBuf },
+    RemoveEmptyDir(PathBuf),
+}
+
+/// Composable same-filesystem rollback transaction for multi-file refactors (`card move`,
+/// `thread extract`, `thread merge`, `source rename`, `crystallize apply`).
+/// Any error or early return before `commit()` automatically rolls back all recorded mutations
+/// in reverse LIFO order via `Drop`.
+pub struct FsTransaction {
+    root: PathBuf,
+    staging_dir: Option<PathBuf>,
+    stage_seq: usize,
+    undos: Vec<FsUndo>,
+    post_commit_empty_dirs: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl FsTransaction {
+    pub fn new(root: &Path) -> Self {
+        let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        Self {
+            root: root_c,
+            staging_dir: None,
+            stage_seq: 0,
+            undos: Vec::new(),
+            post_commit_empty_dirs: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn ensure_staging_dir(&mut self) -> Result<PathBuf> {
+        if let Some(ref dir) = self.staging_dir {
+            return Ok(dir.clone());
+        }
+        let mut rand_buf = [0u8; 6];
+        let suffix = if getrandom::fill(&mut rand_buf).is_ok() {
+            hex::encode(rand_buf)
+        } else {
+            format!("{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))
+        };
+        let dir = self
+            .root
+            .join(format!(".autocrank-tx-{}-{suffix}", std::process::id()));
+        fs::create_dir(&dir)
+            .with_context(|| format!("create transaction staging dir {}", dir.display()))?;
+        self.staging_dir = Some(dir.clone());
+        Ok(dir)
+    }
+
+    pub fn create_dir_all(&mut self, dir: &Path) -> Result<()> {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut cur = dir.to_path_buf();
+        while !cur.exists() {
+            missing.push(cur.clone());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent.to_path_buf();
+        }
+        for d in missing.into_iter().rev() {
+            match fs::create_dir(&d) {
+                Ok(()) => self.undos.push(FsUndo::RemoveEmptyDir(d)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("create directory {}", d.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            self.create_dir_all(parent)?;
+        }
+        write_new_file_exclusive(path, bytes)?;
+        self.undos.push(FsUndo::RemoveFile(path.to_path_buf()));
+        Ok(())
+    }
+
+    pub fn overwrite(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    bail!(
+                        "refusing to overwrite symlink or non-regular file {}",
+                        path.display()
+                    );
+                }
+                let old = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                atomic_write_bytes(path, bytes)?;
+                self.undos.push(FsUndo::RestoreFile {
+                    path: path.to_path_buf(),
+                    bytes: old,
+                });
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.write_new(path, bytes),
+            Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+        }
+    }
+
+    pub fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if fs::symlink_metadata(to).is_ok() {
+            bail!(
+                "refusing transaction rename: destination {} already exists",
+                to.display()
+            );
+        }
+        if let Some(parent) = to.parent() {
+            self.create_dir_all(parent)?;
+        }
+        fs::rename(from, to)
+            .with_context(|| format!("rename {} -> {}", from.display(), to.display()))?;
+        self.undos.push(FsUndo::RenameBack {
+            from: to.to_path_buf(),
+            to: from.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_file(&mut self, path: &Path) -> Result<()> {
+        let stage = self.ensure_staging_dir()?;
+        let slot = stage.join(format!("f-{}", self.stage_seq));
+        self.stage_seq += 1;
+        fs::rename(path, &slot).with_context(|| format!("stage removal of {}", path.display()))?;
+        self.undos.push(FsUndo::RenameBack {
+            from: slot,
+            to: path.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_dir_staged(&mut self, dir: &Path) -> Result<()> {
+        let stage = self.ensure_staging_dir()?;
+        let slot = stage.join(format!("d-{}", self.stage_seq));
+        self.stage_seq += 1;
+        fs::rename(dir, &slot)
+            .with_context(|| format!("stage directory removal of {}", dir.display()))?;
+        self.undos.push(FsUndo::RenameBack {
+            from: slot,
+            to: dir.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    pub fn defer_remove_empty_dir(&mut self, dir: PathBuf) {
+        self.post_commit_empty_dirs.push(dir);
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+        if let Some(ref stage) = self.staging_dir {
+            let _ = fs::remove_dir_all(stage);
+        }
+        for dir in self.post_commit_empty_dirs.drain(..) {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+}
+
+impl Drop for FsTransaction {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for undo in self.undos.drain(..).rev() {
+            match undo {
+                FsUndo::RemoveFile(p) => {
+                    let _ = fs::remove_file(&p);
+                }
+                FsUndo::RestoreFile { path, bytes } => {
+                    let _ = atomic_write_bytes(&path, &bytes);
+                }
+                FsUndo::RenameBack { from, to } => {
+                    let _ = fs::rename(&from, &to);
+                }
+                FsUndo::RemoveEmptyDir(d) => {
+                    let _ = fs::remove_dir(&d);
+                }
+            }
+        }
+        if let Some(ref stage) = self.staging_dir {
+            let _ = fs::remove_dir_all(stage);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1868,5 +2334,116 @@ mod tests {
             err.to_string().contains("symlink"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn domain_lock_supports_reentrancy_token_verification_and_git_vs_nogit_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Non-git workspace uses `<root>/.autocrank/locks/` and supports same-thread re-entrancy.
+        let g1 = acquire_domain_lock(root, LockDomain::Evidence).unwrap();
+        let lock_path = g1.path().to_path_buf();
+        assert!(lock_path.starts_with(root.canonicalize().unwrap().join(".autocrank/locks")));
+        let tok = g1.token().unwrap().to_string();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap().trim(), tok);
+        {
+            let g_re = acquire_domain_lock(root, LockDomain::Evidence).unwrap();
+            assert!(
+                g_re.token().is_none(),
+                "re-entrant lock must not unlink OS file"
+            );
+        }
+        assert!(
+            lock_path.exists(),
+            "dropping re-entrant lock must keep OS lock"
+        );
+
+        // Simulated owner takeover: drop must not delete a lock with a different token.
+        fs::write(&lock_path, "999999:other-owner").unwrap();
+        drop(g1);
+        assert!(lock_path.exists());
+        fs::remove_file(&lock_path).unwrap();
+
+        // 2. Normal acquire -> drop removes the lock file.
+        {
+            let _g2 =
+                acquire_domain_locks(root, &[LockDomain::LibraryIndex, LockDomain::Cards]).unwrap();
+            assert!(lock_path.parent().unwrap().join("cards.lock").exists());
+            assert!(
+                lock_path
+                    .parent()
+                    .unwrap()
+                    .join("library-index.lock")
+                    .exists()
+            );
+        }
+        assert!(!lock_path.parent().unwrap().join("cards.lock").exists());
+
+        // 3. Git workspace stores locks inside `.git/autocrank-locks/` (outside working tree).
+        let git_ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(git_ws.path().join(".git")).unwrap();
+        let g_git = acquire_domain_lock(git_ws.path(), LockDomain::Cards).unwrap();
+        assert!(
+            g_git.path().starts_with(
+                git_ws
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(".git/autocrank-locks")
+            )
+        );
+    }
+
+    #[test]
+    fn fs_transaction_rolls_back_on_drop_and_cleans_up_on_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let existing = root.join("existing.txt");
+        let to_move = root.join("src.txt");
+        let to_del = root.join("del.txt");
+        let del_dir = root.join("old_dir");
+        fs::write(&existing, b"original").unwrap();
+        fs::write(&to_move, b"moved-payload").unwrap();
+        fs::write(&to_del, b"deleted-payload").unwrap();
+        fs::create_dir_all(&del_dir).unwrap();
+        fs::write(del_dir.join("nested.txt"), b"nested").unwrap();
+
+        // Uncommitted transaction rolls back EVERY mutation on drop.
+        {
+            let mut tx = FsTransaction::new(root);
+            tx.write_new(&root.join("new_sub/created.txt"), b"fresh")
+                .unwrap();
+            tx.overwrite(&existing, b"mutated").unwrap();
+            tx.rename(&to_move, &root.join("dst_sub/moved.txt"))
+                .unwrap();
+            tx.remove_file(&to_del).unwrap();
+            tx.remove_dir_staged(&del_dir).unwrap();
+            assert!(!to_del.exists());
+            assert!(!del_dir.exists());
+        }
+        assert!(!root.join("new_sub/created.txt").exists());
+        assert!(!root.join("new_sub").exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"original");
+        assert_eq!(fs::read(&to_move).unwrap(), b"moved-payload");
+        assert!(!root.join("dst_sub/moved.txt").exists());
+        assert_eq!(fs::read(&to_del).unwrap(), b"deleted-payload");
+        assert_eq!(fs::read(del_dir.join("nested.txt")).unwrap(), b"nested");
+
+        // Committed transaction keeps changes and deletes staging dir.
+        {
+            let mut tx = FsTransaction::new(root);
+            tx.overwrite(&existing, b"committed").unwrap();
+            tx.remove_file(&to_del).unwrap();
+            tx.commit();
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"committed");
+        assert!(!to_del.exists());
+        let stray_tx = fs::read_dir(root).unwrap().filter_map(|e| e.ok()).any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".autocrank-tx-")
+        });
+        assert!(!stray_tx, "committed transaction must remove staging dir");
     }
 }

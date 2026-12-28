@@ -3,136 +3,17 @@ use super::{
     split_excerpt_body, split_excerpt_frontmatter, write_excerpt_verify_receipt_with_hash,
 };
 use crate::fsutil::{
-    atomic_write_bytes, is_valid_slug, resolve_git_user_name, safe_join,
-    serialize_toml_frontmatter, sha256_bytes,
+    LockDomain, acquire_domain_lock, atomic_write_bytes, is_valid_slug, resolve_git_user_name,
+    safe_join, serialize_toml_frontmatter, sha256_bytes,
 };
 use crate::model::*;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const LOCK_STALE_SECS: u64 = 30;
-const RECLAIM_STALE_SECS: u64 = 60;
-
-fn generate_lock_token() -> String {
-    let mut buf = [0u8; 8];
-    if getrandom::fill(&mut buf).is_ok() {
-        format!("{}:{}", std::process::id(), hex::encode(buf))
-    } else {
-        format!(
-            "{}:{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        )
-    }
-}
-
-struct LibraryIndexLockGuard {
-    path: PathBuf,
-    token: String,
-}
-
-impl Drop for LibraryIndexLockGuard {
-    fn drop(&mut self) {
-        if let Ok(existing) = fs::read_to_string(&self.path)
-            && existing.trim() == self.token
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-struct ReclaimLockGuard(PathBuf);
-
-impl Drop for ReclaimLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn try_acquire_reclaim_lock(reclaim_path: &Path) -> Option<ReclaimLockGuard> {
-    if let Ok(md) = fs::symlink_metadata(reclaim_path) {
-        let is_stale = md.file_type().is_symlink()
-            || md
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_some_and(|age| age > std::time::Duration::from_secs(RECLAIM_STALE_SECS));
-        if is_stale {
-            let _ = fs::remove_file(reclaim_path);
-        }
-    }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(reclaim_path)
-        .ok()
-        .map(|_| ReclaimLockGuard(reclaim_path.to_path_buf()))
-}
-
-fn is_lock_stale(lock_path: &Path) -> bool {
-    let Ok(md) = fs::symlink_metadata(lock_path) else {
-        return false;
-    };
-    md.file_type().is_symlink()
-        || md
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > std::time::Duration::from_secs(LOCK_STALE_SECS))
-}
-
-fn acquire_library_index_lock(lib_dir: &Path) -> Result<LibraryIndexLockGuard> {
-    let lock_path = lib_dir.join(".index.lock");
-    let reclaim_path = lib_dir.join(".index.lock.reclaim");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let token = generate_lock_token();
-                if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(e)
-                        .with_context(|| format!("write lock token {}", lock_path.display()));
-                }
-                return Ok(LibraryIndexLockGuard {
-                    path: lock_path,
-                    token,
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Serialize >30s stale lock reclamation behind a secondary exclusive lock and
-                // re-stat after acquiring it so a slow racer never unlinks a fresh live lock.
-                if is_lock_stale(&lock_path)
-                    && let Some(_reclaim) = try_acquire_reclaim_lock(&reclaim_path)
-                    && is_lock_stale(&lock_path)
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
-                }
-                if std::time::Instant::now() >= deadline {
-                    bail!(
-                        "timed out waiting for library index lock at {}",
-                        lock_path.display()
-                    );
-                }
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("acquire lock {}", lock_path.display()));
-            }
-        }
-    }
-}
-
-/// Acquire an exclusive cross-process lock on `library/.index.lock`, reload `library/index.toml`
+/// Acquire the exclusive cross-process `LibraryIndex` domain lock, reload `library/index.toml`
 /// strictly, apply `f(&mut index)`, and atomically write the updated index before unlocking.
 /// Slow network/PDF/scan I/O must run outside this closure so concurrent CLI and Web writes
 /// never overwrite each other with stale index snapshots.
@@ -142,7 +23,7 @@ where
 {
     let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
     fs::create_dir_all(&lib_dir)?;
-    let _guard = acquire_library_index_lock(&lib_dir)?;
+    let _guard = acquire_domain_lock(root, LockDomain::LibraryIndex)?;
     let mut index = load_library_index_strict(root)?;
     let out = f(&mut index)?;
     save_library_index(root, &index)?;
@@ -409,40 +290,4 @@ pub fn commit_verified_excerpts(
         reverted,
         restamped_cards: 0,
     })
-}
-
-#[cfg(test)]
-mod lock_tests {
-    use super::*;
-
-    #[test]
-    fn library_index_lock_verifies_token_on_drop_and_uses_reclaim_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join(".index.lock");
-
-        // Guard writes a unique token and only unlinks on drop if the token still matches.
-        let guard = acquire_library_index_lock(dir.path()).unwrap();
-        let written = fs::read_to_string(&lock_path).unwrap();
-        assert_eq!(written.trim(), guard.token);
-
-        // Simulate another owner taking over `.index.lock` with a new token.
-        fs::write(&lock_path, "999999:other-owner").unwrap();
-        drop(guard);
-        assert!(
-            lock_path.exists(),
-            "drop must not delete a lock file owned by a different token"
-        );
-        assert_eq!(
-            fs::read_to_string(&lock_path).unwrap(),
-            "999999:other-owner"
-        );
-
-        // Clean up and verify normal acquire -> drop unlinks `.index.lock`.
-        fs::remove_file(&lock_path).unwrap();
-        {
-            let _g2 = acquire_library_index_lock(dir.path()).unwrap();
-            assert!(lock_path.exists());
-        }
-        assert!(!lock_path.exists());
-    }
 }

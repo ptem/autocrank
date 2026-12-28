@@ -358,7 +358,7 @@ pub(crate) fn run_manuscript_meta(
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    let mut manifest = load_paper_manifest(&root, &args.slug)?;
+    let ws_eval = evaluate_workspace(&ws);
     let authors = if args.clear_authors {
         Some(Vec::new())
     } else if !args.authors.is_empty() {
@@ -377,6 +377,9 @@ pub(crate) fn run_manuscript_meta(
     } else {
         crate::manuscript::AbstractEdit::Unchanged
     };
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
+    let mut manifest = load_paper_manifest(&root, &args.slug)?;
     let prose_overrides = crate::manuscript::update_manuscript_meta_op(
         &mut manifest,
         crate::manuscript::UpdateManuscriptMetaInput {
@@ -386,7 +389,6 @@ pub(crate) fn run_manuscript_meta(
         },
     )?;
     save_paper_manifest(&root, &args.slug, &manifest)?;
-    let ws_eval = evaluate_workspace(&ws);
     sync_manuscript_files(
         &ws,
         &ws_eval,
@@ -405,7 +407,6 @@ pub(crate) fn run_manuscript_set_prose(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
-    let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let new_text = if args.stdin {
         let mut buf = String::new();
@@ -419,6 +420,10 @@ pub(crate) fn run_manuscript_set_prose(
     } else {
         args.text
     };
+
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
+    let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
     let (found, mut manifest_changed) = crate::manuscript::set_prose_setup_op(
         &mut manifest,
