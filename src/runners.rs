@@ -4121,8 +4121,11 @@ printf ''\''Real.thm'\'' depends on axioms: [propext, sorryAx]\n'
         )
         .unwrap();
 
-        // Mock absolute-path `lake` logs `build` invocation and emits clean sentinels
-        let lake_log = root.join("lake_calls.log");
+        // Mock absolute-path `lake` logs `build` invocation inside `formal/.lake/` (which is
+        // mounted RW under Seatbelt/bwrap during `lake build`) and emits clean sentinels.
+        let lake_dir = root.join("threads/t1/formal/.lake");
+        std::fs::create_dir_all(&lake_dir).unwrap();
+        let lake_log = lake_dir.join("lake_calls.log");
         let mock_lake = root.join("bin/lake");
         std::fs::write(
             &mock_lake,
@@ -4755,6 +4758,7 @@ Formal.
         let formal = root.join("threads/t1/formal");
         std::fs::create_dir_all(&formal).unwrap();
         std::fs::write(formal.join("lakefile.toml"), "name = \"Demo\"\n").unwrap();
+        std::fs::write(formal.join("lake-manifest.json"), "{}\n").unwrap();
         std::fs::write(
             formal.join("Demo.lean"),
             "set_option debug.skipKernelTC true\ntheorem ok : True := trivial\n",

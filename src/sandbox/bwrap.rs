@@ -591,6 +591,7 @@ fn collect_toolchain_ro_binds_with_home(
             config_root_canon: config_root_canon.as_deref(),
             mask_paths,
             mask_canons: &mask_canons,
+            #[cfg(any(target_os = "linux", test))]
             extra_masked_roots,
             scope,
         };
@@ -605,6 +606,7 @@ struct StandaloneExeBindCtx<'a> {
     config_root_canon: Option<&'a Path>,
     mask_paths: &'a [PathBuf],
     mask_canons: &'a [PathBuf],
+    #[cfg(any(target_os = "linux", test))]
     extra_masked_roots: &'a [PathBuf],
     scope: ToolchainScope,
 }
