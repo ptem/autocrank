@@ -1904,7 +1904,8 @@
     var formatStoreSize = function (bytes) {
       if (!bytes || bytes < 1024) return (bytes || 0) + " B";
       if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(0) + " KB";
-      return (bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1) + " MB";
+      if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1) + " MB";
+      return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
     };
     L.loadCachedSpoolsIntoDialog = function () {
       if (!spoolStoreBox || !spoolStoreList) return;
@@ -1924,6 +1925,11 @@
           }
           spoolStoreBox.hidden = false;
           if (spoolStoreCnt) spoolStoreCnt.textContent = entries.length + (entries.length === 1 ? " pack" : " packs");
+          var nameVerCounts = {};
+          entries.forEach(function (e) {
+            var k = (e.pack_name || "") + "\0" + (e.version || "");
+            nameVerCounts[k] = (nameVerCounts[k] || 0) + 1;
+          });
           spoolStoreList.innerHTML = entries.map(function (e) {
             var mounted = Array.isArray(e.mounted_as) && e.mounted_as.length > 0;
             var metaParts = [];
@@ -1931,12 +1937,14 @@
             if (e.kind) metaParts.push(e.kind);
             if (typeof e.item_count === "number") metaParts.push(e.item_count + " items");
             metaParts.push(formatStoreSize(e.file_size));
+            var dupKey = (e.pack_name || "") + "\0" + (e.version || "");
+            if (nameVerCounts[dupKey] > 1 && e.file_sha256) metaParts.push(e.file_sha256.slice(0, 8));
             var badge = mounted
               ? '<span class="mono t-sub">mounted @' + esc(e.mounted_as.join(", @")) + "</span>"
               : '<span class="lib-txt-link live">Use</span>';
             return '<button type="button" class="lib-spool-store-row' + (mounted ? " is-mounted" : "") + '" data-store-sha="' + esc(e.file_sha256) + '"' + (mounted ? " disabled" : "") + ">"
               + '<span class="lib-spool-store-main"><strong class="truncate">' + esc(e.pack_name || e.file_sha256.slice(0, 12)) + "</strong>"
-              + '<span class="mono subtle">' + esc(metaParts.join(" · ")) + "</span></span>"
+              + '<span class="mono subtle truncate">' + esc(metaParts.join(" · ")) + "</span></span>"
               + badge + "</button>";
           }).join("");
           syncStoreRowSelection();

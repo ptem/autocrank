@@ -139,9 +139,15 @@ For messy corpora (decades-old wikis like nLab, multi-author lecture notes, or P
    ```bash
    autocrank spool lint corpus.spool --strict
    ```
-   Checks statements, proofs, notes, titles, and scope assumptions for broken accented math scripts (`S_étale`), leaked raw TeX prose (`\footnote{`, `\emph{`, `{\it `, `\ref{`, `\cite{`, `\begin{itemize}`), leaked Maruku/itex2MML/HTML syntax (`+-- {:`, `=--`, `\array{`, `<a href=`, `\tableofcontents`), code fences nested inside `$$...$$`, unclosed code fences, unbalanced `$` delimiters, malformed commutative diagrams, dangling `[[@self/<id>]]` links, and security scan flags across the entire corpus in under a second.
+   Checks statements, proofs, notes, titles, scope assumptions, and scope symbols for self-recursive KaTeX macros (`\varinjlim -> \varinjlim`), broken accented math scripts (`S_étale`), leaked raw TeX prose (`\footnote{`, `\emph{`, `{\it `, `\ref{`, `\cite{`, `\begin{itemize}`), leaked Maruku/itex2MML/HTML syntax (`+-- {:`, `=--`, `\array{`, `<a href=`, `\tableofcontents`), code fences nested inside `$$...$$`, unclosed code fences, unbalanced `$` delimiters, malformed commutative diagrams, dangling `[[@self/<id>]]` links, and security scan flags across the entire corpus in under a second.
 
-2. **Worker spot-check + JSONL overlay (`--allow-overrides`):**
+2. **Live browser KaTeX sweep (`scripts/spool-live-qa.py`):**
+   ```bash
+   direnv exec . python3 ./scripts/spool-live-qa.py corpus.spool --sample 40 --out /tmp/spool-qa-shots
+   ```
+   Boots an isolated ephemeral `autocrank serve --read-only` workspace (using `/tmp` `XDG_DATA_HOME`, `XDG_STATE_HOME`, and Chromium user data so your local store stays untouched), verifies all scope symbols and sampled (or `--all`) items in headless Chromium for `.katex-error`, JS console errors, and HTTP `>= 400` responses, and optionally captures `1728x1080` dark/light screenshots.
+
+3. **Worker spot-check + JSONL overlay (`--allow-overrides`):**
    Sample full items across kinds or chapters with `autocrank spool inspect`:
    ```bash
    autocrank spool inspect corpus.spool --sample 15 --strategy stratified --seed 7 --full --json
@@ -151,7 +157,7 @@ For messy corpora (decades-old wikis like nLab, multi-author lecture notes, or P
    ```bash
    cat base.jsonl patches.jsonl | autocrank spool import - -o corpus.spool --allow-overrides
    ```
-   Re-running `autocrank spool lint corpus.spool --strict` confirms the final pack is clean before mounting or sharing.
+   Re-running `autocrank spool lint corpus.spool --strict` confirms the final pack is clean before mounting or sharing. When handing off a built `.spool` file, report its absolute path, byte size, SHA-256 digest, and ready-to-run `autocrank spool add <file>` command.
 
 ## Worked example: converting the Stacks Project
 

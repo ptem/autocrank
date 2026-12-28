@@ -235,12 +235,28 @@ def run_library_read_suites(cdp: SimpleCDPClient, base_url: str, failures: list[
     store_pick = eval_js(
         cdp,
         """(() => {
-              const row = document.querySelector('#lib-add-spool-store-list [data-store-sha]');
-              if (!row) return { ok: false };
+              const list = document.getElementById('lib-add-spool-store-list');
+              const row = list && list.querySelector('[data-store-sha]');
+              if (!list || !row) return { ok: false };
               const mountedDisabled = !!row.disabled && row.classList.contains('is-mounted');
               const hasMountedBadge = (row.textContent || '').includes('mounted @spectral-ref');
+              // Regression check: when many cached packs overflow max-height, rows must scroll
+              // rather than flex-shrinking and overlapping vertically.
+              const clones = [];
+              while (list.querySelectorAll('.lib-spool-store-row').length < 8) {
+                const c = row.cloneNode(true);
+                c.removeAttribute('data-store-sha');
+                list.appendChild(c);
+                clones.push(c);
+              }
+              const rows = Array.from(list.querySelectorAll('.lib-spool-store-row'));
+              const rects = rows.map(r => r.getBoundingClientRect());
+              const minRowH = Math.min(...rects.map(r => r.height));
+              const maxOverlap = rects.slice(1).reduce((m, r, i) => Math.max(m, rects[i].bottom - r.top), 0);
+              const listScrolls = list.scrollHeight > list.clientHeight + 20;
+              clones.forEach(c => c.remove());
               document.querySelector('#lib-add-dialog [data-lib-add-cancel]')?.click();
-              return { ok: true, mountedDisabled, hasMountedBadge };
+              return { ok: true, mountedDisabled, hasMountedBadge, minRowH, maxOverlap, listScrolls };
             })()""",
     ) or {}
     l3_errs = _check_errors(cdp, base_url, "library-spools-peek-and-store-picker", failures)
@@ -252,6 +268,9 @@ def run_library_read_suites(cdp: SimpleCDPClient, base_url: str, failures: list[
         or not store_pick.get("ok")
         or not store_pick.get("mountedDisabled")
         or not store_pick.get("hasMountedBadge")
+        or not store_pick.get("listScrolls")
+        or (store_pick.get("minRowH") or 0) < 36
+        or (store_pick.get("maxOverlap") or 0) > 1.0
     ):
         failures.append(
             f"library-spools-peek-and-store-picker: ready={sp_ready} peek=({peek_open},{peek_closed}) "

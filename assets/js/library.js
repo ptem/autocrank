@@ -71,38 +71,56 @@
     var s = String(text || "")
       .replace(/\\begin\{[^}]+\}(?:\[[^\]]*\])?/g, " ")
       .replace(/\\end\{[^}]+\}/g, " ")
-      .replace(/\\label\{[^}]+\}/g, "");
-    for (var pass = 0; pass < 2; pass++) {
-      s = s.replace(/\\(?:mathrm|operatorname|text|textit|textbf|texttt|textsf|mathsf|emph|mathbf|mathcal|mathfrak|mathscr|mathit|underline|overline)\{([^{}]+)\}/g, "$1");
+      .replace(/\\label\{[^}]+\}/g, "")
+      .replace(/\\(?:left|right|bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr|big|Big|bigg|Bigg)(?![A-Za-z])/g, "")
+      .replace(/\\q?quad(?![A-Za-z])/g, " ")
+      .replace(/\\[,;:!]/g, "");
+    for (var pass = 0; pass < 3; pass++) {
+      s = s
+        .replace(/\\(?:[dtc]?frac)\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2")
+        .replace(/\\(?:[dt]?binom)\{([^{}]+)\}\{([^{}]+)\}/g, "C($1,$2)")
+        .replace(/\\sqrt\{([^{}]+)\}/g, function (_, inner) { return inner.length === 1 ? ("√" + inner) : ("√(" + inner + ")"); })
+        .replace(/\\pmod\{([^{}]+)\}/g, " (mod $1)")
+        .replace(/\\(?:mathrm|operatorname|text|textit|textbf|texttt|textsf|mathsf|emph|mathbf|mathcal|mathfrak|mathscr|mathit|underline|overline|widehat|widetilde|hat|tilde|bar|vec)\{([^{}]+)\}/g, "$1");
     }
-    s = s.replace(/\\(?:mathfrak|mathcal|mathbf|mathrm|mathit|mathscr|mathsf|mathtt)\s+([A-Za-z0-9])/g, "$1");
+    s = s
+      .replace(/\\(?:mathfrak|mathcal|mathbf|mathrm|mathit|mathscr|mathsf|mathtt)\s+([A-Za-z0-9])/g, "$1")
+      .replace(/\\bmod(?![A-Za-z])/g, " mod ");
     return s
       .replace(/\\mathbb\{?([A-Za-z])\}?/g, function (_, ch) {
-        var m = { R: "ℝ", C: "ℂ", Z: "ℤ", Q: "ℚ", N: "ℕ", F: "𝔽", P: "ℙ" };
+        var m = { R: "ℝ", C: "ℂ", Z: "ℤ", Q: "ℚ", N: "ℕ", F: "𝔽", P: "ℙ", H: "ℍ", A: "𝔸", G: "𝔾", T: "𝕋" };
         return m[ch.toUpperCase()] || ch;
       })
-      .replace(/\\lambda\b/g, "λ").replace(/\\varepsilon\b|\\epsilon\b/g, "ε")
-      .replace(/\\delta\b/g, "δ").replace(/\\mu\b/g, "μ").replace(/\\kappa\b/g, "κ")
-      .replace(/\\alpha\b/g, "α").replace(/\\beta\b/g, "β").replace(/\\gamma\b/g, "γ")
-      .replace(/\\varphi\b|\\phi\b/g, "φ").replace(/\\psi\b/g, "ψ").replace(/\\theta\b/g, "θ")
-      .replace(/\\sigma\b/g, "σ").replace(/\\tau\b/g, "τ").replace(/\\omega\b/g, "ω")
-      .replace(/\\Gamma\b/g, "Γ").replace(/\\Delta\b/g, "Δ").replace(/\\Sigma\b/g, "Σ")
-      .replace(/\\Omega\b/g, "Ω").replace(/\\Pi\b/g, "Π").replace(/\\Lambda\b/g, "Λ")
-      .replace(/\\le\b|\\leq\b/g, "≤").replace(/\\ge\b|\\geq\b/g, "≥")
-      .replace(/\\neq\b|\\ne\b/g, "≠").replace(/\\in\b/g, "∈").replace(/\\notin\b/g, "∉")
-      .replace(/\\to\b|\\rightarrow\b/g, "→").replace(/\\mapsto\b/g, "↦")
-      .replace(/\\implies\b|\\Rightarrow\b/g, "⇒").replace(/\\iff\b|\\Leftrightarrow\b/g, "⇔")
-      .replace(/\\subseteq\b/g, "⊆").replace(/\\supseteq\b/g, "⊇")
-      .replace(/\\notsubset\b/g, "⊄").replace(/\\subset\b/g, "⊂").replace(/\\supset\b/g, "⊃")
-      .replace(/\\ldots\b|\\cdots\b|\\dots\b/g, "…").replace(/\\bullet\b/g, "•")
-      .replace(/\\cong\b/g, "≅").replace(/\\simeq\b/g, "≃").replace(/\\approx\b/g, "≈").replace(/\\sim\b/g, "∼")
-      .replace(/\\otimes\b/g, "⊗").replace(/\\oplus\b/g, "⊕").replace(/\\circ\b/g, "∘")
-      .replace(/\\setminus\b/g, "∖").replace(/\\emptyset\b|\\varnothing\b/g, "∅")
-      .replace(/\\forall\b/g, "∀").replace(/\\exists\b/g, "∃")
-      .replace(/\\partial\b/g, "∂").replace(/\\nabla\b/g, "∇")
-      .replace(/\\cup\b|\\bigcup\b/g, "∪").replace(/\\cap\b|\\bigcap\b/g, "∩")
-      .replace(/\\pm\b/g, "±").replace(/\\mp\b/g, "∓").replace(/\\prod\b/g, "∏").replace(/\\coprod\b/g, "∐")
-      .replace(/\\infty\b/g, "∞").replace(/\\cdot\b/g, "·").replace(/\\times\b/g, "×").replace(/\\sum\b/g, "∑")
+      .replace(/\\lambda(?![A-Za-z])/g, "λ").replace(/\\(?:varepsilon|epsilon)(?![A-Za-z])/g, "ε")
+      .replace(/\\delta(?![A-Za-z])/g, "δ").replace(/\\mu(?![A-Za-z])/g, "μ").replace(/\\kappa(?![A-Za-z])/g, "κ")
+      .replace(/\\alpha(?![A-Za-z])/g, "α").replace(/\\beta(?![A-Za-z])/g, "β").replace(/\\gamma(?![A-Za-z])/g, "γ")
+      .replace(/\\(?:varphi|phi)(?![A-Za-z])/g, "φ").replace(/\\psi(?![A-Za-z])/g, "ψ")
+      .replace(/\\vartheta(?![A-Za-z])/g, "ϑ").replace(/\\theta(?![A-Za-z])/g, "θ")
+      .replace(/\\sigma(?![A-Za-z])/g, "σ").replace(/\\tau(?![A-Za-z])/g, "τ").replace(/\\omega(?![A-Za-z])/g, "ω")
+      .replace(/\\zeta(?![A-Za-z])/g, "ζ").replace(/\\eta(?![A-Za-z])/g, "η").replace(/\\pi(?![A-Za-z])/g, "π")
+      .replace(/\\nu(?![A-Za-z])/g, "ν").replace(/\\xi(?![A-Za-z])/g, "ξ").replace(/\\chi(?![A-Za-z])/g, "χ")
+      .replace(/\\rho(?![A-Za-z])/g, "ρ").replace(/\\ell(?![A-Za-z])/g, "ℓ")
+      .replace(/\\Gamma(?![A-Za-z])/g, "Γ").replace(/\\Delta(?![A-Za-z])/g, "Δ").replace(/\\Sigma(?![A-Za-z])/g, "Σ")
+      .replace(/\\Omega(?![A-Za-z])/g, "Ω").replace(/\\Pi(?![A-Za-z])/g, "Π").replace(/\\Lambda(?![A-Za-z])/g, "Λ")
+      .replace(/\\Theta(?![A-Za-z])/g, "Θ").replace(/\\Phi(?![A-Za-z])/g, "Φ").replace(/\\Psi(?![A-Za-z])/g, "Ψ")
+      .replace(/\\Xi(?![A-Za-z])/g, "Ξ")
+      .replace(/\\(?:le|leq)(?![A-Za-z])/g, "≤").replace(/\\(?:ge|geq)(?![A-Za-z])/g, "≥")
+      .replace(/\\(?:neq|ne)(?![A-Za-z])/g, "≠").replace(/\\equiv(?![A-Za-z])/g, "≡")
+      .replace(/\\in(?![A-Za-z])/g, "∈").replace(/\\notin(?![A-Za-z])/g, "∉")
+      .replace(/\\(?:to|rightarrow)(?![A-Za-z])/g, "→").replace(/\\mapsto(?![A-Za-z])/g, "↦")
+      .replace(/\\(?:implies|Rightarrow)(?![A-Za-z])/g, "⇒").replace(/\\(?:iff|Leftrightarrow)(?![A-Za-z])/g, "⇔")
+      .replace(/\\subseteq(?![A-Za-z])/g, "⊆").replace(/\\supseteq(?![A-Za-z])/g, "⊇")
+      .replace(/\\notsubset(?![A-Za-z])/g, "⊄").replace(/\\subset(?![A-Za-z])/g, "⊂").replace(/\\supset(?![A-Za-z])/g, "⊃")
+      .replace(/\\(?:ldots|cdots|dots)(?![A-Za-z])/g, "…").replace(/\\bullet(?![A-Za-z])/g, "•")
+      .replace(/\\cong(?![A-Za-z])/g, "≅").replace(/\\simeq(?![A-Za-z])/g, "≃").replace(/\\approx(?![A-Za-z])/g, "≈").replace(/\\sim(?![A-Za-z])/g, "∼")
+      .replace(/\\otimes(?![A-Za-z])/g, "⊗").replace(/\\oplus(?![A-Za-z])/g, "⊕").replace(/\\circ(?![A-Za-z])/g, "∘")
+      .replace(/\\setminus(?![A-Za-z])/g, "∖").replace(/\\(?:emptyset|varnothing)(?![A-Za-z])/g, "∅")
+      .replace(/\\forall(?![A-Za-z])/g, "∀").replace(/\\exists(?![A-Za-z])/g, "∃")
+      .replace(/\\partial(?![A-Za-z])/g, "∂").replace(/\\nabla(?![A-Za-z])/g, "∇").replace(/\\mid(?![A-Za-z])/g, " | ")
+      .replace(/\\(?:cup|bigcup)(?![A-Za-z])/g, "∪").replace(/\\(?:cap|bigcap)(?![A-Za-z])/g, "∩")
+      .replace(/\\pm(?![A-Za-z])/g, "±").replace(/\\mp(?![A-Za-z])/g, "∓").replace(/\\prod(?![A-Za-z])/g, "∏").replace(/\\coprod(?![A-Za-z])/g, "∐")
+      .replace(/\\varprojlim(?![A-Za-z])/g, "lim←").replace(/\\varinjlim(?![A-Za-z])/g, "lim→")
+      .replace(/\\infty(?![A-Za-z])/g, "∞").replace(/\\cdot(?![A-Za-z])/g, "·").replace(/\\times(?![A-Za-z])/g, "×").replace(/\\sum(?![A-Za-z])/g, "∑")
       .replace(/_\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("_(" + inner + ")") : ("_" + inner); })
       .replace(/\^\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("^(" + inner + ")") : ("^" + inner); })
       .replace(/(^|[.:;])\s*-\s+/g, "$1 ")

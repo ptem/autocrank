@@ -1810,6 +1810,28 @@ impl SpoolReader {
             .context("list spool symbol stems")
     }
 
+    pub fn list_all_scope_symbols_for_lint(&self) -> Result<Vec<(String, String, String, String)>> {
+        let exp_tex_col = if self.shared.has_scope_expanded_tex {
+            "expanded_tex"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT scope_id, stem, tex, {exp_tex_col} FROM scope_symbols ORDER BY scope_id, stem"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list spool scope symbols for lint")
+    }
+
     pub fn list_inspect_rows(
         &self,
         kind_filter: Option<&str>,

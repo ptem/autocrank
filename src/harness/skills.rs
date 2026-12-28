@@ -46,6 +46,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
 - **Mounted `.spool` packs:** If a reference corpus (such as the Stacks Project) or settled thread is already packaged as a `.spool` file, mount it via `autocrank spool add <file-or-url>` (inspect cached packs with `autocrank spool store list` and `autocrank spool inspect <file>`) and cite `@<mount>/<id>` directly instead of duplicating individual statements into `library/excerpts/`. Use `autocrank spool import` + `autocrank spool lint --strict` when converting an entire external corpus.
 - **Skim / triage only:** Register the source, capture a short relevance summary or reading map in `--note` or `threads/<thread>/notes/scratch.md` (and optionally attach a Markdown transcript), then stop. Do not create excerpts or cards for material nothing cites yet.
 - **Adopted reference (cited by active research):** Register the source, map shared symbols into root `conventions.toml`, and pin **only load-bearing theorems and standing assumptions** as `SRC` excerpts.
+- **Multi-book or reference-corpus intake:** Before creating excerpts or cards from textbooks or multi-source collections, lock scope upfront with the user: *selective highlights vs. exhaustive chapter-by-chapter coverage (including cross-text duplicate excerpts linked to shared cards and computational/tabular examples)*. Never silently skim chapters or drop cross-text citations when thorough coverage was requested.
 
 ## Steps
 
@@ -63,7 +64,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
    - To fix bibliographic metadata on an existing source without disturbing blobs or provenance, run `autocrank source edit <slug> [--citation ... --force] [--kind ...] [--doi ...] [--url ...] [--identifier ...] [--note ...]`.
 2. **Visual reading for dense or scanned PDFs (never trust `pdftotext` alone):**
    - Pass `--scanned` on scans or handwritten notes so OCR text is never trusted silently, and never edit `library/index.toml` to alter `provenance`.
-   - For born-digital PDFs without arXiv `.tex`, render target pages with `autocrank source render-page <slug> <pages> --dpi 180` and read the PNGs visually.
+   - For born-digital PDFs without arXiv `.tex`, render target pages with `autocrank source render-page <slug> <pages> --dpi 180` (comma- or space-separated ranges, max 40 pages per call) and read the PNGs visually.
    - For handwritten or dense scans, use a quick two-pass read: skim batches of 8 to 10 pages at `--dpi 140` to build a page outline and handwriting glossary in `notes/scratch.md`, then re-render target pages at `--dpi 250` to `300`. Never guess illegible symbols silently; mark every unclear glyph inline as `[? <slug> p. N: unclear whether X or Y]`.
 3. **Map shared notation & ambient setups:**
    - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` mapping source symbols to workspace symbols, plus `--expanded-tex` / `--expanded-typst` when shorthand macros need a full semantic expansion:
@@ -123,7 +124,7 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
 1. **Register and read the source honestly:**
    - Register via `autocrank source add` (arXiv, DOI, `.bib`, `--kind book|notes`, `stacks:`/`kerodon:`/`mathlib:`, or local PDF with `--scanned` for scans/handwriting).
    - For non-PDF material (slides, `.docx`, images, talks), convert to PDF (`autocrank source attach <slug> <file.pdf> [--scanned]`) or attach an anchored Markdown transcript (`autocrank source attach-transcript <slug> <transcript.md>`).
-   - For PDFs without arXiv `.tex`, render pages to PNG (`autocrank source render-page <slug> <range> --dpi 180`, or `--dpi 140` coarse map followed by `--dpi 250` to `300` for handwritten/cramped math) and inspect visually. Never trust `pdftotext` alone, never guess illegible handwriting silently (`[? <slug> p. N: unclear whether X or Y]`), and never edit `provenance` in `library/index.toml`.
+   - For PDFs without arXiv `.tex`, render pages to PNG (`autocrank source render-page <slug> <range> --dpi 180`, comma- or space-separated ranges up to max 40 pages per call, or `--dpi 140` coarse map followed by `--dpi 250` to `300` for handwritten/cramped math) and inspect visually. Never trust `pdftotext` alone, never guess illegible handwriting silently (`[? <slug> p. N: unclear whether X or Y]`), and never edit `provenance` in `library/index.toml`.
 2. **Build the shared notation map and ambient setup (`conventions.toml`):**
    - Put cross-thread symbols in workspace-root `conventions.toml` (`autocrank convention add --shared ... --source-notation '...' [--expanded-tex '<full TeX>'] [--expanded-typst '<full Typst>']`);
      put audit-local notation in `threads/<audit-thread>/conventions.toml`.
@@ -140,6 +141,7 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
    - Earlier sections or black-box results you trust without auditing stay **ONLY as `SRC` excerpts** (cite via `sources = ["<slug>#<ex>"]`).
    - Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
 4. **Split ONLY the audited or reconstructed material into atomic, prose-titled cards:**
+   - **One core definition or theorem per card (strict atomicity):** Never bundle distinct theorems, lemmas, or unrelated corollaries into a composite card. For multi-chapter textbook or multi-book decompilations, lock coverage expectations upfront (selective vs. exhaustive, including cross-text duplicate excerpts linked to the same card and computational/tabular examples as `EX` cards) and emit a chapter/section-to-card coverage checklist before declaring a text complete.
    - `autocrank card from-excerpt <thread> <slug>#<excerpt> [--rewire]` to promote an ingested `SRC` excerpt directly into a `claim` card (records `audited_excerpt`, links prerequisite `context` excerpts in `sources`, copies root + transitive context conventions, and optionally rewires direct citers).
    - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions (`DEF`).
    - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for each lemma/theorem whose proof you are auditing or reconstructing. Put terse source/lecture proof sketches and `[? ...]` doubts in unhashed `## Notes` and write a complete, gap-free proof in `## Proof`.

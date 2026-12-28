@@ -7774,6 +7774,7 @@ button:disabled,
 }
 .katex-display.is-overfull {
   overflow-x: auto;
+  overflow-y: hidden;
   border-left: 2px solid var(--warning);
   padding-left: 6px;
 }
@@ -13158,8 +13159,10 @@ textarea.ac-hl-ta::selection {
 .lib-spool-peek .katex-display,
 .lib-spool-stmt .katex-display {
   overflow-x: auto;
+  overflow-y: hidden;
   max-width: 100%;
-  padding-bottom: 2px;
+  padding: 4px 0 6px;
+  scrollbar-width: thin;
 }
 .lib-spool-peek-head {
   position: sticky;
@@ -13196,12 +13199,12 @@ textarea.ac-hl-ta::selection {
 }
 .lib-spool-store-row {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   width: 100%;
   height: auto;
-  min-height: 0;
   padding: 7px 10px;
   border: 0;
   border-bottom: 1px solid var(--border);
@@ -13212,6 +13215,10 @@ textarea.ac-hl-ta::selection {
   line-height: 1.3;
   white-space: normal;
   cursor: pointer;
+}
+.lib-spool-store-row > :last-child {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .lib-spool-store-row:last-child {
   border-bottom: 0;
@@ -13426,8 +13433,10 @@ textarea.ac-hl-ta::selection {
 }
 .lib-spool-wiki-prose .katex-display {
   overflow-x: auto;
+  overflow-y: hidden;
   max-width: 100%;
-  padding-bottom: 2px;
+  padding: 4px 0 6px;
+  scrollbar-width: thin;
 }
 .lib-spools-detail-body {
   flex: 1 1 auto;

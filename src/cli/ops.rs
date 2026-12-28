@@ -148,13 +148,20 @@ pub(crate) fn run_next_command(
     Ok(())
 }
 
+#[derive(Default)]
+struct ThreadLintWarnings {
+    katex: Vec<String>,
+    stale: Vec<String>,
+    heading: Vec<String>,
+    bare_source: Vec<String>,
+}
+
 fn collect_thread_lint_warnings(
+    ws: &Workspace,
     slug: &str,
     td: &crate::workspace::ThreadData,
     eval: &crate::merkle::ThreadEvaluation,
-    katex_warnings: &mut Vec<String>,
-    stale_warnings: &mut Vec<String>,
-    heading_warnings: &mut Vec<String>,
+    out: &mut ThreadLintWarnings,
 ) {
     for (cid, st) in &eval.states {
         let is_active = td
@@ -163,12 +170,12 @@ fn collect_thread_lint_warnings(
             .is_some_and(|c| c.frontmatter.lifecycle == Lifecycle::Active);
         if is_active {
             if st.check_modified_since_referee {
-                stale_warnings.push(format!(
+                out.stale.push(format!(
                     "{slug}/{cid}: bound check script modified since last blind referee pass (re-run referee)"
                 ));
             }
             if st.state == EpistemicState::Stale {
-                stale_warnings.push(format!(
+                out.stale.push(format!(
                     "{slug}/{cid}: stale ({}; receipts exist on an older revision)",
                     st.label
                 ));
@@ -176,29 +183,42 @@ fn collect_thread_lint_warnings(
         }
     }
     for w in crate::markdown::lint_katex_conventions(&td.conventions) {
-        katex_warnings.push(format!("threads/{slug}/conventions.toml: {w}"));
+        out.katex
+            .push(format!("threads/{slug}/conventions.toml: {w}"));
     }
     for (cid, doc) in &td.claims {
         let fm_offset = crate::workspace::card_frontmatter_line_offset(&doc.raw_text);
         if let Some((line_no, msg)) =
             crate::workspace::statement_heading_qualifier_warning(&doc.body)
         {
-            heading_warnings.push(format!(
+            out.heading.push(format!(
                 "threads/{slug}/cards/{cid}.md:L{}: [statement_heading_qualifier] {msg}",
                 line_no + fm_offset
             ));
         }
         if let Some((line_no, msg)) = crate::workspace::notes_subheading_warning(&doc.body) {
-            heading_warnings.push(format!(
+            out.heading.push(format!(
                 "threads/{slug}/cards/{cid}.md:L{}: [notes_subheading_hashed] {msg}",
                 line_no + fm_offset
             ));
         }
         for w in crate::markdown::lint_card_markdown_file(&doc.raw_text) {
-            katex_warnings.push(format!(
+            out.katex.push(format!(
                 "threads/{slug}/cards/{cid}.md:L{}: [{}] {}",
                 w.line, w.code, w.message
             ));
+        }
+        if doc.frontmatter.lifecycle == Lifecycle::Active
+            && doc.frontmatter.kind != CardKind::DeadEnd
+        {
+            for raw_src in &doc.frontmatter.sources {
+                let (src_id, ex_slug) = crate::library::parse_source_ref(raw_src);
+                if ex_slug.is_none() && ws.library.index.sources.contains_key(src_id) {
+                    out.bare_source.push(format!(
+                        "threads/{slug}/cards/{cid}.md: [bare_source_ref] bare source `{src_id}` has no `#<excerpt>` slug (Library verification only tracks pinned excerpts; run `autocrank source add-excerpt {src_id} ...` and link `{src_id}#<slug>`)"
+                    ));
+                }
+            }
         }
     }
     for note in &td.notes {
@@ -208,7 +228,7 @@ fn collect_thread_lint_warnings(
                 .is_some_and(|e| e.eq_ignore_ascii_case("md"))
         {
             for w in crate::markdown::lint_note_markdown_file(&note.raw_text) {
-                katex_warnings.push(format!(
+                out.katex.push(format!(
                     "threads/{slug}/notes/{}:L{}: [{}] {}",
                     note.slug, w.line, w.code, w.message
                 ));
@@ -252,17 +272,15 @@ pub(crate) fn run_check_command(
         eprintln!("[ERROR] {err}");
         total_errors += 1;
     }
-    let mut katex_warnings: Vec<String> = Vec::new();
-    let mut stale_warnings: Vec<String> = Vec::new();
-    let mut heading_warnings: Vec<String> = Vec::new();
+    let mut lint = ThreadLintWarnings::default();
 
     if thread.is_none() {
         for w in crate::markdown::lint_katex_conventions(&ws.conventions) {
-            katex_warnings.push(format!("conventions.toml: {w}"));
+            lint.katex.push(format!("conventions.toml: {w}"));
         }
     }
     for w in crate::workspace_ops::lint_workspace_expanded_conventions(&ws, thread.as_deref()) {
-        katex_warnings.push(w);
+        lint.katex.push(w);
     }
 
     for (slug, td) in &ws.threads {
@@ -271,14 +289,7 @@ pub(crate) fn run_check_command(
         {
             continue;
         }
-        collect_thread_lint_warnings(
-            slug,
-            td,
-            &ws_eval.threads[slug],
-            &mut katex_warnings,
-            &mut stale_warnings,
-            &mut heading_warnings,
-        );
+        collect_thread_lint_warnings(&ws, slug, td, &ws_eval.threads[slug], &mut lint);
     }
 
     let lean_advisories: Vec<_> = crate::lean::collect_workspace_lean_advisories(&ws)
@@ -320,22 +331,25 @@ pub(crate) fn run_check_command(
         thread.as_deref(),
         thread_cited_sources.as_ref(),
     );
-    for w in &katex_warnings {
+    for w in &lint.katex {
         eprintln!("[WARN] {w}");
     }
     for w in &defaults_warnings {
         eprintln!("[WARN] {w}");
     }
-    for w in &heading_warnings {
+    for w in &lint.heading {
         eprintln!("[WARN] {w}");
     }
-    for w in &stale_warnings {
+    for w in &lint.stale {
         eprintln!("[WARN] {w}");
     }
     for adv in &lean_advisories {
         eprintln!("[WARN] {}: [{}] {}", adv.card, adv.code, adv.message);
     }
     for w in &source_flag_warnings {
+        eprintln!("[WARN] {w}");
+    }
+    for w in &lint.bare_source {
         eprintln!("[WARN] {w}");
     }
     for w in &thread_cfg_warnings {
@@ -345,18 +359,19 @@ pub(crate) fn run_check_command(
     if total_errors > 0 {
         bail!("check failed with {total_errors} structural error(s)");
     }
-    if strict_math && !katex_warnings.is_empty() {
+    if strict_math && !lint.katex.is_empty() {
         bail!(
             "check failed with {} KaTeX lint warning(s) (`--strict-math`)",
-            katex_warnings.len()
+            lint.katex.len()
         );
     }
-    let total_warnings = katex_warnings.len()
+    let total_warnings = lint.katex.len()
         + defaults_warnings.len()
-        + heading_warnings.len()
-        + stale_warnings.len()
+        + lint.heading.len()
+        + lint.stale.len()
         + lean_advisories.len()
         + source_flag_warnings.len()
+        + lint.bare_source.len()
         + thread_cfg_warnings.len();
     if total_warnings > 0 {
         println!(
@@ -888,4 +903,88 @@ pub(crate) fn run_audit_command(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{ManualSourceOpts, add_reference_source, create_excerpt};
+    use crate::model::{CardKind, ExcerptStatus, SourceKind, VerificationMode};
+    use crate::workspace::{create_card, init_workspace};
+
+    #[test]
+    fn check_lint_warns_on_bare_registered_source_ref_but_not_pinned_excerpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "bare-src", "t1", VerificationMode::Informal).unwrap();
+        add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("knuth"),
+                kind: SourceKind::Book,
+                citation: "D. Knuth, TAOCP",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let (ex_slug, _) =
+            create_excerpt(root, "knuth", "Theorem 1", None, None, ExcerptStatus::Draft).unwrap();
+
+        create_card(root, "t1", "c-bare", "Bare citation", CardKind::Claim).unwrap();
+        create_card(root, "t1", "c-pin", "Pinned citation", CardKind::Claim).unwrap();
+        create_card(root, "t1", "c-dead", "Dead end bare", CardKind::DeadEnd).unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "c-bare",
+            crate::workspace::CardLinkField::Sources,
+            "knuth",
+            true,
+        )
+        .unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "c-pin",
+            crate::workspace::CardLinkField::Sources,
+            &format!("knuth#{ex_slug}"),
+            true,
+        )
+        .unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "c-dead",
+            crate::workspace::CardLinkField::Sources,
+            "knuth",
+            true,
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = evaluate_workspace(&ws);
+        let mut lint = ThreadLintWarnings::default();
+        collect_thread_lint_warnings(
+            &ws,
+            "t1",
+            &ws.threads["t1"],
+            &ws_eval.threads["t1"],
+            &mut lint,
+        );
+        assert_eq!(
+            lint.bare_source.len(),
+            1,
+            "expected exactly 1 bare_source_ref warning: {:?}",
+            lint.bare_source
+        );
+        assert!(lint.bare_source[0].contains("[bare_source_ref]"));
+        assert!(lint.bare_source[0].contains("c-bare.md"));
+        assert!(lint.bare_source[0].contains("`knuth`"));
+    }
 }

@@ -403,12 +403,51 @@ fn check_text_hygiene(
     }
 }
 
+/// Returns `true` when a KaTeX macro expansion (`tex` or `expanded_tex`) directly invokes
+/// its own macro name `\stem` (e.g. `varinjlim -> \varinjlim`), which causes KaTeX to abort
+/// with a macro-expansion depth error at render time.
+pub(crate) fn macro_expansion_invokes_self(stem: &str, expansion: &str) -> bool {
+    let bare = stem.trim().trim_start_matches('\\');
+    if bare.is_empty() || expansion.is_empty() {
+        return false;
+    }
+    let needle = format!("\\{bare}");
+    let is_word = bare.chars().all(|c| c.is_ascii_alphabetic());
+    let bytes = expansion.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = expansion[offset..].find(&needle) {
+        let start = offset + rel;
+        // Count immediately preceding backslashes; an odd count means this `\` is escaped (`\\`).
+        let mut prev_bs = 0usize;
+        let mut i = start;
+        while i > 0 && bytes[i - 1] == b'\\' {
+            prev_bs += 1;
+            i -= 1;
+        }
+        let end = start + needle.len();
+        let boundary_ok = if is_word {
+            expansion[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphabetic())
+        } else {
+            true
+        };
+        if prev_bs.is_multiple_of(2) && boundary_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// Run static math, prose, diagram, and link hygiene checks across items and scopes in a `.spool` file.
 pub fn lint_spool_file(path: &Path, max_examples: usize) -> Result<SpoolLintReport> {
     let reader = SpoolReader::open(path)?;
     let scan_flags = reader.scan_for_flags()?;
     let rows = reader.list_all_items_for_lint()?;
     let scopes = reader.list_all_scopes_for_lint()?;
+    let scope_symbols = reader.list_all_scope_symbols_for_lint()?;
     let all_ids: BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
     let mut defects: BTreeMap<&'static str, (usize, Vec<String>)> = BTreeMap::new();
 
@@ -419,6 +458,32 @@ pub fn lint_spool_file(path: &Path, max_examples: usize) -> Result<SpoolLintRepo
                 &format!("scope/{sid}"),
                 &all_ids,
                 &mut defects,
+                max_examples,
+            );
+        }
+    }
+
+    for (sid, stem, tex, expanded_tex) in &scope_symbols {
+        let bare = stem.trim().trim_start_matches('\\');
+        if macro_expansion_invokes_self(bare, tex) {
+            record_defect(
+                &mut defects,
+                "self_recursive_scope_macro",
+                &format!("scope/{sid}:{bare}"),
+                &format!(
+                    "scope symbol `\\{bare}` expands to itself (`{tex}`), causing KaTeX recursion errors"
+                ),
+                max_examples,
+            );
+        }
+        if macro_expansion_invokes_self(bare, expanded_tex) {
+            record_defect(
+                &mut defects,
+                "self_recursive_scope_macro",
+                &format!("scope/{sid}:{bare}"),
+                &format!(
+                    "scope symbol `\\{bare}` expanded_tex expands to itself (`{expanded_tex}`)"
+                ),
                 max_examples,
             );
         }
@@ -590,4 +655,80 @@ pub fn inspect_spool_file(path: &Path, opts: &SpoolInspectOptions) -> Result<Spo
         scope_symbols,
         sample,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spool::{SpoolBuildSpec, SpoolScope, SpoolSymbol, build_spool_file};
+
+    #[test]
+    fn macro_expansion_invokes_self_detects_direct_recursion_without_false_positives() {
+        assert!(macro_expansion_invokes_self("varinjlim", r"\varinjlim"));
+        assert!(macro_expansion_invokes_self(
+            "varinjlim",
+            r"\operatorname{\varinjlim_{i}}"
+        ));
+        assert!(macro_expansion_invokes_self(r"\colim", r"\colim_i"));
+        assert!(!macro_expansion_invokes_self("varinjlim", r"\varinjlimfoo"));
+        assert!(!macro_expansion_invokes_self("varinjlim", r"\\varinjlim"));
+        assert!(!macro_expansion_invokes_self("cF", r"\mathcal{F}"));
+        assert!(!macro_expansion_invokes_self("", r"\foo"));
+    }
+
+    #[test]
+    fn lint_spool_file_reports_self_recursive_scope_macro() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool_path = dir.path().join("recursive.spool");
+        let mut spec = SpoolBuildSpec {
+            name: "rec-pack".to_string(),
+            kind: "corpus".to_string(),
+            version: "1.0.0".to_string(),
+            built_at: "2026-01-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        spec.scopes.insert(
+            "root".to_string(),
+            SpoolScope {
+                scope_id: "root".to_string(),
+                standing_assumptions: String::new(),
+                defaults: BTreeMap::new(),
+                symbols: BTreeMap::from([
+                    (
+                        "varinjlim".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "varinjlim".to_string(),
+                            tex: r"\varinjlim".to_string(),
+                            typst: String::new(),
+                            definition: "Colimit".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                    (
+                        "cF".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "cF".to_string(),
+                            tex: r"\mathcal{F}".to_string(),
+                            typst: String::new(),
+                            definition: "Sheaf".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: String::new(),
+                        },
+                    ),
+                ]),
+            },
+        );
+        build_spool_file(&spool_path, &spec).unwrap();
+        let rep = lint_spool_file(&spool_path, 5).unwrap();
+        let cat = rep
+            .categories
+            .iter()
+            .find(|c| c.code == "self_recursive_scope_macro")
+            .expect("expected self_recursive_scope_macro defect");
+        assert_eq!(cat.count, 1);
+        assert!(cat.examples[0].contains("scope/root:varinjlim"));
+    }
 }

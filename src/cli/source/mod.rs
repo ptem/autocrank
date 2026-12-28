@@ -74,12 +74,13 @@ pub(crate) enum SourceAction {
         #[arg(long)]
         json: bool,
     },
-    /// Render PDF page(s) to PNG via `pdftoppm` for visual inspection of dense notation
+    /// Render PDF page(s) to PNG via `pdftoppm` for visual inspection of dense notation (max 40 pages per call)
     RenderPage {
         /// Library source slug
         source: String,
-        /// Page number, range, or comma-separated list (1-indexed, e.g. `83`, `76-84`, or `1,4,12-16`)
-        pages: String,
+        /// Page number, range, or list (1-indexed; comma- or space-separated, e.g. `83`, `76-84`, `1,4,12-16`, or `8-14 17-22`; max 40 pages per call)
+        #[arg(required = true, num_args = 1..)]
+        pages: Vec<String>,
         /// Output directory (defaults to `library/cache/pages/<source>`)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -606,9 +607,15 @@ pub(crate) async fn run_source_command(
             out,
             dpi,
         } => {
-            let files = render_pdf_pages(&root, &source, &pages, out.as_deref(), dpi).await?;
+            let joined_pages = pages
+                .iter()
+                .flat_map(|s| s.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(",");
+            let files =
+                render_pdf_pages(&root, &source, &joined_pages, out.as_deref(), dpi).await?;
             if files.is_empty() {
-                println!("No pages rendered for `{source}` ({pages}).");
+                println!("No pages rendered for `{source}` ({joined_pages}).");
             } else {
                 for f in files {
                     println!("{}", f.display());

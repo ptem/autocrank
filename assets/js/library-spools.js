@@ -405,12 +405,28 @@
       .replace(/(^|\n)\s*#{1,6}\s+/g, "$1")
       .replace(/(^|\n)\s*>\s*/g, "$1")
       .replace(/(^|[\s(\[{])_([^_\n]{1,120})_(?=[\s.,;:!?)\]}]|$)/g, "$1$2");
-    // Strip unbalanced trailing math span or incomplete command caused by snippet truncation
-    s = s.replace(/\$[^$]*$/, function (m) { return m.length < 48 ? m : ""; });
+    // Strip incomplete trailing TeX command or truncated multi-arg macro caused by snippet truncation
+    var hadEllipsis = /(?:\.\.\.|…)\s*$/.test(s);
+    s = s.replace(/(?:\.\.\.|…)\s*$/, "");
+    var cutTail = false;
+    var trimmedTeX = s
+      .replace(/\\(?:[dtc]?frac|[dt]?binom)(?:\{[^{}]*\}?)?(?:\{[^{}]*)?$/, function () { cutTail = true; return ""; })
+      .replace(/\\(?:mathrm|operatorname|text|textit|textbf|texttt|textsf|mathsf|emph|mathbf|mathcal|mathfrak|mathscr|mathit|mathbb|pmod|sqrt|widehat|widetilde)\{[^{}]*$/, function () { cutTail = true; return ""; })
+      .replace(/\\(?:[A-Za-z]*)$/, function () { cutTail = true; return ""; });
+    s = trimmedTeX;
+    // Strip unbalanced trailing math span only when long, or close/clean dangling delimiters
+    var dollarCount = (s.match(/(?:^|[^\\])\$/g) || []).length;
+    if (dollarCount % 2 === 1) {
+      s = s.replace(/\$[^$]*$/, function (m) {
+        if (m.length < 48) return m;
+        cutTail = true;
+        return "";
+      });
+    }
     if (typeof L.texToPlain === "function") {
       s = L.texToPlain(s);
     }
-    return s
+    s = s
       .replace(/\\(?:textit|textbf|texttt|textsf|mathsf|mathrm|operatorname|text|emph|mathbf|mathcal|mathfrak|mathscr)\{?/g, "")
       .replace(/\\([A-Za-z]+)/g, "$1")
       .replace(/\\[\s,;!:]/g, " ")
@@ -418,6 +434,10 @@
       .replace(/\s*\[[^\]]*$/, "…")
       .replace(/\s+/g, " ")
       .trim();
+    if ((hadEllipsis || cutTail) && s && !/…$/.test(s)) {
+      s = s.replace(/[\s,;:(\[{=+\-∈]+$/, "") + "…";
+    }
+    return s;
   }
 
   function highlightSnippetHtml(plain, query) {
