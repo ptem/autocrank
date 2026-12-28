@@ -215,6 +215,19 @@ where
     let Some(mut inv) = invoke_blind_referee_once(params).await? else {
         return Ok(BlindAuditRepairOutcome::Cancelled { invocation: None });
     };
+    if inv
+        .policy_flags
+        .iter()
+        .any(|f| f == "referee_tool_call_detected")
+    {
+        return Ok(BlindAuditRepairOutcome::ParseFailed {
+            ledger_outcome: "policy_breach",
+            error: anyhow!(
+                "blind {timeout_label} invoked external tools (policy violation: referee_tool_call_detected); refusing to record `.evidence/`"
+            ),
+            invocation: inv,
+        });
+    }
     match parse(&inv.text) {
         Ok(parsed) => Ok(BlindAuditRepairOutcome::Parsed {
             parsed,
@@ -279,6 +292,19 @@ where
                 Ok(Ok(inv2)) => {
                     let txt2 = inv2.text.clone();
                     merge_retry_invocation(&mut inv, inv2);
+                    if inv
+                        .policy_flags
+                        .iter()
+                        .any(|f| f == "referee_tool_call_detected")
+                    {
+                        return Ok(BlindAuditRepairOutcome::ParseFailed {
+                            ledger_outcome: "policy_breach",
+                            error: anyhow!(
+                                "blind {timeout_label} invoked external tools during retry (policy violation: referee_tool_call_detected); refusing to record `.evidence/`"
+                            ),
+                            invocation: inv,
+                        });
+                    }
                     match parse(&txt2) {
                         Ok(parsed) => Ok(BlindAuditRepairOutcome::Parsed {
                             parsed,

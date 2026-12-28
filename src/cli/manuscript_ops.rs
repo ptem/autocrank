@@ -161,6 +161,8 @@ pub(crate) fn run_manuscript_seed(
     args: ManuscriptSeedArgs,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
     let target = if let Some(ref fc) = args.for_card {
@@ -724,6 +726,8 @@ pub(crate) fn run_manuscript_set_slot(
     args: ManuscriptSetSlotArgs,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
 

@@ -177,14 +177,14 @@ pub fn write_harness_files(
         (".agents/hooks.json", agy_hooks_json()),
     ];
 
+    // Pre-validate and prepare all target contents in memory before writing any file so corrupt
+    // existing `.claude/settings.json` or `.agents/hooks.json` fails cleanly with zero partial writes.
+    let mut planned_writes: Vec<(PathBuf, String)> = Vec::new();
     for (rel, content) in files {
         let dest = root.join(rel);
         if dest.exists() && !force {
             report.skipped.push(dest);
             continue;
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
         }
         let final_content = if dest.exists() && force && rel == ".claude/settings.json" {
             let existing_raw = fs::read_to_string(&dest)?;
@@ -195,6 +195,13 @@ pub fn write_harness_files(
         } else {
             content.to_string()
         };
+        planned_writes.push((dest, final_content));
+    }
+
+    for (dest, final_content) in planned_writes {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
         crate::workspace::atomic_write_bytes(&dest, final_content.as_bytes())?;
         report.written.push(dest);
     }

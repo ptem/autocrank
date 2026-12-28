@@ -734,29 +734,26 @@ pub(crate) fn parse_fenced_fields(
     let owned_prose: String;
     let mut used_fence = false;
     let mut had_unclosed_fence = false;
-    let block: &str = if let Some(found) = fence_tags.iter().find_map(|tag| {
-        scanned
-            .fences
+    let last_matching_fence = scanned.fences.iter().rev().find(|f| {
+        fence_tags
             .iter()
-            .rev()
-            .find(|f| f.closed && f.info.eq_ignore_ascii_case(tag))
-            .map(|f| f.body)
-    }) {
-        used_fence = true;
-        found
-    } else if scanned.fences.iter().any(|f| {
-        !f.closed
-            && fence_tags
-                .iter()
-                .any(|tag| f.info.eq_ignore_ascii_case(tag))
-    }) {
-        // A verdict fence opened but never closed (truncated output): fail closed without
-        // falling back to prose lines.
-        had_unclosed_fence = true;
-        ""
-    } else {
-        owned_prose = scanned.prose_lines.concat();
-        owned_prose.as_str()
+            .any(|tag| f.info.eq_ignore_ascii_case(tag))
+    });
+    let block: &str = match last_matching_fence {
+        Some(f) if f.closed => {
+            used_fence = true;
+            f.body
+        }
+        Some(_) => {
+            // The final matching verdict fence opened but never closed (truncated superseding
+            // output): fail closed without falling back to an earlier closed fence or prose.
+            had_unclosed_fence = true;
+            ""
+        }
+        None => {
+            owned_prose = scanned.prose_lines.concat();
+            owned_prose.as_str()
+        }
     };
 
     let mut verdicts = Vec::new();

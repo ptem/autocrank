@@ -641,6 +641,9 @@ fn run_manuscript_sync(
     check: bool,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
+    let _ms_lock = (!check)
+        .then(|| crate::fsutil::acquire_domain_lock(&root, crate::fsutil::LockDomain::Manuscript))
+        .transpose()?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
     if check {

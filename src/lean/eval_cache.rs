@@ -228,7 +228,7 @@ type DirectLocalDepsMap = HashMap<(Vec<PathBuf>, PathBuf), Vec<(PathBuf, String)
 pub struct LeanEvalCache {
     ws_canon_by_root: HashMap<PathBuf, Option<PathBuf>>,
     workdir_by_parent: HashMap<(PathBuf, PathBuf), PathBuf>,
-    lakefile_roots_by_workdir: HashMap<PathBuf, (bool, Vec<PathBuf>)>,
+    lakefile_roots_by_workdir: HashMap<PathBuf, (bool, bool, Vec<PathBuf>)>,
     non_lean_sha: HashMap<PathBuf, Option<String>>,
     lean_files: HashMap<PathBuf, Option<CachedLeanFile>>,
     module_probe: HashMap<(PathBuf, String), Option<(PathBuf, String)>>,
@@ -254,7 +254,7 @@ impl LeanEvalCache {
         thread_dir: &Path,
         main_canon: &Path,
         module: Option<&str>,
-    ) -> Vec<PathBuf> {
+    ) -> (Vec<PathBuf>, bool) {
         let parent_key = main_canon
             .parent()
             .map(Path::to_path_buf)
@@ -268,16 +268,18 @@ impl LeanEvalCache {
             wd
         };
 
-        let (has_lakefile, base_roots) =
+        let (has_lakefile, lake_truncated, base_roots) =
             if let Some(entry) = self.lakefile_roots_by_workdir.get(&workdir) {
                 entry.clone()
             } else {
                 let has_lf = workdir.join("lakefile.toml").is_file()
                     || workdir.join("lakefile.lean").is_file();
                 let mut candidates = Vec::new();
-                if has_lf {
-                    expand_lakefile_candidates_on_disk(ws_canon, &workdir, &mut candidates);
-                }
+                let truncated = if has_lf {
+                    expand_lakefile_candidates_on_disk(ws_canon, &workdir, &mut candidates)
+                } else {
+                    false
+                };
                 candidates.push(workdir.clone());
                 let mut resolved = Vec::new();
                 let mut seen = BTreeSet::new();
@@ -291,8 +293,8 @@ impl LeanEvalCache {
                     }
                 }
                 self.lakefile_roots_by_workdir
-                    .insert(workdir.clone(), (has_lf, resolved.clone()));
-                (has_lf, resolved)
+                    .insert(workdir.clone(), (has_lf, truncated, resolved.clone()));
+                (has_lf, truncated, resolved)
             };
 
         let mut roots = Vec::with_capacity(base_roots.len() + 2);
@@ -318,7 +320,7 @@ impl LeanEvalCache {
         {
             roots.push(c);
         }
-        roots
+        (roots, lake_truncated)
     }
 
     fn lean_file_info(&mut self, canon_path: &Path) -> Option<CachedLeanFile> {
@@ -430,14 +432,21 @@ impl LeanEvalCache {
             return cached.clone();
         }
 
-        let roots = self.source_roots(ws_root, &ws_canon, thread_dir, &main_canon, module);
+        let (roots, lake_truncated) =
+            self.source_roots(ws_root, &ws_canon, thread_dir, &main_canon, module);
         if roots.is_empty() {
-            let empty = LeanImportClosure::default();
+            let empty = LeanImportClosure {
+                truncated: lake_truncated,
+                ..Default::default()
+            };
             self.closures.insert(cache_key, empty.clone());
             return empty;
         }
 
-        let mut out = LeanImportClosure::default();
+        let mut out = LeanImportClosure {
+            truncated: lake_truncated,
+            ..Default::default()
+        };
         let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
         visited.insert(main_canon.clone());
         let mut queue: VecDeque<PathBuf> = VecDeque::new();

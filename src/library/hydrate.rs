@@ -297,8 +297,23 @@ pub async fn render_pdf_pages(
     let pdf_path = resolve_local_pdf_blob(root, source_id, src)?;
 
     let clamped_dpi = dpi.clamp(72, 400);
+    let home_canon = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok());
+    let config_root_canon =
+        crate::fsutil::autocrank_config_root().map(|p| p.canonicalize().unwrap_or(p));
+    let ws_root_canon = root.canonicalize().ok();
     let target_dir = match out_dir {
         Some(d) => {
+            if d.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!(
+                    "refusing `--out` directory `{}` containing `..` parent traversal segments",
+                    d.display()
+                );
+            }
             if fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
                 bail!(
                     "refusing to render PDF pages into symlinked `--out` directory: {}",
@@ -330,13 +345,6 @@ pub async fn render_pdf_pages(
                 }
                 base
             };
-            let home_canon = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .and_then(|p| p.canonicalize().ok());
-            let config_root_canon =
-                crate::fsutil::autocrank_config_root().map(|p| p.canonicalize().unwrap_or(p));
-            let ws_root_canon = root.canonicalize().ok();
             if crate::sandbox::is_forbidden_extra_mount(
                 &d_canon,
                 home_canon.as_deref(),
@@ -350,7 +358,31 @@ pub async fn render_pdf_pages(
                     d.display()
                 );
             }
-            d.to_path_buf()
+            fs::create_dir_all(&d_abs)?;
+            if fs::symlink_metadata(&d_abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!(
+                    "refusing to render PDF pages into symlinked output directory: {}",
+                    d_abs.display()
+                );
+            }
+            let real_target = d_abs
+                .canonicalize()
+                .with_context(|| format!("canonicalize output directory {}", d_abs.display()))?;
+            if crate::sandbox::is_forbidden_extra_mount(
+                &real_target,
+                home_canon.as_deref(),
+                config_root_canon.as_deref(),
+                &[],
+                ws_root_canon.as_deref(),
+                false,
+            ) {
+                bail!(
+                    "refusing unsafe `--out` directory `{}` (resolves to protected path `{}`)",
+                    d.display(),
+                    real_target.display()
+                );
+            }
+            real_target
         }
         None => {
             let rel_sub = if clamped_dpi == 180 {
@@ -358,16 +390,11 @@ pub async fn render_pdf_pages(
             } else {
                 format!("library/cache/pages/{source_id}/dpi-{clamped_dpi}")
             };
-            crate::fsutil::verify_anchored_dir_chain(root, &rel_sub)?
+            let anchored = crate::fsutil::verify_anchored_dir_chain(root, &rel_sub)?;
+            fs::create_dir_all(&anchored)?;
+            anchored
         }
     };
-    fs::create_dir_all(&target_dir)?;
-    if fs::symlink_metadata(&target_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!(
-            "refusing to render PDF pages into symlinked output directory: {}",
-            target_dir.display()
-        );
-    }
     let pdf_path_canon = pdf_path.canonicalize().unwrap_or_else(|_| pdf_path.clone());
     let sb_cfg = load_effective_sandbox_config(Some(root));
 

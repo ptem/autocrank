@@ -490,6 +490,8 @@ pub fn restamp_legacy_slot_receipts(ws: &Workspace, eval: &WorkspaceEvaluation) 
         let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        let _ev_lock =
+            crate::fsutil::acquire_domain_lock(&ws.root, crate::fsutil::LockDomain::Evidence)?;
         let Ok(mut file) = load_manuscript_slot_receipts_strict(&ws.root, slug) else {
             continue;
         };
@@ -1131,19 +1133,18 @@ pub fn resolve_slot_id(insp: &ManuscriptInspection, raw: &str) -> Result<String>
     }
 }
 
-/// Re-key `.evidence/_manuscripts/_slots/<slug>.json` after `card move` / `thread extract` / `thread merge`.
-pub fn rekey_slot_receipts_file(
+fn compute_rekeyed_slot_receipts(
     root: &Path,
     slug: &str,
     card_renames: &BTreeMap<String, String>,
     slot_renames: &BTreeMap<String, String>,
-) -> Result<bool> {
+) -> Result<Option<(PathBuf, ManuscriptSlotReceiptsFile)>> {
     if card_renames.is_empty() && slot_renames.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let path = slot_receipts_path(root, slug)?;
     if !path.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut file = load_manuscript_slot_receipts_strict(root, slug)?;
     let mut changed = false;
@@ -1190,9 +1191,29 @@ pub fn rekey_slot_receipts_file(
     file.slots = new_slots;
 
     if changed {
-        save_manuscript_slot_receipts(root, slug, &file)?;
+        Ok(Some((path, file)))
+    } else {
+        Ok(None)
     }
-    Ok(changed)
+}
+
+/// Re-key `.evidence/_manuscripts/_slots/<slug>.json` inside `tx` after `card move` /
+/// `thread extract` / `thread merge` so mid-refactor failures roll back cleanly.
+pub fn rekey_slot_receipts_file_in_tx(
+    root: &Path,
+    slug: &str,
+    card_renames: &BTreeMap<String, String>,
+    slot_renames: &BTreeMap<String, String>,
+    tx: &mut crate::fsutil::FsTransaction,
+) -> Result<bool> {
+    let Some((path, file)) = compute_rekeyed_slot_receipts(root, slug, card_renames, slot_renames)?
+    else {
+        return Ok(false);
+    };
+    let mut json = serde_json::to_string_pretty(&file)?;
+    json.push('\n');
+    tx.overwrite(&path, json.as_bytes())?;
+    Ok(true)
 }
 
 /// Extract the manuscript slug from `.evidence/_manuscripts/_slots/<slug>.json`.

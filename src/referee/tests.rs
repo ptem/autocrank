@@ -3298,10 +3298,15 @@ natural_numbers = "from_1\n### Injected Default Heading"
 
 #[test]
 fn strict_referee_parser_rejects_unclosed_fences_missing_subchecks_and_triage_hides_formal_proof() {
-    // 1. Unclosed fence must fail closed in both detailed and strict parsers.
+    // 1. Unclosed fence must fail closed in both detailed and strict parsers, including when
+    //    preceded by an earlier closed PASS fence (never fall back to the earlier PASS).
     let unclosed = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Truncated";
     assert!(parse_referee_output_detailed(unclosed).is_err());
     assert!(parse_referee_output_strict(unclosed).is_err());
+
+    let earlier_pass_then_unclosed_fail = "Draft:\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Initial pass.\n```\nWait, found a bug:\n```autocrank-verdict\nVERDICT: FAIL\nPROOF_AUDIT: FAIL\nCRITICAL_ERRORS:\n- Counterexample at n = 0";
+    assert!(parse_referee_output_detailed(earlier_pass_then_unclosed_fail).is_err());
+    assert!(parse_referee_output_strict(earlier_pass_then_unclosed_fail).is_err());
 
     // 2. Fenced PASS missing sub-checks or SUMMARY must fail closed.
     let missing_sc = "```autocrank-verdict\nVERDICT: PASS\nSUMMARY: Minimal block.\n```";

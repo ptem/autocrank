@@ -1420,7 +1420,9 @@ fn record_claim_tier_and_scrutiny(
         }
         if matches!(
             ref_sum.family_coverage,
-            FamilyCoverage::SingleFamily { .. } | FamilyCoverage::UnknownFamily
+            FamilyCoverage::SingleFamily { .. }
+                | FamilyCoverage::UnknownFamily
+                | FamilyCoverage::Manual
         ) {
             out.referee_scrutiny
                 .single_or_unknown_family_passes

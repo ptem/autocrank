@@ -600,6 +600,8 @@ pub fn edit_card_structured(
             "invalid thread or card slug".into(),
         ));
     }
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)
+        .map_err(|e| CardEditError::Io(e.to_string()))?;
     check_thread_not_settled(root, thread)?;
     let path = root
         .join("threads")

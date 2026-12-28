@@ -51,17 +51,19 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
         return Err("blocked local/secret/build file".into());
     }
     if parts.iter().any(|p| {
-        matches!(
-            *p,
-            ".direnv"
-                | ".autocrank-worktrees"
-                | ".ledger"
-                | ".lake"
-                | ".venv"
-                | "__pycache__"
-                | "target"
-                | "node_modules"
-        )
+        p.starts_with(".autocrank-tx-")
+            || matches!(
+                *p,
+                ".direnv"
+                    | ".autocrank"
+                    | ".autocrank-worktrees"
+                    | ".ledger"
+                    | ".lake"
+                    | ".venv"
+                    | "__pycache__"
+                    | "target"
+                    | "node_modules"
+            )
     }) || norm.starts_with("library/blobs/")
         || norm.starts_with("library/cache/")
         || norm.starts_with("site/")

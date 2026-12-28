@@ -205,6 +205,12 @@ pub fn apply_ambient_scope_edit(
     target: AmbientScopeTarget<'_>,
     patch: &AmbientScopePatch,
 ) -> Result<AmbientScopeImpact> {
+    let _scope_lock = match target {
+        AmbientScopeTarget::Shared | AmbientScopeTarget::Thread(_) => Some(
+            crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?,
+        ),
+        AmbientScopeTarget::Source(_) => None,
+    };
     let ws = Workspace::load(root)?;
     let impact = preview_ambient_scope_edit(&ws, target, patch)?;
     match target {

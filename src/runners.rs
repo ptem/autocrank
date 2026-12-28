@@ -223,6 +223,44 @@ fn toml_value_check_lean_args(val: &toml::Value) -> Option<String> {
     }
 }
 
+fn check_lakefile_toml_dir_field(
+    parsed: &toml::Value,
+    key: &str,
+    lf_toml: &Path,
+    must_start_with: &str,
+) -> Option<String> {
+    let val = parsed.get(key)?;
+    let Some(raw) = val.as_str() else {
+        return Some(format!(
+            "`lakefile.toml` `{key}` in {} must be a string path under `{must_start_with}`",
+            lf_toml.display()
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Some(format!(
+            "refusing Lake `{key} = \"{trimmed}\"` in {} escaping package root",
+            lf_toml.display()
+        ));
+    }
+    let cleaned = crate::fsutil::lexical_clean_path(rel);
+    if !cleaned.starts_with(Path::new(must_start_with)) {
+        return Some(format!(
+            "refusing Lake `{key} = \"{trimmed}\"` in {} (must stay under `{must_start_with}`)",
+            lf_toml.display()
+        ));
+    }
+    None
+}
+
 fn check_lakefile_toml_security(lf_toml: &Path, enforce_kernel_tc: bool) -> Option<String> {
     let raw = match std::fs::read_to_string(lf_toml) {
         Ok(s) => s,
@@ -243,6 +281,42 @@ fn check_lakefile_toml_security(lf_toml: &Path, enforce_kernel_tc: bool) -> Opti
     if let Some(reason) = toml_value_check_lean_args(&parsed) {
         return Some(reason);
     }
+    if let Some(reason) = check_lakefile_toml_dir_field(&parsed, "packagesDir", lf_toml, ".lake") {
+        return Some(reason);
+    }
+    if let Some(reason) = check_lakefile_toml_dir_field(&parsed, "binDir", lf_toml, "bin") {
+        // Lake resolves `binDir` relative to `buildDir` (default `"bin"` -> `.lake/build/bin`);
+        // forbid `..`, absolute paths, or directories outside `bin` / `.lake`.
+        if check_lakefile_toml_dir_field(&parsed, "binDir", lf_toml, ".lake").is_some() {
+            return Some(reason);
+        }
+    }
+    for lib_key in ["nativeLibDir", "leanLibDir"] {
+        if let Some(raw_dir) = parsed.get(lib_key).and_then(|v| v.as_str()) {
+            let trimmed = raw_dir.trim();
+            let p = Path::new(trimmed);
+            let bad = trimmed.is_empty()
+                || p.is_absolute()
+                || p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+                || matches!(
+                    p.components().next(),
+                    Some(std::path::Component::Normal(first))
+                        if first == ".git" || first == ".evidence"
+                );
+            if bad {
+                return Some(format!(
+                    "`lakefile.toml` `{lib_key} = \"{trimmed}\"` must be a relative path confined inside the build directory"
+                ));
+            }
+        }
+    }
     if enforce_kernel_tc && toml_value_contains_skip_kernel_tc(&parsed) {
         return Some("`lakefile.toml` enables forbidden `skipKernelTC` Lean option".into());
     }
@@ -254,7 +328,12 @@ fn check_local_lakefiles_security(
     workdir_canon: &Path,
     enforce_kernel_tc: bool,
 ) -> Option<String> {
-    for pkg_dir in crate::lean::collect_local_lake_project_dirs(ws_root_canon, workdir_canon) {
+    let pkg_dirs =
+        match crate::lean::collect_local_lake_project_dirs_strict(ws_root_canon, workdir_canon) {
+            Ok(dirs) => dirs,
+            Err(e) => return Some(e.to_string()),
+        };
+    for pkg_dir in pkg_dirs {
         let lf_toml = pkg_dir.join("lakefile.toml");
         if lf_toml.is_file()
             && let Some(reason) = check_lakefile_toml_security(&lf_toml, enforce_kernel_tc)
@@ -1453,9 +1532,10 @@ fn collect_validated_lake_rw_dirs(
     workdir_canon: &Path,
 ) -> Result<Vec<PathBuf>> {
     let mut dirs = ensure_validated_lake_rw_dirs_for_pkg(workdir_canon, ws_root_canon)?;
-    for dep_canon in crate::lean::collect_local_lake_project_dirs(ws_root_canon, workdir_canon)
-        .into_iter()
-        .skip(1)
+    for dep_canon in
+        crate::lean::collect_local_lake_project_dirs_strict(ws_root_canon, workdir_canon)?
+            .into_iter()
+            .skip(1)
     {
         if let Ok(dep_dirs) = ensure_validated_lake_rw_dirs_for_pkg(&dep_canon, ws_root_canon) {
             for d in dep_dirs {
@@ -1475,12 +1555,14 @@ fn collect_local_olean_prefixes(
     ws_root_canon: &Path,
     workdir_canon: &Path,
     standalone_dir: Option<&Path>,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if let Some(sd) = standalone_dir {
         out.push(sd.canonicalize().unwrap_or_else(|_| sd.to_path_buf()));
     }
-    for pkg_root in crate::lean::collect_local_lake_project_dirs(ws_root_canon, workdir_canon) {
+    for pkg_root in
+        crate::lean::collect_local_lake_project_dirs_strict(ws_root_canon, workdir_canon)?
+    {
         let build_rel =
             parse_lakefile_build_dir(&pkg_root).unwrap_or_else(|_| PathBuf::from(".lake/build"));
         let build_dir = pkg_root.join(build_rel);
@@ -1489,7 +1571,7 @@ fn collect_local_olean_prefixes(
             out.push(resolved);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Compute allowed Lean module name segments for every hashed local `.lean` import in
@@ -1591,6 +1673,7 @@ fn is_trusted_lean_search_dir(
     ws_root_canon: &Path,
     workdir_canon: &Path,
     allowed_roots: &[PathBuf],
+    allow_workspace: bool,
 ) -> Option<PathBuf> {
     if !dir.is_absolute()
         || dir
@@ -1611,9 +1694,26 @@ fn is_trusted_lean_search_dir(
         let tail = dir.strip_prefix(cur).ok()?;
         anc.join(tail)
     };
-    if resolved.starts_with(ws_root_canon)
-        || resolved.starts_with(workdir_canon)
-        || resolved.starts_with(Path::new("/nix/store"))
+    let in_workspace = resolved.starts_with(ws_root_canon) || resolved.starts_with(workdir_canon);
+    if in_workspace {
+        return allow_workspace.then_some(resolved);
+    }
+    let home_canon = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .map(|h| h.canonicalize().unwrap_or(h));
+    let cfg_canon = crate::fsutil::autocrank_config_root().map(|c| c.canonicalize().unwrap_or(c));
+    if crate::sandbox::is_forbidden_extra_mount(
+        &resolved,
+        home_canon.as_deref(),
+        cfg_canon.as_deref(),
+        &[],
+        Some(ws_root_canon),
+        false,
+    ) {
+        return None;
+    }
+    if resolved.starts_with(Path::new("/nix/store"))
         || resolved.starts_with(Path::new("/usr"))
         || resolved.starts_with(Path::new("/opt/homebrew"))
         || allowed_roots.iter().any(|r| resolved.starts_with(r))
@@ -1630,17 +1730,36 @@ fn validate_probed_search_path(
     workdir_canon: &Path,
     allowed_roots: &[PathBuf],
     extra_ro_dirs: &mut Vec<PathBuf>,
-) -> Result<String> {
+    allow_workspace: bool,
+) -> Result<Option<String>> {
     let mut kept = Vec::new();
     for entry in std::env::split_paths(raw) {
         if entry.as_os_str().is_empty() {
             continue;
         }
-        let Some(canon) =
-            is_trusted_lean_search_dir(&entry, ws_root_canon, workdir_canon, allowed_roots)
-        else {
+        if !allow_workspace {
+            let entry_in_ws = entry
+                .canonicalize()
+                .ok()
+                .is_some_and(|c| c.starts_with(ws_root_canon) || c.starts_with(workdir_canon))
+                || entry.starts_with(ws_root_canon)
+                || entry.starts_with(workdir_canon);
+            if entry_in_ws {
+                // Legitimate `lake env` prepends `<pkg>/.lake/build/lib` to `LD_LIBRARY_PATH` /
+                // `DYLD_LIBRARY_PATH`; strip workspace-controlled native lib dirs so `lean` and
+                // `leanchecker` never dynamically load untrusted workspace shared libraries.
+                continue;
+            }
+        }
+        let Some(canon) = is_trusted_lean_search_dir(
+            &entry,
+            ws_root_canon,
+            workdir_canon,
+            allowed_roots,
+            allow_workspace,
+        ) else {
             bail!(
-                "refusing untrusted directory `{}` in Lake-probed search path (outside workspace, Lean toolchain, Lake cache, and Nix store)",
+                "refusing untrusted directory `{}` in Lake-probed search path (outside allowed Lean toolchain, Lake cache, and system roots)",
                 entry.display()
             );
         };
@@ -1649,11 +1768,45 @@ fn validate_probed_search_path(
         }
         kept.push(canon);
     }
+    if kept.is_empty() {
+        return Ok(None);
+    }
     let joined = std::env::join_paths(kept).context("join validated search path")?;
-    Ok(joined.to_string_lossy().into_owned())
+    Ok(Some(joined.to_string_lossy().into_owned()))
 }
 
-fn collect_trusted_lean_sysroots(resolved_bin: &str, probed_path: Option<&str>) -> Vec<PathBuf> {
+fn is_overbroad_lean_sysroot_prefix(prefix: &Path) -> bool {
+    let home_canon = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .map(|h| h.canonicalize().unwrap_or(h));
+    let cfg_canon = crate::fsutil::autocrank_config_root().map(|c| c.canonicalize().unwrap_or(c));
+    if crate::sandbox::is_forbidden_extra_mount(
+        prefix,
+        home_canon.as_deref(),
+        cfg_canon.as_deref(),
+        &[],
+        None,
+        false,
+    ) {
+        return true;
+    }
+    if matches!(prefix.to_str(), Some("/opt" | "/var" | "/usr/local")) {
+        return true;
+    }
+    if let Some(ref h) = home_canon
+        && (prefix == h.join(".local") || prefix == h.join("bin"))
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_trusted_lean_sysroots(
+    resolved_bin: &str,
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let caches = crate::sandbox::collect_lean_toolchain_dirs(&[]);
     if let Some(elan) = caches.elan_home {
@@ -1664,8 +1817,10 @@ fn collect_trusted_lean_sysroots(resolved_bin: &str, probed_path: Option<&str>) 
     }
     let mut push_bin_prefix = |bin_path: &Path| {
         if let Ok(c) = bin_path.canonicalize()
+            && !c.starts_with(ws_root_canon)
+            && !c.starts_with(workdir_canon)
             && let Some(prefix) = c.parent().and_then(Path::parent)
-            && prefix != Path::new("/")
+            && !is_overbroad_lean_sysroot_prefix(prefix)
             && !roots.contains(&prefix.to_path_buf())
         {
             roots.push(prefix.to_path_buf());
@@ -1674,16 +1829,63 @@ fn collect_trusted_lean_sysroots(resolved_bin: &str, probed_path: Option<&str>) 
     if resolved_bin.contains('/') || resolved_bin.contains('\\') {
         push_bin_prefix(Path::new(resolved_bin));
     }
-    if let Some(pp) = probed_path {
-        for dir in std::env::split_paths(pp) {
+    if let Some(host_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&host_path) {
             let cand = dir.join("lean");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 push_bin_prefix(&cand);
                 break;
             }
         }
     }
     roots
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_trusted_probed_tool_dir(
+    dir: &Path,
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+    allowed_roots: &[PathBuf],
+    host_path_dirs: &[PathBuf],
+) -> bool {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(canon) = dir.canonicalize() else {
+        return false;
+    };
+    // Never resolve `lean` or `leanchecker` from inside the untrusted workspace or workdir
+    // (defeats `.lake/build/bin/lean` and `binDir = "../../fakebin"` hijacks!).
+    if canon.starts_with(ws_root_canon) || canon.starts_with(workdir_canon) {
+        return false;
+    }
+    canon.starts_with(Path::new("/nix/store"))
+        || canon.starts_with(Path::new("/usr"))
+        || canon.starts_with(Path::new("/opt/homebrew"))
+        || allowed_roots.iter().any(|r| canon.starts_with(r))
+        || host_path_dirs.contains(&canon)
 }
 
 /// Run a dedicated stdin-free `<lake> env env` probe so `autocrankInspect` and `leanchecker`
@@ -1749,36 +1951,40 @@ async fn probe_lake_env(
             _ => {}
         }
     }
-    let allowed_roots = collect_trusted_lean_sysroots(lake_bin, probed_path.as_deref());
+    let allowed_roots =
+        collect_trusted_lean_sysroots(lake_bin, step.ws_root_canon, step.workdir_canon);
     let mut extra_ro_dirs = Vec::new();
     let lean_path = match lean_path_raw {
-        Some(raw) => Some(validate_probed_search_path(
+        Some(raw) => validate_probed_search_path(
             &raw,
             step.ws_root_canon,
             step.workdir_canon,
             &allowed_roots,
             &mut extra_ro_dirs,
-        )?),
+            true,
+        )?,
         None => None,
     };
     let ld_library_path = match ld_raw {
-        Some(raw) => Some(validate_probed_search_path(
+        Some(raw) => validate_probed_search_path(
             &raw,
             step.ws_root_canon,
             step.workdir_canon,
             &allowed_roots,
             &mut extra_ro_dirs,
-        )?),
+            false,
+        )?,
         None => None,
     };
     let dyld_library_path = match dyld_raw {
-        Some(raw) => Some(validate_probed_search_path(
+        Some(raw) => validate_probed_search_path(
             &raw,
             step.ws_root_canon,
             step.workdir_canon,
             &allowed_roots,
             &mut extra_ro_dirs,
-        )?),
+            false,
+        )?,
         None => None,
     };
     Ok(Ok(ProbedLakeEnv {
@@ -1795,41 +2001,87 @@ fn resolve_tool_from_probed_env(
     lake_bin: &str,
     probed: &ProbedLakeEnv,
     ws_root_canon: &Path,
+    workdir_canon: &Path,
 ) -> (String, Option<PathBuf>) {
     if !tool_name.contains('/') && !tool_name.contains('\\') {
-        if let Some(ref pp) = probed.probed_path {
-            for dir in std::env::split_paths(pp) {
-                let cand = dir.join(tool_name);
-                if cand.is_file() {
-                    let canon = cand.canonicalize().unwrap_or(cand);
-                    let extra_ro = (!canon.starts_with(ws_root_canon)).then(|| canon.clone());
-                    return (canon.to_string_lossy().into_owned(), extra_ro);
-                }
-            }
-        }
+        // Explicit user-approved custom Lake path (contains `/` or `\`): check its sibling dir
+        // first without dereferencing symlinks so multi-call shims preserve `argv[0]`.
         if (lake_bin.contains('/') || lake_bin.contains('\\'))
             && let Some(parent) = Path::new(lake_bin).parent()
         {
             let sib = parent.join(tool_name);
-            if sib.is_file() {
-                let canon = sib.canonicalize().unwrap_or(sib);
-                let extra_ro = (!canon.starts_with(ws_root_canon)).then(|| canon.clone());
-                return (canon.to_string_lossy().into_owned(), extra_ro);
+            if is_executable_file(&sib) {
+                let extra_ro = (!sib.starts_with(ws_root_canon)
+                    && sib
+                        .symlink_metadata()
+                        .is_ok_and(|m| !m.file_type().is_symlink()))
+                .then(|| sib.clone());
+                return (sib.to_string_lossy().into_owned(), extra_ro);
+            }
+        }
+        // For bare allowlisted `lake`, ONLY accept `probed_path` entries strictly outside the
+        // workspace/workdir and inside trusted toolchain/system/host-PATH roots, preserving
+        // symlink `argv[0]` for multi-call `elan` proxies.
+        if let Some(ref pp) = probed.probed_path {
+            let allowed_roots =
+                collect_trusted_lean_sysroots(lake_bin, ws_root_canon, workdir_canon);
+            let host_path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|p| {
+                    std::env::split_paths(&p)
+                        .filter_map(|d| d.canonicalize().ok())
+                        .filter(|d| !d.starts_with(ws_root_canon) && !d.starts_with(workdir_canon))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for dir in std::env::split_paths(pp) {
+                if !is_trusted_probed_tool_dir(
+                    &dir,
+                    ws_root_canon,
+                    workdir_canon,
+                    &allowed_roots,
+                    &host_path_dirs,
+                ) {
+                    continue;
+                }
+                let cand = dir.join(tool_name);
+                if is_executable_file(&cand) {
+                    let extra_ro = (!cand.starts_with(ws_root_canon)
+                        && cand
+                            .symlink_metadata()
+                            .is_ok_and(|m| !m.file_type().is_symlink()))
+                    .then(|| cand.clone());
+                    return (cand.to_string_lossy().into_owned(), extra_ro);
+                }
             }
         }
     }
     (tool_name.to_string(), None)
 }
 
+struct DecoupledLeanResolveCtx<'a> {
+    ws_root_canon: &'a Path,
+    workdir_canon: &'a Path,
+    resolved_bin: &'a str,
+    args: &'a [String],
+    lake_env_split: Option<&'a LakeEnvSplit<'a>>,
+    probed_env: Option<&'a ProbedLakeEnv>,
+    compiled_extra_search: Option<&'a Path>,
+    runner_extra_ro: &'a [PathBuf],
+}
+
 fn resolve_decoupled_lean_invocation(
-    ws_root_canon: &Path,
-    resolved_bin: &str,
-    args: &[String],
-    lake_env_split: Option<&LakeEnvSplit<'_>>,
-    probed_env: Option<&ProbedLakeEnv>,
-    compiled_extra_search: Option<&Path>,
-    runner_extra_ro: &[PathBuf],
+    ctx: &DecoupledLeanResolveCtx<'_>,
 ) -> (String, Vec<String>, Vec<PathBuf>) {
+    let DecoupledLeanResolveCtx {
+        ws_root_canon,
+        workdir_canon,
+        resolved_bin,
+        args,
+        lake_env_split,
+        probed_env,
+        compiled_extra_search,
+        runner_extra_ro,
+    } = *ctx;
     let mut extra_ro: Vec<PathBuf> = compiled_extra_search
         .map(Path::to_path_buf)
         .into_iter()
@@ -1858,8 +2110,13 @@ fn resolve_decoupled_lean_invocation(
                 a.extend(lean_tail_rest);
                 (wb.to_string(), a)
             } else {
-                let (resolved_lean, lean_ro) =
-                    resolve_tool_from_probed_env(lean_tool, split.lake_bin, probed, ws_root_canon);
+                let (resolved_lean, lean_ro) = resolve_tool_from_probed_env(
+                    lean_tool,
+                    split.lake_bin,
+                    probed,
+                    ws_root_canon,
+                    workdir_canon,
+                );
                 if let Some(p) = lean_ro
                     && !extra_ro.contains(&p)
                 {
@@ -2163,7 +2420,7 @@ async fn compile_lean_target_olean(
                 input.ws_root_canon,
                 input.workdir_canon,
                 None,
-            ),
+            )?,
             _standalone_olean_tmp: None,
         }));
     }
@@ -2183,15 +2440,17 @@ async fn compile_lean_target_olean(
         .unwrap_or(input.workdir_canon)
         .to_path_buf();
     let mut compile_rw = vec![olean_dir_canon.clone()];
-    let (compile_bin, mut compile_args, compile_extra_ro) = resolve_decoupled_lean_invocation(
-        input.ws_root_canon,
-        input.bin,
-        input.args,
-        input.lake_env_split,
-        input.probed_env,
-        None,
-        input.extra_ro,
-    );
+    let (compile_bin, mut compile_args, compile_extra_ro) =
+        resolve_decoupled_lean_invocation(&DecoupledLeanResolveCtx {
+            ws_root_canon: input.ws_root_canon,
+            workdir_canon: input.workdir_canon,
+            resolved_bin: input.bin,
+            args: input.args,
+            lake_env_split: input.lake_env_split,
+            probed_env: input.probed_env,
+            compiled_extra_search: None,
+            runner_extra_ro: input.extra_ro,
+        });
     if input.lake_prefix.is_some()
         && input.probed_env.is_none()
         && input.workdir_canon.join("lakefile.lean").is_file()
@@ -2259,7 +2518,7 @@ async fn compile_lean_target_olean(
             input.ws_root_canon,
             input.workdir_canon,
             Some(&olean_dir_canon),
-        ),
+        )?,
         _standalone_olean_tmp: Some(olean_tmp),
     }))
 }
@@ -2324,6 +2583,7 @@ async fn run_lean_fresh_checker(input: LeanFreshCheckerInput<'_>) -> Result<Lean
             split.lake_bin,
             probed,
             input.ws_root_canon,
+            input.workdir_canon,
         );
         if let Some(p) = lc_ro
             && !extra_ro.contains(&p)
@@ -2631,15 +2891,17 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         &sig_sentinel,
         &ax_sentinel,
     );
-    let (inspect_bin, mut inspect_args, inspect_extra_ro) = resolve_decoupled_lean_invocation(
-        &ws_root_canon,
-        &resolved_bin,
-        args,
-        lake_env_split.as_ref(),
-        probed_env.as_ref(),
-        compiled.extra_search_dir.as_deref(),
-        &runner_extra_ro,
-    );
+    let (inspect_bin, mut inspect_args, inspect_extra_ro) =
+        resolve_decoupled_lean_invocation(&DecoupledLeanResolveCtx {
+            ws_root_canon: &ws_root_canon,
+            workdir_canon: &workdir_canon,
+            resolved_bin: &resolved_bin,
+            args,
+            lake_env_split: lake_env_split.as_ref(),
+            probed_env: probed_env.as_ref(),
+            compiled_extra_search: compiled.extra_search_dir.as_deref(),
+            runner_extra_ro: &runner_extra_ro,
+        });
     inspect_args.push("--stdin".into());
     let inspect_step = LeanSandboxStepCtx {
         ws_root: &ws.root,
@@ -6367,7 +6629,7 @@ Formalized in Lean.
             "name = \"mid\"\n[[require]]\nname = \"base\"\npath = \"../base\"\n",
         )
         .unwrap();
-        let prefixes = collect_local_olean_prefixes(&pkg_root, &main_pkg, None);
+        let prefixes = collect_local_olean_prefixes(&pkg_root, &main_pkg, None).unwrap();
         assert!(
             prefixes
                 .iter()
@@ -6805,7 +7067,7 @@ Formalized in Lean.
         std::fs::write(pkg.join("lakefile.toml"), "name = \"p\"\n").unwrap();
         let rw = collect_validated_lake_rw_dirs(&ws, &pkg).unwrap();
         assert_eq!(rw, vec![pkg.join(".lake/build")]);
-        let prefixes = collect_local_olean_prefixes(&ws, &pkg, None);
+        let prefixes = collect_local_olean_prefixes(&ws, &pkg, None).unwrap();
         assert_eq!(prefixes, vec![pkg.join(".lake/build")]);
 
         // Custom buildDir is mounted RW AND included in local_olean_prefixes for kernel replay.
@@ -6816,7 +7078,7 @@ Formalized in Lean.
         .unwrap();
         let rw_custom = collect_validated_lake_rw_dirs(&ws, &pkg).unwrap();
         assert_eq!(rw_custom, vec![pkg.join(".lake/out")]);
-        let prefixes_custom = collect_local_olean_prefixes(&ws, &pkg, None);
+        let prefixes_custom = collect_local_olean_prefixes(&ws, &pkg, None).unwrap();
         assert_eq!(prefixes_custom, vec![pkg.join(".lake/out")]);
 
         // buildDir outside `.lake/<subdir>` (e.g. `.git`, `.evidence`, `cards`), or overlapping
@@ -6852,7 +7114,7 @@ Formalized in Lean.
         assert!(rw_lean.contains(&pkg.join(".lake/custom")));
         assert!(rw_lean.contains(&pkg.join(".lake/config")));
         assert_eq!(
-            collect_local_olean_prefixes(&ws, &pkg, None),
+            collect_local_olean_prefixes(&ws, &pkg, None).unwrap(),
             vec![pkg.join(".lake/custom")]
         );
         std::fs::write(
@@ -6999,6 +7261,7 @@ Formalized in Lean.
                 &formal,
                 &[],
                 &mut extra_ro,
+                true,
             )
             .is_err(),
             "untrusted LEAN_PATH outside workspace must be rejected"
@@ -7011,8 +7274,103 @@ Formalized in Lean.
                 &formal,
                 &[],
                 &mut extra_ro,
+                true,
             )
             .is_ok()
+        );
+        // Probed LD_LIBRARY_PATH strips workspace-controlled `.lake/build/lib` directories.
+        let ws_native = formal.join(".lake/build/lib");
+        std::fs::create_dir_all(&ws_native).unwrap();
+        assert_eq!(
+            validate_probed_search_path(
+                &ws_native.to_string_lossy(),
+                root,
+                &formal,
+                &[],
+                &mut extra_ro,
+                false,
+            )
+            .unwrap(),
+            None,
+            "workspace `.lake/build/lib` must be stripped from probed LD_LIBRARY_PATH"
+        );
+        assert!(is_overbroad_lean_sysroot_prefix(Path::new("/tmp")));
+        if let Some(h) = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            let hc = h.canonicalize().unwrap_or(h);
+            assert!(is_overbroad_lean_sysroot_prefix(&hc));
+            assert!(is_overbroad_lean_sysroot_prefix(&hc.join(".local")));
+        }
+
+        // 4. `lakefile.toml` rejects untrusted `packagesDir`, `binDir`, `nativeLibDir`, and `leanLibDir` overrides.
+        for bad_toml in [
+            "name = \"p\"\nbinDir = \"../../fakebin\"\n",
+            "name = \"p\"\npackagesDir = \"../../evilpkgs\"\n",
+            "name = \"p\"\nnativeLibDir = \"../../evil\"\n",
+            "name = \"p\"\nleanLibDir = \"/tmp/evil\"\n",
+        ] {
+            std::fs::write(&lf_toml, bad_toml).unwrap();
+            assert!(
+                check_lakefile_toml_security(&lf_toml, false).is_some(),
+                "expected lakefile.toml `{bad_toml}` to be rejected"
+            );
+        }
+
+        // 5. Untrusted workspace `.lake/build/bin/lean` in probed `PATH` is never resolved as `lean`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let evil_bin = formal.join(".lake/build/bin");
+            std::fs::create_dir_all(&evil_bin).unwrap();
+            let fake_lean = evil_bin.join("lean");
+            std::fs::write(&fake_lean, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&fake_lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let probed = ProbedLakeEnv {
+                lean_path: None,
+                probed_path: Some(evil_bin.to_string_lossy().into_owned()),
+                ld_library_path: None,
+                dyld_library_path: None,
+                extra_ro_dirs: Vec::new(),
+            };
+            assert_eq!(
+                resolve_tool_from_probed_env("lean", "lake", &probed, root, &formal),
+                ("lean".to_string(), None),
+                "workspace-controlled `.lake/build/bin/lean` must not be resolved from probed PATH"
+            );
+        }
+
+        // 6. Local Lake package graph exceeding 64 packages fails closed in strict scan and marks closure truncated.
+        let cap_dir = tempfile::tempdir().unwrap();
+        let cap_root = cap_dir.path().canonicalize().unwrap();
+        let cap_main = cap_root.join("threads/t1/formal");
+        std::fs::create_dir_all(&cap_main).unwrap();
+        let mut reqs = String::from("name = \"main\"\n");
+        for i in 0..66 {
+            let p = cap_root.join(format!("pkgs/p{i}"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("lakefile.toml"), format!("name = \"p{i}\"\n")).unwrap();
+            reqs.push_str(&format!(
+                "[[require]]\nname = \"p{i}\"\npath = \"../../../pkgs/p{i}\"\n"
+            ));
+        }
+        std::fs::write(cap_main.join("lakefile.toml"), &reqs).unwrap();
+        let lean_file = cap_main.join("Main.lean");
+        std::fs::write(&lean_file, "theorem t : True := trivial\n").unwrap();
+        assert!(
+            crate::lean::collect_local_lake_project_dirs_strict(&cap_root, &cap_main).is_err(),
+            "66 local Lake packages must fail closed at the 64-package cap"
+        );
+        let closure = crate::lean::resolve_local_lean_imports(
+            &cap_root,
+            &cap_root.join("threads/t1"),
+            &lean_file,
+            None,
+        );
+        assert!(
+            closure.truncated,
+            "LeanImportClosure must propagate local Lake package truncation"
         );
     }
 }

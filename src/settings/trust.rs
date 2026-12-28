@@ -232,7 +232,9 @@ fn discover_lakefiles_under_roots(
         if !seed_canon.is_dir() || !seed_canon.starts_with(ws_root_canon) {
             continue;
         }
-        for pkg_dir in crate::lean::collect_local_lake_project_dirs(ws_root_canon, &seed_canon) {
+        for pkg_dir in
+            crate::lean::collect_local_lake_project_dirs_strict(ws_root_canon, &seed_canon)?
+        {
             if !visited_dirs.insert(pkg_dir.clone()) {
                 continue;
             }

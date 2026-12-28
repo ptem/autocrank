@@ -536,6 +536,20 @@ pub struct ExtractThreadOptions<'a> {
 /// Extract a subset of cards (and optionally their in-thread prerequisites) into a brand-new thread,
 /// optionally marking the requested cards as `exports` and settling the new foundation thread.
 pub fn extract_thread(root: &Path, opts: ExtractThreadOptions<'_>) -> Result<MoveCardsOutcome> {
+    let _locks = (!opts.dry_run)
+        .then(|| {
+            acquire_domain_locks(
+                root,
+                &[
+                    LockDomain::Cards,
+                    LockDomain::Evidence,
+                    LockDomain::Conventions,
+                    LockDomain::Manuscript,
+                    LockDomain::LibraryIndex,
+                ],
+            )
+        })
+        .transpose()?;
     let ws = Workspace::load(root)?;
     if ws.threads.contains_key(opts.new_slug) {
         bail!(
@@ -588,16 +602,6 @@ pub fn extract_thread(root: &Path, opts: ExtractThreadOptions<'_>) -> Result<Mov
         });
     }
 
-    let _locks = acquire_domain_locks(
-        root,
-        &[
-            LockDomain::Cards,
-            LockDomain::Evidence,
-            LockDomain::Conventions,
-            LockDomain::Manuscript,
-            LockDomain::LibraryIndex,
-        ],
-    )?;
     let resolved_title = opts
         .title
         .map(str::to_string)
@@ -629,17 +633,97 @@ pub fn extract_thread(root: &Path, opts: ExtractThreadOptions<'_>) -> Result<Mov
         }
     }
     cfg.exports = exp_set.into_iter().collect();
+
+    if opts.settle {
+        stage_extracted_thread_settle_in_tx(
+            root,
+            &ws_after,
+            &eval_after,
+            opts.new_slug,
+            resolved_mode,
+            opts.allow_unrefereed,
+            &mut tx,
+        )?;
+        cfg.status = ThreadStatus::Settled;
+    }
+
     write_thread_config_in_tx(root, opts.new_slug, &cfg, &mut tx)?;
     if let Some(td_mut) = ws_after.threads.get_mut(opts.new_slug) {
         td_mut.config = cfg;
     }
 
     tx.commit();
-    if opts.settle {
-        settle_thread_with_ws(&ws_after, &eval_after, opts.new_slug, opts.allow_unrefereed)?;
-    }
-
     Ok(outcome)
+}
+
+fn stage_extracted_thread_settle_in_tx(
+    root: &Path,
+    ws_after: &Workspace,
+    eval_after: &WorkspaceEvaluation,
+    new_slug: &str,
+    resolved_mode: VerificationMode,
+    allow_unrefereed: bool,
+    tx: &mut FsTransaction,
+) -> Result<()> {
+    let td = ws_after
+        .threads
+        .get(new_slug)
+        .ok_or_else(|| anyhow!("unknown extracted thread `{new_slug}`"))?;
+    let te = &eval_after.threads[new_slug];
+    let (blockers, unrefereed, lock_targets) =
+        check_settle_eligibility(td, te, None, resolved_mode);
+    if !blockers.is_empty() {
+        bail!(
+            "cannot settle extracted thread `{new_slug}` with open blockers:\n  - {}",
+            blockers.join("\n  - ")
+        );
+    }
+    if !unrefereed.is_empty() && !allow_unrefereed {
+        bail!(
+            "cannot settle extracted thread `{new_slug}` with {} unrefereed/pending claim(s) (pass `--allow-unrefereed` to settle anyway):\n  - {}",
+            unrefereed.len(),
+            unrefereed.join("\n  - ")
+        );
+    }
+    let to_lock: Vec<&String> = lock_targets
+        .iter()
+        .filter(|cid| {
+            !te.states[*cid].statement_locked
+                || td
+                    .evidence
+                    .get(*cid)
+                    .and_then(|e| e.locked_interface_hash.as_ref())
+                    .is_none()
+        })
+        .collect();
+    if to_lock.is_empty() {
+        return Ok(());
+    }
+    let git_clean = git_clean_thread_cards_at_head(root, new_slug);
+    let ev_dir = crate::fsutil::verify_anchored_dir_chain(root, &format!(".evidence/{new_slug}"))?;
+    for cid in to_lock {
+        let Some(doc) = td.claims.get(cid) else {
+            continue;
+        };
+        let mut ev = td.evidence.get(cid).cloned().unwrap_or_default();
+        let sha = git_clean
+            .as_ref()
+            .and_then(|(h, clean)| clean.contains(cid).then(|| h.clone()));
+        let iface = te.states[cid].interface_hash.clone();
+        let (changed, _) = crate::workspace::apply_card_statement_lock_to_evidence(
+            &mut ev,
+            doc,
+            false,
+            Some(iface),
+            || sha,
+        );
+        if changed {
+            let mut body = serde_json::to_string_pretty(&ev)?;
+            body.push('\n');
+            tx.overwrite(&ev_dir.join(format!("{cid}.json")), body.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -824,6 +908,20 @@ pub fn merge_thread(
     delete_src: bool,
     dry_run: bool,
 ) -> Result<MergeThreadOutcome> {
+    let _locks = (!dry_run)
+        .then(|| {
+            acquire_domain_locks(
+                root,
+                &[
+                    LockDomain::Cards,
+                    LockDomain::Evidence,
+                    LockDomain::Conventions,
+                    LockDomain::Manuscript,
+                    LockDomain::LibraryIndex,
+                ],
+            )
+        })
+        .transpose()?;
     let ws = Workspace::load(root)?;
     let src_td = ws
         .threads
@@ -936,16 +1034,6 @@ pub fn merge_thread(
         });
     }
 
-    let _locks = acquire_domain_locks(
-        root,
-        &[
-            LockDomain::Cards,
-            LockDomain::Evidence,
-            LockDomain::Conventions,
-            LockDomain::Manuscript,
-            LockDomain::LibraryIndex,
-        ],
-    )?;
     let mut tx = FsTransaction::new(root);
     let (move_outcome, ws_post_opt) = match plan_opt {
         Some(plan) => {

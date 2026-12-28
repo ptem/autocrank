@@ -235,9 +235,11 @@ pub(super) async fn detect_card_ev_renames(
         }
         let mut matched_old: BTreeSet<String> = BTreeSet::new();
         let mut matched_new: BTreeSet<String> = BTreeSet::new();
+        let mut side_reader = crate::git::GitBatchReader::new(root);
         // Priority 1: exact `R100` receipt moves beat fuzzy `R<100` card markdown similarity
         // (preventing boilerplate overlap during chained moves from swapping card receipts).
         for (old_ev, new_ev) in side_from_ev_r100 {
+            let old_ev_reused = side_reader.read_repo_blob_utf8(side_ref, &old_ev).is_some();
             matched_old.insert(old_ev.clone());
             matched_new.insert(new_ev.clone());
             by_old
@@ -247,13 +249,14 @@ pub(super) async fn detect_card_ev_renames(
                     old_ev,
                     new_ev,
                     ours_renamed,
-                    old_ev_reused: false,
+                    old_ev_reused,
                 });
         }
         // Priority 2: card markdown renames whose source and destination do not collide with
         // an exact `R100` receipt move.
         for (old_ev, new_ev) in side_from_cards {
             if !matched_old.contains(&old_ev) && !matched_new.contains(&new_ev) {
+                let old_ev_reused = side_reader.read_repo_blob_utf8(side_ref, &old_ev).is_some();
                 matched_old.insert(old_ev.clone());
                 matched_new.insert(new_ev.clone());
                 by_old
@@ -263,7 +266,7 @@ pub(super) async fn detect_card_ev_renames(
                         old_ev,
                         new_ev,
                         ours_renamed,
-                        old_ev_reused: false,
+                        old_ev_reused,
                     });
             }
         }
@@ -459,6 +462,8 @@ enum EvidenceReadSpec {
         old_ev: String,
         new_ev: String,
     },
+    /// Both sides moved `old_ev -> new_ev` and at least one side reused `old_ev` for a new card.
+    ReusedPathNoBase(String),
     /// Old path reused by a brand-new card on the renaming side while the moved card's receipt
     /// is merged at `new_ev`: keep the reusing side's receipt iff the peer only touched the moved
     /// card's receipt; conflict if both sides created unrelated receipts at `path`.
@@ -556,16 +561,13 @@ fn plan_evidence_work(
             );
             if any_reused {
                 // Both sides moved `path -> new_ev`, and at least one side reused `path` for a
-                // fresh card: fall through to a normal 3-way merge on `path` (no old receipt
-                // contamination since both sides have their own `path` or deleted it).
+                // fresh card: merge `ours:path` vs `theirs:path` with `base = None` so the moved
+                // card's `merge_base` receipt never contaminates or triggers false delete-vs-modify
+                // conflicts on the new card at `path`.
                 reused_old_work.push(PlannedEvidenceItem {
                     path: path.clone(),
                     kind: StructuredFileKind::CardEvidenceJson,
-                    spec: stage_oids
-                        .get(path)
-                        .cloned()
-                        .map(EvidenceReadSpec::StageOids)
-                        .unwrap_or_else(|| EvidenceReadSpec::Path(path.clone())),
+                    spec: EvidenceReadSpec::ReusedPathNoBase(path.clone()),
                     rm_old_on_clean: None,
                 });
             }
@@ -761,6 +763,11 @@ fn read_planned_evidence_blobs(
                 reader.read_repo_blob_utf8("HEAD", &new_ev),
                 reader.read_repo_blob_utf8(target_ref, &new_ev),
             ),
+            EvidenceReadSpec::ReusedPathNoBase(p) => {
+                let o = reader.read_repo_blob_utf8("HEAD", &p);
+                let t = reader.read_repo_blob_utf8(target_ref, &p);
+                (None, o, t)
+            }
             EvidenceReadSpec::KeepReusedOld { path: p, .. } | EvidenceReadSpec::Path(p) => {
                 let b = mb_opt.and_then(|mb| reader.read_repo_blob_utf8(mb, &p));
                 let o = reader.read_repo_blob_utf8("HEAD", &p);

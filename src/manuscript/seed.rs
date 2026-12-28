@@ -82,6 +82,8 @@ pub fn create_manuscript_with_options(
     opts: CreateManuscriptOptions,
 ) -> Result<PathBuf> {
     validate_manuscript_slug(&opts.slug)?;
+    let _ms_lock =
+        crate::fsutil::acquire_domain_lock(&ws.root, crate::fsutil::LockDomain::Manuscript)?;
     let dir = manuscript_dir(&ws.root, &opts.slug)?;
     if dir.join("paper.toml").exists() {
         bail!("manuscript `{}` already exists", opts.slug);

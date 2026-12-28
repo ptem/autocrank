@@ -1785,6 +1785,8 @@ pub fn upsert_convention_entry(
     key: &str,
     input: ConventionEntryInput<'_>,
 ) -> Result<()> {
+    let _conv_lock =
+        crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
     validate_convention_upsert(root, thread, key, input.clone())?;
     let path = match thread {
         Some(t) => root.join("threads").join(t).join("conventions.toml"),
@@ -1979,6 +1981,8 @@ pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<RemoveC
     if !is_valid_slug(thread) || !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
+    let _conv_lock =
+        crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
     card_edit::check_thread_not_settled(root, thread)
         .map_err(card_edit::CardEditError::into_anyhow)?;
     let tdir = root.join("threads").join(thread);
@@ -2017,10 +2021,75 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     if !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid convention key `{key}`");
     }
+    let _conv_lock =
+        crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
     let ws = Workspace::load(root)?;
     let reverted_override = check_convention_unused(&ws, None, key)?;
     remove_from_convention_file(root, &root.join("conventions.toml"), key)?;
     Ok(RemoveConventionOutcome { reverted_override })
+}
+
+/// Apply a statement lock/unlock transition to `ev` in memory without touching disk.
+/// Returns `(changed, resulting_locked_statement_hash)`.
+pub(crate) fn apply_card_statement_lock_to_evidence(
+    ev: &mut EvidenceFile,
+    doc: &ClaimDoc,
+    unlock: bool,
+    interface_hash: Option<String>,
+    resolve_git_sha: impl FnOnce() -> Option<String>,
+) -> (bool, Option<String>) {
+    let cur_sh =
+        crate::model::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
+    if unlock {
+        let old_sh = ev.locked_statement_hash.take();
+        let old_ih = ev.locked_interface_hash.take();
+        if old_sh.is_none() && old_ih.is_none() {
+            return (false, None);
+        }
+        let git_sha = resolve_git_sha();
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: old_sh,
+            to_statement_hash: cur_sh,
+            recorded_at: Utc::now(),
+            action: StatementAction::Unlock,
+            reason: None,
+            fidelity: None,
+            git_sha,
+        });
+        (true, None)
+    } else {
+        let sh_same = ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str());
+        let ih_same = ev.locked_interface_hash == interface_hash;
+        if sh_same && ih_same {
+            return (false, Some(cur_sh));
+        }
+        // Pure v1 -> v2 lock backfill on an untouched locked statement: populate
+        // `locked_interface_hash` without appending a spurious `StatementAction::Relock`
+        // revision in `autocrank audit`.
+        if sh_same && ev.locked_interface_hash.is_none() && interface_hash.is_some() {
+            ev.locked_interface_hash = interface_hash;
+            return (true, Some(cur_sh));
+        }
+        let had_any_lock = ev.locked_statement_hash.is_some() || ev.locked_interface_hash.is_some();
+        let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
+        ev.locked_interface_hash = interface_hash;
+        let action = if had_any_lock {
+            StatementAction::Relock
+        } else {
+            StatementAction::Lock
+        };
+        let git_sha = resolve_git_sha();
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: old_sh,
+            to_statement_hash: cur_sh.clone(),
+            recorded_at: Utc::now(),
+            action,
+            reason: None,
+            fidelity: None,
+            git_sha,
+        });
+        (true, Some(cur_sh))
+    }
 }
 
 /// Lock or unlock a card's canonical statement hash (and optional semantic interface hash)
@@ -2042,65 +2111,19 @@ pub fn lock_card_statement_with_interface(
         .claims
         .get(card_id)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card_id}`"))?;
-    let cur_sh =
-        crate::model::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
     let card_rel = format!("threads/{thread}/cards/{card_id}.md");
     let resolve_git_sha = || match &precomputed_git_sha {
         Some(opt) => opt.clone(),
         None => git_head_if_file_clean(&ws.root, &card_rel),
     };
     ws.update_evidence_strict_if_changed(thread, card_id, |ev| {
-        if unlock {
-            let old_sh = ev.locked_statement_hash.take();
-            let old_ih = ev.locked_interface_hash.take();
-            if old_sh.is_none() && old_ih.is_none() {
-                return Ok((false, None));
-            }
-            let git_sha = resolve_git_sha();
-            ev.append_statement_history(StatementHistoryEntry {
-                from_statement_hash: old_sh,
-                to_statement_hash: cur_sh,
-                recorded_at: Utc::now(),
-                action: StatementAction::Unlock,
-                reason: None,
-                fidelity: None,
-                git_sha,
-            });
-            Ok((true, None))
-        } else {
-            let sh_same = ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str());
-            let ih_same = ev.locked_interface_hash == interface_hash;
-            if sh_same && ih_same {
-                return Ok((false, Some(cur_sh)));
-            }
-            // Pure v1 -> v2 lock backfill on an untouched locked statement: populate
-            // `locked_interface_hash` without appending a spurious `StatementAction::Relock`
-            // revision in `autocrank audit`.
-            if sh_same && ev.locked_interface_hash.is_none() && interface_hash.is_some() {
-                ev.locked_interface_hash = interface_hash.clone();
-                return Ok((true, Some(cur_sh)));
-            }
-            let had_any_lock =
-                ev.locked_statement_hash.is_some() || ev.locked_interface_hash.is_some();
-            let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
-            ev.locked_interface_hash = interface_hash.clone();
-            let action = if had_any_lock {
-                StatementAction::Relock
-            } else {
-                StatementAction::Lock
-            };
-            let git_sha = resolve_git_sha();
-            ev.append_statement_history(StatementHistoryEntry {
-                from_statement_hash: old_sh,
-                to_statement_hash: cur_sh.clone(),
-                recorded_at: Utc::now(),
-                action,
-                reason: None,
-                fidelity: None,
-                git_sha,
-            });
-            Ok((true, Some(cur_sh)))
-        }
+        Ok(apply_card_statement_lock_to_evidence(
+            ev,
+            doc,
+            unlock,
+            interface_hash.clone(),
+            resolve_git_sha,
+        ))
     })
 }
 

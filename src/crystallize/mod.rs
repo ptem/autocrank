@@ -353,7 +353,10 @@ pub fn apply_plan(
     plan: &CrystallizePlan,
     opts: CrystallizeOpts,
 ) -> Result<CrystallizeReceipt> {
-    let sim = simulate_plan(ws, plan, opts)?;
+    let _cards_lock =
+        crate::fsutil::acquire_domain_lock(&ws.root, crate::fsutil::LockDomain::Cards)?;
+    let ws_fresh = Workspace::load(&ws.root)?;
+    let sim = simulate_plan(&ws_fresh, plan, opts)?;
     if sim.preview.has_blockers() {
         let mut msgs = Vec::new();
         msgs.extend(sim.preview.stale_preconditions.clone());
@@ -366,9 +369,7 @@ pub fn apply_plan(
         bail!("crystallize blocked: {}", msgs.join("; "));
     }
 
-    let _cards_lock =
-        crate::fsutil::acquire_domain_lock(&ws.root, crate::fsutil::LockDomain::Cards)?;
-    commit_writes_atomically(&ws.root, &sim.file_writes)?;
+    commit_writes_atomically(&ws_fresh.root, &sim.file_writes)?;
     Ok(CrystallizeReceipt {
         thread: plan.thread.clone(),
         trail_file: plan.trail_file.clone(),

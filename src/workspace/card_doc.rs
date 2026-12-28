@@ -490,6 +490,7 @@ pub fn set_card_kind(
     if !is_valid_slug(thread) || !is_valid_slug(card_id) {
         bail!("invalid thread or card slug");
     }
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)?;
     let path = root
         .join("threads")
         .join(thread)
@@ -606,6 +607,7 @@ pub fn set_claim_lifecycle(
     if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
         bail!("invalid thread or card slug");
     }
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)?;
     let path = root
         .join("threads")
         .join(thread)
@@ -629,6 +631,7 @@ pub fn set_claim_priority(
     if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
         bail!("invalid thread or card slug");
     }
+    let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)?;
     let path = root
         .join("threads")
         .join(thread)

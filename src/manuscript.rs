@@ -81,7 +81,7 @@ pub use slot_audit::{
     SlotFidelityRecord, SlotFidelityState, SlotFidelityVerdict, SlotProofAuditRecord,
     SlotProofState, SlotProofVerdict, compute_all_slot_fingerprints, evaluate_all_slot_audits,
     load_manuscript_slot_receipts, manuscript_slug_from_slot_receipt_path,
-    rekey_slot_receipts_file, resolve_slot_evidence_for_card, resolve_slot_id,
+    rekey_slot_receipts_file_in_tx, resolve_slot_evidence_for_card, resolve_slot_id,
 };
 pub use slot_audit_run::{
     ManualSlotRecordInput, SlotAuditExecOptions, SlotFidelityRunResult, SlotProofRunResult,

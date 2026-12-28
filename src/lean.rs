@@ -572,48 +572,102 @@ fn extract_lakefile_local_dep_paths_from_texts(
     rels
 }
 
+fn extract_lake_manifest_path_deps(pkg_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let manifest_p = pkg_dir.join("lake-manifest.json");
+    let Ok(raw) = fs::read_to_string(&manifest_p) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return out;
+    };
+    let Some(pkgs) = val.get("packages").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for pkg in pkgs {
+        if pkg.get("type").and_then(|v| v.as_str()) == Some("path")
+            && let Some(dir) = pkg
+                .get("dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
+        {
+            out.push(dir.to_string());
+        }
+    }
+    out
+}
+
 /// Transitively collect workspace-local Lake project roots reachable via `lakefile.toml`
-/// (`[[require]] path = "..."`) and `lakefile.lean` (`require ... from "..."`) within
-/// `ws_root_canon` using bounded 64-package BFS.
-pub(crate) fn collect_local_lake_project_dirs(
+/// (`[[require]] path = "..."`), `lakefile.lean` (`require ... from "..."`), and
+/// `lake-manifest.json` (`"type": "path"`) within `ws_root_canon` using bounded 64-package BFS.
+/// Returns `(roots, truncated)` so security-critical callers can fail closed when truncated.
+pub(crate) fn collect_local_lake_project_dirs_checked(
     ws_root_canon: &Path,
     workdir_canon: &Path,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, bool) {
     const MAX_LOCAL_LAKE_PKGS: usize = 64;
     let mut roots = vec![workdir_canon.to_path_buf()];
     let mut cursor = 0usize;
-    while cursor < roots.len() && roots.len() < MAX_LOCAL_LAKE_PKGS {
+    let mut truncated = false;
+    while cursor < roots.len() {
         let cur = roots[cursor].clone();
         cursor += 1;
         let toml_txt = fs::read_to_string(cur.join("lakefile.toml")).ok();
         let lean_txt = fs::read_to_string(cur.join("lakefile.lean")).ok();
-        for rel in
-            extract_lakefile_local_dep_paths_from_texts(toml_txt.as_deref(), lean_txt.as_deref())
-        {
-            if roots.len() >= MAX_LOCAL_LAKE_PKGS {
-                break;
-            }
+        let mut rels =
+            extract_lakefile_local_dep_paths_from_texts(toml_txt.as_deref(), lean_txt.as_deref());
+        rels.extend(extract_lake_manifest_path_deps(&cur));
+        for rel in rels {
             if let Ok(dep_canon) = cur.join(&rel).canonicalize()
                 && dep_canon.is_dir()
                 && dep_canon.starts_with(ws_root_canon)
                 && !roots.contains(&dep_canon)
             {
+                if roots.len() >= MAX_LOCAL_LAKE_PKGS {
+                    truncated = true;
+                    return (roots, truncated);
+                }
                 roots.push(dep_canon);
             }
         }
     }
-    roots
+    (roots, truncated)
+}
+
+/// Strict variant of `collect_local_lake_project_dirs_checked` that fails closed when more than
+/// 64 workspace-local Lake packages are reachable.
+pub(crate) fn collect_local_lake_project_dirs_strict(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let (roots, truncated) = collect_local_lake_project_dirs_checked(ws_root_canon, workdir_canon);
+    if truncated {
+        anyhow::bail!(
+            "local Lake package graph under `{}` exceeded 64-package safety cap; refusing unverified partial scan",
+            workdir_canon.display()
+        );
+    }
+    Ok(roots)
+}
+
+pub(crate) fn collect_local_lake_project_dirs(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Vec<PathBuf> {
+    collect_local_lake_project_dirs_checked(ws_root_canon, workdir_canon).0
 }
 
 fn expand_lakefile_candidates_on_disk(
     ws_canon: &Path,
     workdir: &Path,
     candidates: &mut Vec<PathBuf>,
-) {
+) -> bool {
     let workdir_canon = workdir
         .canonicalize()
         .unwrap_or_else(|_| workdir.to_path_buf());
-    for pkg_dir in collect_local_lake_project_dirs(ws_canon, &workdir_canon) {
+    let (pkg_dirs, truncated) = collect_local_lake_project_dirs_checked(ws_canon, &workdir_canon);
+    for pkg_dir in pkg_dirs {
         let toml_txt = fs::read_to_string(pkg_dir.join("lakefile.toml")).ok();
         let lean_txt = fs::read_to_string(pkg_dir.join("lakefile.lean")).ok();
         for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
@@ -623,6 +677,7 @@ fn expand_lakefile_candidates_on_disk(
             candidates.push(pkg_dir);
         }
     }
+    truncated
 }
 
 fn module_derived_root(check_path: &Path, module: Option<&str>) -> Option<PathBuf> {

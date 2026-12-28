@@ -6,7 +6,7 @@ pub use thread_toml::merge_structured_toml_3way;
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
     CardKind, CheckFailureEntry, CheckFailureKind, CheckReceipt, CheckSpec, EvidenceFile,
-    HumanSignoff, RefereeRecord, is_dead_end_cx_witness_receipt,
+    HumanSignoff, RefereeProvenance, RefereeRecord, is_dead_end_cx_witness_receipt,
     sort_and_dedup_check_failure_history, sort_and_dedup_referee_history,
     sort_and_dedup_statement_history,
 };
@@ -571,6 +571,15 @@ fn canonical_referee_slot(ev: &EvidenceFile) -> (Option<RefereeRecord>, Vec<Refe
     }
 }
 
+fn provenance_rank(p: Option<RefereeProvenance>) -> u8 {
+    match p {
+        None => 0,
+        Some(RefereeProvenance::Manual) => 1,
+        Some(RefereeProvenance::DeterministicPrecheck) => 2,
+        Some(RefereeProvenance::IsolatedCli) => 3,
+    }
+}
+
 fn cmp_referee_pass_tie(a: &RefereeRecord, b: &RefereeRecord) -> std::cmp::Ordering {
     a.claim_hash
         .cmp(&b.claim_hash)
@@ -588,6 +597,7 @@ fn cmp_referee_pass_tie(a: &RefereeRecord, b: &RefereeRecord) -> std::cmp::Order
         .then_with(|| a.check_audit.cmp(&b.check_audit))
         .then_with(|| a.excerpt_coverage.cmp(&b.excerpt_coverage))
         .then_with(|| a.eval_runs.cmp(&b.eval_runs))
+        .then_with(|| provenance_rank(a.provenance).cmp(&provenance_rank(b.provenance)))
         .then_with(|| a.is_check_only_gap().cmp(&b.is_check_only_gap()))
 }
 
@@ -3791,5 +3801,59 @@ mod tests {
             merge_spool_pins_3way(None, Some(&ours), None, Some("bbbb")),
             MergeOutcome::Conflict { .. }
         ));
+    }
+
+    #[test]
+    fn merge_evidence_3way_referee_provenance_tie_is_commutative() {
+        let mk = |prov: Option<RefereeProvenance>| EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: crate::model::RefereeVerdict::Pass,
+                claim_hash: "m1".to_string(),
+                reviewer: "claude".to_string(),
+                driver: Some("claude".to_string()),
+                model: Some("opus".to_string()),
+                model_family: Some("anthropic".to_string()),
+                effort: Some("high".to_string()),
+                notes: "LGTM".to_string(),
+                recorded_at: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+                check_file_hashes: BTreeMap::new(),
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+                eval_runs: Vec::new(),
+                provenance: prov,
+            }),
+            ..Default::default()
+        };
+        let base = EvidenceFile::default();
+        let legacy = mk(None);
+        let manual = mk(Some(RefereeProvenance::Manual));
+        let cli = mk(Some(RefereeProvenance::IsolatedCli));
+        let ctx = EvidenceMergeCtx::default();
+
+        for (a, b) in [(&legacy, &manual), (&legacy, &cli), (&manual, &cli)] {
+            let MergeOutcome::Clean(ab) = merge_evidence_3way(Some(&base), Some(a), Some(b), &ctx)
+            else {
+                panic!(
+                    "same-hash PASS referee records with different provenance must merge cleanly"
+                );
+            };
+            let MergeOutcome::Clean(ba) = merge_evidence_3way(Some(&base), Some(b), Some(a), &ctx)
+            else {
+                panic!("merge must succeed in reverse order");
+            };
+            assert_eq!(
+                ab.referee.as_ref().unwrap().provenance,
+                ba.referee.as_ref().unwrap().provenance,
+                "referee provenance tie-break must be commutative"
+            );
+            assert_eq!(
+                serde_json::to_value(&ab).unwrap(),
+                serde_json::to_value(&ba).unwrap()
+            );
+        }
     }
 }

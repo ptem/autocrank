@@ -3422,3 +3422,191 @@ Euclid's lemma then follows from Bezout's identity whenever $\\gcd(p, a) = 1$.";
         }
     });
 }
+
+#[test]
+fn sync_card_move_r100_slug_reuse_and_both_renamed_reuse_preserve_fresh_evidence() {
+    const STMT_A: &str =
+        "For every integer $n \\ge 1$, the identity $n + 0 = n$ holds in $\\mathbb{Z}$.";
+    const PROOF_A: &str =
+        "By the additive identity axiom of $\\mathbb{Z}$, $n + 0 = n$ for all $n \\ge 1$.";
+    const STMT_NEW: &str = "For every positive real $x > 0$, the product $x \\cdot x^{-1}$ equals $1$ in $\\mathbb{R}$.";
+    const PROOF_NEW: &str = "Every nonzero real number has a multiplicative inverse $x^{-1}$ with $x \\cdot x^{-1} = 1$.";
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // Case 1: One side moves `main/alpha -> dst/alpha` (R100) AND creates a brand-new
+        // `main/alpha` with its own `.evidence/main/alpha.json` while the peer records a FAIL
+        // on the original `main/alpha`. Sync must preserve the moved FAIL at `dst/alpha` AND
+        // keep the brand-new card's evidence at `main/alpha` (not delete `main/alpha.json`).
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Original A", STMT_A, PROOF_A);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-base",
+                "ok base",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "base"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            // Bob records a FAIL on original `main/alpha` and pushes.
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-fail",
+                "fatal gap on A",
+            );
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Alice moves `main/alpha -> dst/alpha` AND creates a brand-new `main/alpha` with a PASS.
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            write_test_card_md(&alice, "main", "alpha", "Fresh Card", STMT_NEW, PROOF_NEW);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-alice-new",
+                "ok fresh",
+            );
+
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            let ws_a = Workspace::load(&alice).unwrap();
+            let ev_moved = ws_a.load_evidence("dst", "alpha");
+            assert_eq!(
+                ev_moved.referee.as_ref().unwrap().verdict,
+                RefereeVerdict::Fail,
+                "Bob's FAIL must follow moved card A to dst/alpha"
+            );
+            let ev_fresh = ws_a.load_evidence("main", "alpha");
+            assert_eq!(
+                ev_fresh.referee.as_ref().map(|r| r.reviewer.as_str()),
+                Some("ref-alice-new"),
+                "brand-new main/alpha evidence must survive R100 move + slug reuse"
+            );
+        }
+
+        // Case 2: Both sides move `main/alpha -> dst/alpha` (R100), Bob creates an unrefereed
+        // draft at `main/alpha` (no `.evidence/main/alpha.json`), and Alice creates a refereed
+        // fresh card at `main/alpha`. After resolving the card markdown conflict for `main/alpha`,
+        // sync must merge `.evidence/main/alpha.json` with `base = None` (so Card A's merge-base
+        // receipt neither triggers a false modify/delete conflict nor leaks history/locks into
+        // the brand-new card).
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Original A", STMT_A, PROOF_A);
+            let ws_base = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_base, "main", "alpha", false).unwrap();
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-base",
+                "ok base",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "base"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            // Bob moves `main/alpha -> dst/alpha`, records FAIL on `dst/alpha`, and starts an
+            // unrefereed new card at `main/alpha` (leaving `.evidence/main/alpha.json` absent).
+            move_test_card_git(&bob, "main", "dst", "alpha");
+            record_test_referee(
+                &bob,
+                "dst",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-dst",
+                "bob fail on dst",
+            );
+            write_test_card_md(&bob, "main", "alpha", "Bob Draft", STMT_NEW, "Draft proof.");
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Alice ALSO moves `main/alpha -> dst/alpha` and creates a brand-new refereed `main/alpha`.
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            write_test_card_md(&alice, "main", "alpha", "Fresh Card", STMT_NEW, PROOF_NEW);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-alice-new",
+                "ok fresh",
+            );
+
+            let res = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(res, SyncOutcome::Conflicts { .. }),
+                "both sides drafting new main/alpha must pause on markdown conflict, got {res:?}"
+            );
+            resolve_sync_conflict(&alice, "threads/main/cards/alpha.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            let ws_a = Workspace::load(&alice).unwrap();
+            assert_eq!(
+                ws_a.load_evidence("dst", "alpha")
+                    .referee
+                    .as_ref()
+                    .unwrap()
+                    .verdict,
+                RefereeVerdict::Fail
+            );
+            let fresh_ev = ws_a.load_evidence("main", "alpha");
+            assert_eq!(
+                fresh_ev.referee.as_ref().map(|r| r.reviewer.as_str()),
+                Some("ref-alice-new"),
+                "both_renamed + slug reuse must preserve fresh main/alpha receipt using base = None"
+            );
+            assert!(
+                fresh_ev.locked_statement_hash.is_none(),
+                "moved Card A's merge-base statement lock must never leak into reused slug"
+            );
+        }
+    });
+}

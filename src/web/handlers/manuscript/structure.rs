@@ -1,4 +1,7 @@
-use super::history::{build_partial_for_state, capture_before_snapshot, record_after_snapshot};
+use super::history::{
+    build_partial_for_state, capture_before_snapshot, record_after_snapshot,
+    with_manuscript_domain_lock,
+};
 use crate::library::detect_llm_chat_artifact_line;
 use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, PaperManifest, ParsedManuscriptSource,
@@ -323,9 +326,21 @@ pub async fn structure_manuscript_handler(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws = &cw.ws;
     let ws_eval = cw.eval().await;
-    let dir = match manuscript_dir(&ws.root, &slug) {
+    with_manuscript_domain_lock(Arc::clone(&state), move |state| {
+        execute_structure_manuscript_locked(&state, &cw.ws, &ws_eval, &slug, &req)
+    })
+    .await
+}
+
+fn execute_structure_manuscript_locked(
+    state: &AppState,
+    ws: &Workspace,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
+    slug: &str,
+    req: &StructureRequest,
+) -> Response {
+    let dir = match manuscript_dir(&ws.root, slug) {
         Ok(d) => d,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -341,7 +356,7 @@ pub async fn structure_manuscript_handler(
             "Manuscript structure changed on disk; reload before editing.",
         );
     }
-    let before = capture_before_snapshot(&ws.root, &slug);
+    let before = capture_before_snapshot(&ws.root, slug);
     let mut manifest: PaperManifest = match toml::from_str(&manifest_raw) {
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
@@ -365,12 +380,12 @@ pub async fn structure_manuscript_handler(
         if let Err(e) = atomic_write_bytes(&src_path, next_src.as_bytes()) {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
-        record_after_snapshot(&state, &slug, "Strip LLM artifact lines", None, before);
+        record_after_snapshot(state, slug, "Strip LLM artifact lines", None, before);
         return match build_partial_for_state(
-            &state,
+            state,
             ws,
-            &ws_eval,
-            &slug,
+            ws_eval,
+            slug,
             Some("Stripped leftover LLM artifact lines."),
             None,
         ) {
@@ -403,12 +418,12 @@ pub async fn structure_manuscript_handler(
             ProofPlacement::Sketch => "Switch proof to sketch",
             ProofPlacement::Omit => "Omit proof",
         };
-        let out = match set_proof_placement_op(ws, &ws_eval, &slug, slot_id, placement) {
+        let out = match set_proof_placement_op(ws, ws_eval, slug, slot_id, placement) {
             Ok(o) => o,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
         };
-        record_after_snapshot(&state, &slug, label, None, before);
-        return match build_partial_for_state(&state, ws, &ws_eval, &slug, None, None) {
+        record_after_snapshot(state, slug, label, None, before);
+        return match build_partial_for_state(state, ws, ws_eval, slug, None, None) {
             Ok(partial) => Json(serde_json::json!({
                 "ok": true,
                 "partial": partial,
@@ -421,7 +436,7 @@ pub async fn structure_manuscript_handler(
     }
 
     let parsed = parse_fenced_manuscript(&existing_src, manifest.engine);
-    let mut stash = match load_prose_stash(&ws.root, &slug) {
+    let mut stash = match load_prose_stash(&ws.root, slug) {
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -430,48 +445,48 @@ pub async fn structure_manuscript_handler(
     let mut new_prose_id: Option<String> = None;
     let mut focus_sec_id: Option<String> = None;
 
-    let handled =
-        match apply_section_op(&req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id) {
-            Ok(true) => true,
-            Ok(false) => match apply_item_op(
-                ws,
-                &req,
-                &mut manifest,
-                &parsed,
-                &mut stash,
-                &mut prose_overrides,
-                &mut new_prose_id,
-            ) {
-                Ok(b) => b,
-                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-            },
+    let handled = match apply_section_op(req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id)
+    {
+        Ok(true) => true,
+        Ok(false) => match apply_item_op(
+            ws,
+            req,
+            &mut manifest,
+            &parsed,
+            &mut stash,
+            &mut prose_overrides,
+            &mut new_prose_id,
+        ) {
+            Ok(b) => b,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-        };
+        },
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
     if !handled {
         return json_error(StatusCode::BAD_REQUEST, format!("Unknown op `{}`", req.op));
     }
 
     manifest.ensure_unique_slots();
-    if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
+    if let Err(e) = save_paper_manifest(&ws.root, slug, &manifest) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if stash.entries.len() != stash_len_before
-        && let Err(e) = save_prose_stash(&ws.root, &slug, &stash)
+        && let Err(e) = save_prose_stash(&ws.root, slug, &stash)
     {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = sync_manuscript_files(
         ws,
-        &ws_eval,
-        &slug,
+        ws_eval,
+        slug,
         &CardSyncAction::PreserveExisting,
         &prose_overrides,
     ) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    record_after_snapshot(&state, &slug, history_label_for_op(&req.op), None, before);
+    record_after_snapshot(state, slug, history_label_for_op(&req.op), None, before);
 
-    match build_partial_for_state(&state, ws, &ws_eval, &slug, None, None) {
+    match build_partial_for_state(state, ws, ws_eval, slug, None, None) {
         Ok(partial) => Json(serde_json::json!({
             "ok": true,
             "partial": partial,

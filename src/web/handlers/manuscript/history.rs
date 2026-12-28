@@ -21,6 +21,27 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(super) async fn with_manuscript_domain_lock<F>(state: Arc<AppState>, f: F) -> Response
+where
+    F: FnOnce(Arc<AppState>) -> Response + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        let _lock = match crate::fsutil::acquire_domain_lock(
+            &state.root,
+            crate::fsutil::LockDomain::Manuscript,
+        ) {
+            Ok(l) => l,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        f(state)
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 pub(super) struct BeforeSnapshot {
     dir: PathBuf,
     engine: ManuscriptEngine,
@@ -103,87 +124,90 @@ async fn apply_history_step(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws = &cw.ws;
     let ws_eval = cw.eval().await;
-    let manifest = match load_paper_manifest(&ws.root, &slug) {
-        Ok(m) => m,
-        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
-    };
-    let dir = match manuscript_dir(&ws.root, &slug) {
-        Ok(d) => d,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let step_res = {
-        let mut store = state
-            .manuscript_history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if is_redo {
-            store.redo(&slug, &dir, manifest.engine)
-        } else {
-            store.undo(&slug, &dir, manifest.engine)
-        }
-    };
-    match step_res {
-        Ok(outcome) => {
-            let bib_warn = load_paper_manifest(&ws.root, &slug)
-                .and_then(|m| export_manuscript_bib(ws, &slug, &m).map(|_| ()))
-                .err()
-                .map(|e| format!("Restored files, but failed updating references.bib: {e}"));
-            let msg = if is_redo {
-                format!("Redid: {}", outcome.label)
+    with_manuscript_domain_lock(Arc::clone(&state), move |state| {
+        let ws = &cw.ws;
+        let manifest = match load_paper_manifest(&ws.root, &slug) {
+            Ok(m) => m,
+            Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
+        };
+        let dir = match manuscript_dir(&ws.root, &slug) {
+            Ok(d) => d,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let step_res = {
+            let mut store = state
+                .manuscript_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if is_redo {
+                store.redo(&slug, &dir, manifest.engine)
             } else {
-                format!("Undid: {}", outcome.label)
-            };
-            match build_partial_for_state(
-                &state,
-                ws,
-                &ws_eval,
-                &slug,
-                Some(&msg),
-                bib_warn.as_deref(),
-            ) {
-                Ok(partial) => Json(serde_json::json!({
-                    "ok": true,
-                    "label": outcome.label,
-                    "history": outcome.summary,
-                    "partial": partial
-                }))
-                .into_response(),
-                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                store.undo(&slug, &dir, manifest.engine)
+            }
+        };
+        match step_res {
+            Ok(outcome) => {
+                let bib_warn = load_paper_manifest(&ws.root, &slug)
+                    .and_then(|m| export_manuscript_bib(ws, &slug, &m).map(|_| ()))
+                    .err()
+                    .map(|e| format!("Restored files, but failed updating references.bib: {e}"));
+                let msg = if is_redo {
+                    format!("Redid: {}", outcome.label)
+                } else {
+                    format!("Undid: {}", outcome.label)
+                };
+                match build_partial_for_state(
+                    &state,
+                    ws,
+                    &ws_eval,
+                    &slug,
+                    Some(&msg),
+                    bib_warn.as_deref(),
+                ) {
+                    Ok(partial) => Json(serde_json::json!({
+                        "ok": true,
+                        "label": outcome.label,
+                        "history": outcome.summary,
+                        "partial": partial
+                    }))
+                    .into_response(),
+                    Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+            Err(HistoryApplyError::NothingToApply(msg)) => {
+                let history = state.manuscript_history_summary(&slug);
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": msg,
+                        "history": history
+                    })),
+                )
+                    .into_response()
+            }
+            Err(HistoryApplyError::ExternalConflict(msg)) => {
+                let history = state.manuscript_history_summary(&slug);
+                let partial =
+                    build_partial_for_state(&state, ws, &ws_eval, &slug, None, Some(&msg)).ok();
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": msg,
+                        "history": history,
+                        "partial": partial
+                    })),
+                )
+                    .into_response()
+            }
+            Err(HistoryApplyError::Io(e)) => {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
         }
-        Err(HistoryApplyError::NothingToApply(msg)) => {
-            let history = state.manuscript_history_summary(&slug);
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": msg,
-                    "history": history
-                })),
-            )
-                .into_response()
-        }
-        Err(HistoryApplyError::ExternalConflict(msg)) => {
-            let history = state.manuscript_history_summary(&slug);
-            let partial =
-                build_partial_for_state(&state, ws, &ws_eval, &slug, None, Some(&msg)).ok();
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": msg,
-                    "history": history,
-                    "partial": partial
-                })),
-            )
-                .into_response()
-        }
-        Err(HistoryApplyError::Io(e)) => {
-            json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
-    }
+    })
+    .await
 }
 
 pub async fn undo_manuscript_handler(
@@ -228,13 +252,20 @@ pub async fn save_section_tex_handler(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws = &cw.ws;
     let ws_eval = cw.eval().await;
-    let before = capture_before_snapshot(&ws.root, &slug);
-    let exp = (!req.expected_source_sha256.trim().is_empty())
-        .then_some(req.expected_source_sha256.as_str());
-    let new_sha =
-        match apply_section_block_edits(ws, &ws_eval, &slug, req.sec_id.trim(), &req.blocks, exp) {
+    with_manuscript_domain_lock(Arc::clone(&state), move |state| {
+        let ws = &cw.ws;
+        let before = capture_before_snapshot(&ws.root, &slug);
+        let exp = (!req.expected_source_sha256.trim().is_empty())
+            .then_some(req.expected_source_sha256.as_str());
+        let new_sha = match apply_section_block_edits(
+            ws,
+            &ws_eval,
+            &slug,
+            req.sec_id.trim(),
+            &req.blocks,
+            exp,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 let msg = e.to_string();
@@ -246,21 +277,23 @@ pub async fn save_section_tex_handler(
                 return json_error(status, msg);
             }
         };
-    record_after_snapshot(&state, &slug, "Edit section TeX", None, before);
-    match build_partial_for_state(
-        &state,
-        ws,
-        &ws_eval,
-        &slug,
-        Some("Saved section TeX."),
-        None,
-    ) {
-        Ok(partial) => Json(serde_json::json!({
-            "ok": true,
-            "source_sha256": new_sha,
-            "partial": partial
-        }))
-        .into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+        record_after_snapshot(&state, &slug, "Edit section TeX", None, before);
+        match build_partial_for_state(
+            &state,
+            ws,
+            &ws_eval,
+            &slug,
+            Some("Saved section TeX."),
+            None,
+        ) {
+            Ok(partial) => Json(serde_json::json!({
+                "ok": true,
+                "source_sha256": new_sha,
+                "partial": partial
+            }))
+            .into_response(),
+            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    })
+    .await
 }

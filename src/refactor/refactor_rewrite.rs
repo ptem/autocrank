@@ -352,6 +352,12 @@ pub(super) fn rewrite_manuscript_card_refs(
             tx.overwrite(&src_file, out.as_bytes())?;
         }
     }
-    let _ = crate::manuscript::rekey_slot_receipts_file(root, slug, &card_renames, &slot_renames)?;
+    let _ = crate::manuscript::rekey_slot_receipts_file_in_tx(
+        root,
+        slug,
+        &card_renames,
+        &slot_renames,
+        tx,
+    )?;
     Ok(())
 }

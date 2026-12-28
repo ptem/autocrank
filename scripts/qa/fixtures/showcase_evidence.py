@@ -318,11 +318,24 @@ def seed_evidence_and_history(
     for th, cid, _ in checked_cards:
         _pin_check_receipts(target, th, cid)
 
-    run_cmd([
-        str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "cheeger-inequality",
-        "--verdict", "PASS", "--reviewer", "claude-code",
-        "--notes", "Verified upper cut test function, discrete coarea step, and Cauchy-Schwarz inequality.",
-    ])
+    def _pass_block(summary: str) -> str:
+        return (
+            "```autocrank-verdict\n"
+            "VERDICT: PASS\n"
+            "PROOF_AUDIT: PASS\n"
+            "CHECK_AUDIT: PASS\n"
+            "EXCERPT_COVERAGE: PASS\n"
+            f"SUMMARY: {summary}\n"
+            "```\n"
+        )
+
+    run_cmd(
+        [
+            str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "cheeger-inequality",
+            "--reviewer", "claude-code", "--stdin",
+        ],
+        input_text=_pass_block("Verified upper cut test function, discrete coarea step, and Cauchy-Schwarz inequality."),
+    )
     _enrich_referee(
         target, "spectral-gap", "cheeger-inequality",
         passes=[
@@ -344,11 +357,13 @@ def seed_evidence_and_history(
     )
     run_cmd([str(ac_bin), "--root", str(target), "lock-statement", "spectral-gap", "cheeger-inequality"])
 
-    run_cmd([
-        str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "flattening-lemma",
-        "--verdict", "PASS", "--reviewer", "claude-code",
-        "--notes", "Verified BSG reduction and Helfgott triple-product contradiction against non-concentration.",
-    ])
+    run_cmd(
+        [
+            str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "flattening-lemma",
+            "--reviewer", "claude-code", "--stdin",
+        ],
+        input_text=_pass_block("Verified BSG reduction and Helfgott triple-product contradiction against non-concentration."),
+    )
     fl_md = (sg_cards / "flattening-lemma.md").read_text(encoding="utf-8")
     fl_stmt = fl_md.split("## Statement", 1)[1].split("## Proof", 1)[0].strip()
     fl_stmt_hash = sha256_bytes(("autocrank-statement-v1\n" + canonicalize_text(fl_stmt)).encode("utf-8"))
@@ -396,11 +411,13 @@ def seed_evidence_and_history(
         }],
     )
 
-    run_cmd([
-        str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "quasirandom-multiplicity",
-        "--verdict", "PASS", "--reviewer", "claude-code",
-        "--notes", "Verified right-regular commutativity, Frobenius lower bound (p-1)/2, and trace drop step.",
-    ])
+    run_cmd(
+        [
+            str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "quasirandom-multiplicity",
+            "--reviewer", "claude-code", "--stdin",
+        ],
+        input_text=_pass_block("Verified right-regular commutativity, Frobenius lower bound (p-1)/2, and trace drop step."),
+    )
     _enrich_referee(
         target, "spectral-gap", "quasirandom-multiplicity",
         passes=[{
@@ -430,11 +447,13 @@ def seed_evidence_and_history(
         }],
     )
 
-    run_cmd([
-        str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "weil-kloosterman-bound",
-        "--verdict", "PASS", "--reviewer", "claude-code",
-        "--notes", "Verified Weil bound citation and exact numerical checks across p <= 13.",
-    ])
+    run_cmd(
+        [
+            str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "weil-kloosterman-bound",
+            "--reviewer", "claude-code", "--stdin",
+        ],
+        input_text=_pass_block("Verified Weil bound citation and exact numerical checks across p <= 13."),
+    )
     _enrich_referee(
         target, "character-sums", "weil-kloosterman-bound",
         passes=[{
@@ -448,11 +467,13 @@ def seed_evidence_and_history(
     )
     run_cmd([str(ac_bin), "--root", str(target), "lock-statement", "character-sums", "weil-kloosterman-bound"])
 
-    run_cmd([
-        str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "kloosterman-cancellation",
-        "--verdict", "PASS", "--reviewer", "claude-code",
-        "--notes", "Verified Bruhat cell decomposition and reduction to normalized Kloosterman sums.",
-    ])
+    run_cmd(
+        [
+            str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "kloosterman-cancellation",
+            "--reviewer", "claude-code", "--stdin",
+        ],
+        input_text=_pass_block("Verified Bruhat cell decomposition and reduction to normalized Kloosterman sums."),
+    )
     _enrich_referee(
         target, "character-sums", "kloosterman-cancellation",
         passes=[
@@ -471,11 +492,13 @@ def seed_evidence_and_history(
         ],
     )
 
-    run_cmd([
-        str(ac_bin), "--root", str(target), "referee", "record", "random-walks", "l2-to-l1-reduction",
-        "--verdict", "PASS", "--reviewer", "claude-code",
-        "--notes", "Elementary Cauchy-Schwarz inequality verified cleanly.",
-    ])
+    run_cmd(
+        [
+            str(ac_bin), "--root", str(target), "referee", "record", "random-walks", "l2-to-l1-reduction",
+            "--reviewer", "claude-code", "--stdin",
+        ],
+        input_text=_pass_block("Elementary Cauchy-Schwarz inequality verified cleanly."),
+    )
     _enrich_referee(
         target, "random-walks", "l2-to-l1-reduction",
         passes=[{

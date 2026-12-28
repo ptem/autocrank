@@ -550,6 +550,18 @@ pub fn rename_source(
     if old_id == new_id {
         bail!("new source id must differ from `{old_id}`");
     }
+    let _locks = (!dry_run)
+        .then(|| {
+            crate::fsutil::acquire_domain_locks(
+                root,
+                &[
+                    crate::fsutil::LockDomain::Cards,
+                    crate::fsutil::LockDomain::Evidence,
+                    crate::fsutil::LockDomain::LibraryIndex,
+                ],
+            )
+        })
+        .transpose()?;
     let index = load_library_index_strict(root)?;
     let Some(mut src) = index.sources.get(old_id).cloned() else {
         bail!("unknown library source `{old_id}`");
@@ -573,14 +585,6 @@ pub fn rename_source(
         });
     }
 
-    let _locks = crate::fsutil::acquire_domain_locks(
-        root,
-        &[
-            crate::fsutil::LockDomain::Cards,
-            crate::fsutil::LockDomain::Evidence,
-            crate::fsutil::LockDomain::LibraryIndex,
-        ],
-    )?;
     let mut tx = crate::fsutil::FsTransaction::new(root);
     let (moved_excerpts, moved_receipts) =
         move_excerpts_and_receipts_in_tx(root, old_id, new_id, &mut tx)?;
@@ -755,6 +759,18 @@ pub fn merge_sources(
     if src_id == dst_id {
         bail!("cannot merge source `{src_id}` into itself");
     }
+    let _locks = (!dry_run)
+        .then(|| {
+            crate::fsutil::acquire_domain_locks(
+                root,
+                &[
+                    crate::fsutil::LockDomain::Cards,
+                    crate::fsutil::LockDomain::Evidence,
+                    crate::fsutil::LockDomain::LibraryIndex,
+                ],
+            )
+        })
+        .transpose()?;
     let index = load_library_index_strict(root)?;
     let Some(src_entry) = index.sources.get(src_id).cloned() else {
         bail!("unknown source `{src_id}`");
@@ -817,26 +833,21 @@ pub fn merge_sources(
         standing_assumptions: None,
         defaults: BTreeMap::new(),
     };
-    let _locks = crate::fsutil::acquire_domain_locks(
-        root,
-        &[
-            crate::fsutil::LockDomain::Cards,
-            crate::fsutil::LockDomain::Evidence,
-            crate::fsutil::LockDomain::LibraryIndex,
-        ],
-    )?;
     let mut tx = crate::fsutil::FsTransaction::new(root);
     let (moved_excerpts, moved_receipts) =
         move_excerpts_and_receipts_in_tx(root, src_id, dst_id, &mut tx)?;
     relocate_source_artifact_files_in_tx(root, &mut inherited, src_id, dst_id, &mut tx)?;
 
     let mut idx_next = load_library_index_strict(root)?;
-    let mut final_dst: Option<LibrarySource> = None;
-    if let Some(dst) = idx_next.sources.get_mut(dst_id) {
-        apply_merged_source_fields(dst, &src_entry, &inherited);
-        final_dst = Some(dst.clone());
+    let dst = idx_next
+        .sources
+        .get_mut(dst_id)
+        .ok_or_else(|| anyhow::anyhow!("destination source `{dst_id}` disappeared during merge"))?;
+    apply_merged_source_fields(dst, &src_entry, &inherited);
+    let final_dst = dst.clone();
+    if idx_next.sources.remove(src_id).is_none() {
+        bail!("source `{src_id}` disappeared during merge");
     }
-    idx_next.sources.remove(src_id);
     let lib_dir = verify_anchored_dir_chain(root, "library")?;
     let idx_path = lib_dir.join("index.toml");
     let idx_body = format!(
@@ -846,7 +857,7 @@ pub fn merge_sources(
     tx.overwrite(&idx_path, idx_body.as_bytes())?;
     let rewritten_files = rewrite_source_references_in_tx(root, src_id, dst_id, &mut tx)?;
     tx.commit();
-    cleanup_redundant_source_files(root, src_id, &src_entry, final_dst.as_ref());
+    cleanup_redundant_source_files(root, src_id, &src_entry, Some(&final_dst));
     Ok(SourceRefactorSummary {
         from: src_id.to_string(),
         to: dst_id.to_string(),

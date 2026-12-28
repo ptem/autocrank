@@ -657,6 +657,7 @@ fn persist_slot_receipt(
     card_ref: &str,
     apply: impl FnOnce(&mut super::slot_audit::SlotAuditEvidence),
 ) -> Result<()> {
+    let _ev_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
     let mut file = load_manuscript_slot_receipts_strict(root, slug)?;
     file.manuscript_slug = slug.to_string();
     let entry = file.slots.entry(slot_id.to_string()).or_default();

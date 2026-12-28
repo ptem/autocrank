@@ -1949,6 +1949,26 @@ fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_do
         err_40.contains("unknown library source"),
         "40-page request must pass the cap check: {err_40}"
     );
+    // 1b. `render_pdf_pages` rejects `..` traversal in explicit `--out` (e.g. `<ws>/ghost/../.evidence`).
+    let out_ws = tempfile::tempdir().unwrap();
+    let out_root = out_ws.path();
+    fs::create_dir_all(out_root.join("library/blobs")).unwrap();
+    fs::create_dir_all(out_root.join(".evidence")).unwrap();
+    fs::write(out_root.join("library/blobs/p1.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    fs::write(
+        out_root.join("library/index.toml"),
+        "[sources.p1]\ncitation = \"Test\"\nprovenance = \"local_pdf\"\npdf_blob = \"blobs/p1.pdf\"\n",
+    )
+    .unwrap();
+    let bad_out = out_root.join("ghost/../.evidence");
+    let err_out = rt
+        .block_on(render_pdf_pages(out_root, "p1", "1", Some(&bad_out), 150))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_out.contains("`..`") || err_out.contains("forbidden"),
+        "traversal `--out` into `.evidence` must fail closed: {err_out}"
+    );
 
     // 2. `parse_locator_input` rejects reversed ranges and does not skip arbitrary words after `p.`.
     assert_eq!(
