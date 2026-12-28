@@ -392,6 +392,7 @@ fn render_configured_drivers_block(
     scope: SettingsScope,
     slug: &str,
     csrf: &str,
+    quota_only: bool,
 ) -> String {
     let is_repo = scope == SettingsScope::Repo;
     let scope_str = scope.as_str();
@@ -436,7 +437,7 @@ fn render_configured_drivers_block(
             };
             let explicit_fam = d.config.explicit_model_family().unwrap_or("");
             let edit_btn = format!(
-                r#"<button type="button" class="rr-link-btn" data-drv-edit="1" data-drv-name="{n}" data-drv-kind="{kind_val}" data-drv-cmd="{cmd}" data-drv-base-url="{url}" data-drv-model="{model}" data-drv-api-key-env="{api_env}" data-drv-model-family="{fam}">Edit</button>"#,
+                r#"<button type="button" class="ctrl-xs settings-edit-btn" data-drv-edit="1" data-drv-name="{n}" data-drv-kind="{kind_val}" data-drv-cmd="{cmd}" data-drv-base-url="{url}" data-drv-model="{model}" data-drv-api-key-env="{api_env}" data-drv-model-family="{fam}">Edit</button>"#,
                 n = escape_html(&d.name),
                 cmd = escape_html(&cmd_val),
                 url = escape_html(&base_url_val),
@@ -467,12 +468,35 @@ fn render_configured_drivers_block(
                 .as_deref()
                 .map(|f| format!(r#" <span class="small muted">({f})</span>"#, f = escape_html(f)))
                 .unwrap_or_default();
+            let is_metered = crate::drivers::is_metered_http_driver(&d.config);
+            let (st_label, st_tone, st_title) = if quota_only && is_metered {
+                let tip = if d.status_label == "ready" {
+                    "Blocked while API billing guard is set to Subscriptions only".to_string()
+                } else {
+                    format!(
+                        "Blocked while API billing guard is set to Subscriptions only (currently: {})",
+                        d.status_label
+                    )
+                };
+                ("blocked (quota only)".to_string(), "warning", tip)
+            } else {
+                (d.status_label.clone(), d.status_tone, d.status_label.clone())
+            };
+            let metered_attrs = if is_metered {
+                format!(
+                    r#" data-metered-http="1" data-raw-status="{}" data-raw-tone="{}""#,
+                    escape_html(&d.status_label),
+                    d.status_tone
+                )
+            } else {
+                String::new()
+            };
             format!(
-                r#"<div class="settings-list-row" data-search-item="1" data-search-terms="{terms}">
+                r#"<div class="settings-list-row" data-search-item="1" data-search-terms="{terms}"{metered_attrs}>
   <code class="settings-trunc" title="{n}"><strong>{n}</strong></code>
-  <span class="muted settings-trunc"><code>{k}</code>{fam_note}</span>
+  <span class="muted settings-trunc" title="{k}{fam_plain}"><code>{k}</code>{fam_note}</span>
   <span class="muted settings-trunc" title="{tgt}"><code>{tgt}</code></span>
-  <span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{st}</span>
+  <span class="rr-status-inline {st_tone}" data-drv-status="1" title="{st_tip}"><span class="rr-dot {st_tone}"></span><span data-drv-status-lbl="1">{st}</span></span>
   <span class="settings-row-act">{rm_btn}</span>
 </div>"#,
                 terms = escape_html(&format!(
@@ -484,9 +508,14 @@ fn render_configured_drivers_block(
                 )),
                 n = escape_html(&d.name),
                 k = d.kind_label,
+                fam_plain = d
+                    .model_family
+                    .as_deref()
+                    .map(|f| format!(" ({})", escape_html(f)))
+                    .unwrap_or_default(),
                 tgt = escape_html(&d.target_summary),
-                tone = d.status_tone,
-                st = escape_html(&d.status_label),
+                st_tip = escape_html(&st_title),
+                st = escape_html(&st_label),
             )
         })
         .collect();
@@ -700,7 +729,10 @@ fn render_referee_eval_rows(
                 LOCAL_FORM_ID,
             ));
         }
-        format!(r#"<div class="settings-radio-group">{r}</div>"#)
+        format!(
+            r#"<div class="settings-radio-group" data-inherited-billing="{}">{r}</div>"#,
+            inherited_for_repo.driver_billing.as_str()
+        )
     };
 
     let ref_eval_rounds_ctrl = {
@@ -743,7 +775,10 @@ fn render_referee_eval_rows(
                 LOCAL_FORM_ID,
             ));
         }
-        format!(r#"<div class="settings-radio-group">{r}</div>"#)
+        format!(
+            r#"<div class="settings-radio-group" data-inherited-billing="{}">{r}</div>"#,
+            inherited_for_repo.driver_billing.as_str()
+        )
     };
 
     let sb_detected = crate::sandbox::detect_backend().label();
@@ -851,18 +886,10 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         inherited_for_repo.allow_unattended_workers,
         false,
         (
-            "Inherit (Allowed)",
-            "Inherit (Ask first)",
-            if is_repo {
-                "Allowed here"
-            } else {
-                "Allow automatically"
-            },
-            if is_repo {
-                "Require opt-in"
-            } else {
-                "Ask first time"
-            },
+            "Inherit (Allow automatically)",
+            "Inherit (Ask first time)",
+            "Allow automatically",
+            "Ask first time",
         ),
     );
 
@@ -955,10 +982,19 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         "",
     );
     let r_cap = render_seam_cap_row(ws, active_cfg, repo_cfg, inherited_for_repo, is_repo);
+    let eff_billing = if is_repo {
+        active_cfg
+            .driver_billing
+            .unwrap_or(inherited_for_repo.driver_billing)
+    } else {
+        active_cfg
+            .driver_billing
+            .unwrap_or(crate::settings::DriverBillingMode::QuotaOnly)
+    };
     let billing_ctrl = {
         let cur = active_cfg.driver_billing;
         let inh_lbl = match inherited_for_repo.driver_billing {
-            crate::settings::DriverBillingMode::QuotaOnly => "Inherit (Quota only)",
+            crate::settings::DriverBillingMode::QuotaOnly => "Inherit (Subscriptions only)",
             crate::settings::DriverBillingMode::AllowApiKey => "Inherit (Allow API keys)",
         };
         let mut r = String::new();
@@ -973,7 +1009,10 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         }
         let eff_mode = cur.unwrap_or(crate::settings::DriverBillingMode::QuotaOnly);
         for (mode, lbl) in [
-            (crate::settings::DriverBillingMode::QuotaOnly, "Quota only"),
+            (
+                crate::settings::DriverBillingMode::QuotaOnly,
+                "Subscriptions only",
+            ),
             (
                 crate::settings::DriverBillingMode::AllowApiKey,
                 "Allow API keys",
@@ -992,17 +1031,20 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
                 LOCAL_FORM_ID,
             ));
         }
-        format!(r#"<div class="settings-radio-group">{r}</div>"#)
+        format!(
+            r#"<div class="settings-radio-group" data-inherited-billing="{}">{r}</div>"#,
+            inherited_for_repo.driver_billing.as_str()
+        )
     };
     let r_billing = render_inline_row(
         Some("driver_billing"),
         RowOverrideState::for_local(is_repo, repo_cfg.driver_billing.is_some()),
-        "Runner billing",
+        "API billing guard",
         Some(
-            "Quota only strips ambient API-key env vars from subscription CLIs, blocks <code>agy</code> BYOK <code>modelProvider</code> overrides, and blocks metered HTTP API drivers (local endpoints stay allowed; does not inspect <code>.env</code> or CLI auth files). Overridden by <code>--allow-api-billing</code> or <code>AUTOCRANK_ALLOW_API_BILLING=1</code>. Local only.",
+            r#"<span title="Strips ambient API-key env vars from subscription CLIs, blocks AGY BYOK modelProvider overrides, and blocks metered HTTP API drivers (does not inspect .env or CLI auth files). CLI override: --allow-api-billing or AUTOCRANK_ALLOW_API_BILLING=1.">Blocks metered API keys and HTTP drivers so runs stay on subscription quotas (local endpoints stay allowed). Local only.</span>"#,
         ),
         &billing_ctrl,
-        "runner billing quota api key byok agy modelProvider metered subscription",
+        "runner api billing guard quota subscriptions key byok agy modelProvider metered",
         "",
     );
     let r_unatt = render_inline_row(
@@ -1029,7 +1071,13 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         "sync upstream auto check interval git fetch prune manual minutes polling",
         "",
     );
-    let configured_block = render_configured_drivers_block(drivers, scope, slug, csrf);
+    let configured_block = render_configured_drivers_block(
+        drivers,
+        scope,
+        slug,
+        csrf,
+        eff_billing == crate::settings::DriverBillingMode::QuotaOnly,
+    );
 
     format!(
         r#"<section class="settings-panel" data-settings-panel="drivers" data-panel-label="Drivers &amp; Sync"{hidden}>

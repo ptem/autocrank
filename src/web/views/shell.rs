@@ -414,7 +414,7 @@ pub fn page_shell(
     let settings_js_url =
         (!mode.is_read_only()).then(|| crate::web::assets::app_js_url("settings.js", mode));
     let sym_origins = symbol_origins_map(ws, active_thread, active_tab);
-    let has_expandable = !matches!(active_tab, "stats" | "settings")
+    let has_expandable = !matches!(active_tab, "stats" | "settings" | "sync")
         && sym_origins.values().any(|v| {
             v.get("expanded_tex")
                 .and_then(|s| s.as_str())

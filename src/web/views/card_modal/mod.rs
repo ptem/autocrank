@@ -415,10 +415,29 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
     let t_esc = escape_html(&ctx.td.slug);
     let c_esc = escape_html(ctx.card_id);
     let diags_html = if !ctx.ws_eval.diagnostics.is_empty() {
-        format!(
-            r#"<div class="alert warning cm-diag-bar"><strong>Workspace diagnostics:</strong> {}</div>"#,
-            escape_html(&ctx.ws_eval.diagnostics.join(" | "))
-        )
+        let mut seen = std::collections::HashSet::new();
+        let unique: Vec<&str> = ctx
+            .ws_eval
+            .diagnostics
+            .iter()
+            .map(String::as_str)
+            .filter(|d| seen.insert(*d))
+            .collect();
+        if unique.len() == 1 {
+            format!(
+                r#"<div class="alert warning cm-diag-bar"><strong>Workspace diagnostic:</strong> {}</div>"#,
+                escape_html(unique[0])
+            )
+        } else {
+            let items: String = unique
+                .iter()
+                .map(|d| format!("<li>{}</li>", escape_html(d)))
+                .collect();
+            format!(
+                r#"<div class="alert warning cm-diag-bar"><strong>Workspace diagnostics ({})</strong><ul class="cm-diag-list">{items}</ul></div>"#,
+                unique.len()
+            )
+        }
     } else {
         String::new()
     };

@@ -242,13 +242,21 @@
       if (disabled) {
         if (!el.hasAttribute("data-cm-prev-dis")) {
           el.setAttribute("data-cm-prev-dis", el.disabled ? "1" : "0");
+          if (el.hasAttribute("title")) {
+            el.setAttribute("data-cm-prev-title", el.getAttribute("title") || "");
+          }
         }
         el.disabled = true;
         el.setAttribute("title", "Save or cancel edits first");
       } else if (el.hasAttribute("data-cm-prev-dis")) {
         el.disabled = el.getAttribute("data-cm-prev-dis") === "1";
         el.removeAttribute("data-cm-prev-dis");
-        el.removeAttribute("title");
+        if (el.hasAttribute("data-cm-prev-title")) {
+          el.setAttribute("title", el.getAttribute("data-cm-prev-title") || "");
+          el.removeAttribute("data-cm-prev-title");
+        } else {
+          el.removeAttribute("title");
+        }
       }
     });
     var note = dlg.querySelector('[data-cm-edit-note="1"]');

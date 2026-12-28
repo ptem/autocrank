@@ -278,6 +278,53 @@ pub(super) fn render_board_nodes_and_meta<'a>(
     }
 }
 
+fn status_code_tooltip(code: &str, state_label: &str) -> &'static str {
+    match code {
+        "SUSP" => "Cited source flagged as suspect (frontier paused)",
+        "SRC?" => "Cited source needs human verification or has a caveat",
+        "DEPS" => "Waiting on open or stale upstream prerequisites",
+        "LOCK!" => "Statement lock mismatch (statement edited while locked)",
+        "GAP" => "Blind referee found a proof gap",
+        "FAIL" => "Bound check failed or falsified",
+        "STALE" => "Card or check changed since last verification",
+        "ABST" => "Referee abstained",
+        "CYCLE" => "Dependency cycle detected",
+        "LINK" => "Broken dependency or source reference",
+        "ERR" => "Corrupt or unreadable evidence receipt",
+        "ERRATUM" => "Cited source has an erratum recorded",
+        _ if !state_label.is_empty() => "",
+        _ => "",
+    }
+}
+
+fn footer_right_tooltip(n: &crate::graph::GraphNode) -> String {
+    if !n.blockers.is_empty() {
+        let ct = n.blockers.len();
+        format!(
+            "{ct} open {} on this card",
+            if ct == 1 { "blocker" } else { "blockers" }
+        )
+    } else if n.direct_signoff_count > 0 {
+        let ct = n.direct_signoff_count;
+        format!(
+            "{ct} cited {} awaiting human sign-off",
+            if ct == 1 { "source" } else { "sources" }
+        )
+    } else if n.inherited_signoff_count > 0 {
+        let ct = n.inherited_signoff_count;
+        format!(
+            "{ct} upstream sign-off {} inherited from prerequisites",
+            if ct == 1 { "item" } else { "items" }
+        )
+    } else if n.foot_right.contains("caveat") {
+        "Cited source caveat recorded on this card".to_string()
+    } else if n.foot_right.contains("upstream") {
+        "Caveat inherited from upstream prerequisites".to_string()
+    } else {
+        n.foot_right.clone()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal single-card board node HTML renderer"
@@ -327,7 +374,11 @@ fn render_card_node_html(
     };
     let frontier_pill = n
         .frontier_rank
-        .map(|r| format!(r#"<span class="c-rank">#{r}</span>"#))
+        .map(|r| {
+            format!(
+                r#"<span class="c-rank" title="Frontier priority #{r} (ready to prove next)">#{r}</span>"#
+            )
+        })
         .unwrap_or_default();
     let prio_pill = if n.card_kind == Some(CardKind::Claim) {
         let eff_display = if n.raw_priority == CardPriority::High
@@ -380,17 +431,40 @@ fn render_card_node_html(
     } else {
         format!(r#" data-card-modal="{card_key_esc}""#)
     };
+    let status_tip = {
+        let mapped = status_code_tooltip(&n.quiet_code, &n.state_label);
+        if mapped.is_empty() {
+            n.state_label.as_str()
+        } else {
+            mapped
+        }
+    };
+    let status_tip_attr = if status_tip.is_empty() {
+        String::new()
+    } else {
+        format!(r#" title="{}""#, escape_html(status_tip))
+    };
+    let fr_title = if is_ref_running {
+        "Elapsed referee time".to_string()
+    } else {
+        footer_right_tooltip(n)
+    };
+    let fr_title_attr = if fr_title.is_empty() {
+        String::new()
+    } else {
+        format!(r#" title="{}""#, escape_html(&fr_title))
+    };
     format!(
         r#"<div class="{ncls}" role="group" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}"{static_chip_attr} data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
     <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{prio_pill}{lock_icon}</span>
-    <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}"{open_modal_attr} draggable="false" title="Open card" aria-label="Open card">&#8599;</a></span>
+    <span class="slot-top-right"><span class="slot-status-wrap"{status_tip_attr}>{chip_html}</span><a class="cb-open-link" href="{href_esc}"{open_modal_attr} draggable="false" title="Open card" aria-label="Open card">&#8599;</a></span>
   </div>
   <button type="button" class="cb-card-title slot-title-2" aria-pressed="false">{title_esc}</button>
   <div class="slot-foot">
     <span class="slot-foot-left mono {fl_cls}" title="{fl_title_esc}">{fl_esc}</span>
-    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
+    <span class="slot-foot-right mono {fr_tone}"{fr_title_attr}>{fr_esc}</span>
   </div>
 </div>"#,
         w = n.w,

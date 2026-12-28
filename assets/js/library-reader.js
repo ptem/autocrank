@@ -1880,6 +1880,8 @@
     var spoolStoreBox = L.byId("lib-add-spool-store");
     var spoolStoreList = L.byId("lib-add-spool-store-list");
     var spoolStoreCnt = L.byId("lib-add-spool-store-cnt");
+    var spoolStoreFilter = L.byId("lib-add-spool-store-filter");
+    var cachedStoreEntries = [];
     var syncStoreRowSelection = function () {
       if (!spoolStoreList) return;
       var cur = (spoolTargetInp && spoolTargetInp.value || "").trim().toLowerCase();
@@ -1907,6 +1909,46 @@
       if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1) + " MB";
       return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
     };
+    var renderCachedStoreRows = function () {
+      if (!spoolStoreList) return;
+      var q = spoolStoreFilter ? spoolStoreFilter.value.trim().toLowerCase() : "";
+      var filtered = q
+        ? cachedStoreEntries.filter(function (e) {
+            var hay = ((e.pack_name || "") + " " + (e.version || "") + " " + (e.kind || "") + " " + (e.file_sha256 || "")).toLowerCase();
+            return hay.indexOf(q) !== -1;
+          })
+        : cachedStoreEntries;
+      var nameVerCounts = {};
+      cachedStoreEntries.forEach(function (e) {
+        var k = (e.pack_name || "") + "\0" + (e.version || "");
+        nameVerCounts[k] = (nameVerCounts[k] || 0) + 1;
+      });
+      if (!filtered.length) {
+        spoolStoreList.innerHTML = '<div class="small muted" style="padding:10px">No cached packs match "' + esc(q) + '".</div>';
+        return;
+      }
+      spoolStoreList.innerHTML = filtered.map(function (e) {
+        var mounted = Array.isArray(e.mounted_as) && e.mounted_as.length > 0;
+        var metaParts = [];
+        if (e.version) metaParts.push("v" + e.version);
+        if (e.kind) metaParts.push(e.kind);
+        if (typeof e.item_count === "number") metaParts.push(e.item_count + (e.item_count === 1 ? " item" : " items"));
+        metaParts.push(formatStoreSize(e.file_size));
+        var dupKey = (e.pack_name || "") + "\0" + (e.version || "");
+        if (nameVerCounts[dupKey] > 1 && e.file_sha256) metaParts.push(e.file_sha256.slice(0, 8));
+        var badge = mounted
+          ? '<span class="mono t-sub">mounted @' + esc(e.mounted_as.join(", @")) + "</span>"
+          : '<span class="lib-txt-link live">Select</span>';
+        return '<button type="button" class="lib-spool-store-row' + (mounted ? " is-mounted" : "") + '" data-store-sha="' + esc(e.file_sha256) + '"' + (mounted ? " disabled" : "") + ">"
+          + '<span class="lib-spool-store-main"><strong class="truncate">' + esc(e.pack_name || e.file_sha256.slice(0, 12)) + "</strong>"
+          + '<span class="mono subtle truncate">' + esc(metaParts.join(" · ")) + "</span></span>"
+          + badge + "</button>";
+      }).join("");
+      syncStoreRowSelection();
+    };
+    if (spoolStoreFilter) {
+      spoolStoreFilter.addEventListener("input", renderCachedStoreRows);
+    }
     L.loadCachedSpoolsIntoDialog = function () {
       if (!spoolStoreBox || !spoolStoreList) return;
       var st = L.state;
@@ -1918,36 +1960,20 @@
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (data) {
           var entries = (data && Array.isArray(data.entries)) ? data.entries.filter(function (e) { return e.compatible && !e.error; }) : [];
+          cachedStoreEntries = entries;
           if (!entries.length) {
             spoolStoreBox.hidden = true;
             spoolStoreList.innerHTML = "";
+            if (spoolStoreFilter) { spoolStoreFilter.value = ""; spoolStoreFilter.hidden = true; }
             return;
           }
           spoolStoreBox.hidden = false;
           if (spoolStoreCnt) spoolStoreCnt.textContent = entries.length + (entries.length === 1 ? " pack" : " packs");
-          var nameVerCounts = {};
-          entries.forEach(function (e) {
-            var k = (e.pack_name || "") + "\0" + (e.version || "");
-            nameVerCounts[k] = (nameVerCounts[k] || 0) + 1;
-          });
-          spoolStoreList.innerHTML = entries.map(function (e) {
-            var mounted = Array.isArray(e.mounted_as) && e.mounted_as.length > 0;
-            var metaParts = [];
-            if (e.version) metaParts.push("v" + e.version);
-            if (e.kind) metaParts.push(e.kind);
-            if (typeof e.item_count === "number") metaParts.push(e.item_count + " items");
-            metaParts.push(formatStoreSize(e.file_size));
-            var dupKey = (e.pack_name || "") + "\0" + (e.version || "");
-            if (nameVerCounts[dupKey] > 1 && e.file_sha256) metaParts.push(e.file_sha256.slice(0, 8));
-            var badge = mounted
-              ? '<span class="mono t-sub">mounted @' + esc(e.mounted_as.join(", @")) + "</span>"
-              : '<span class="lib-txt-link live">Use</span>';
-            return '<button type="button" class="lib-spool-store-row' + (mounted ? " is-mounted" : "") + '" data-store-sha="' + esc(e.file_sha256) + '"' + (mounted ? " disabled" : "") + ">"
-              + '<span class="lib-spool-store-main"><strong class="truncate">' + esc(e.pack_name || e.file_sha256.slice(0, 12)) + "</strong>"
-              + '<span class="mono subtle truncate">' + esc(metaParts.join(" · ")) + "</span></span>"
-              + badge + "</button>";
-          }).join("");
-          syncStoreRowSelection();
+          if (spoolStoreFilter) {
+            spoolStoreFilter.value = "";
+            spoolStoreFilter.hidden = entries.length <= 5;
+          }
+          renderCachedStoreRows();
         })
         .catch(function () {
           spoolStoreBox.hidden = true;

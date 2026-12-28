@@ -44,14 +44,14 @@ fn render_board_toolbar_and_hud(
                 r#" class="primary""#,
                 "frontier",
                 format!("Cook ({frontier_count_cookable})"),
-                "Cook frontier claims in parallel isolated git worktrees",
+                "Auto-prove ready frontier claims in parallel isolated git worktrees (autocrank cook)",
             )
         } else {
             (
                 "",
                 "non-frontier",
                 format!("Cook ({non_frontier_count_cookable})"),
-                "Cook selected non-frontier claims in isolated git worktrees (upstream deps open)",
+                "Auto-prove selected non-frontier claims in isolated git worktrees (upstream prerequisites open)",
             )
         };
         let (dis_attr, lbl) = if swarm_active_now {
@@ -528,10 +528,11 @@ pub fn render_graph_page_with_layout(
     let title_esc = escape_html(&title);
     let new_card_drawer_html =
         render_cards_drawer_new_card_box(ws, active_thread, is_workspace, mode);
+    let diag_strip_html = render_board_diag_strip(&ws_eval.diagnostics);
     let body_inner = format!(
         r##"<main class="cb-shell">
   <h1 class="sr-only">{title_esc}</h1>
-{toolbar_html}
+{toolbar_html}{diag_strip_html}
   <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0" data-show-dead="0">
     {empty_hint}
     <div id="cb-stage" class="cb-stage" style="width:{stage_w:.1}px;height:{stage_h:.1}px">
@@ -649,6 +650,34 @@ fn render_cards_drawer_new_card_box(
         </div>
         <div id="cb-new-card-err" class="small t-err" hidden></div>
       </div>"#
+    )
+}
+
+fn render_board_diag_strip(diagnostics: &[String]) -> String {
+    if diagnostics.is_empty() {
+        return String::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&str> = diagnostics
+        .iter()
+        .map(String::as_str)
+        .filter(|d| seen.insert(*d))
+        .collect();
+    let count = unique.len();
+    let first = escape_html(unique[0]);
+    let extra = if count > 1 {
+        format!(" (+{} more)", count - 1)
+    } else {
+        String::new()
+    };
+    let tip = escape_html(&unique.join("\n"));
+    let issue_word = if count == 1 {
+        "workspace issue"
+    } else {
+        "workspace issues"
+    };
+    format!(
+        r#"  <div class="cb-diag-strip small t-err" role="alert" title="{tip}"><span class="cb-diag-text"><strong>{count} {issue_word}:</strong> {first}{extra}</span></div>"#
     )
 }
 

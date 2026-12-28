@@ -69,6 +69,7 @@ GEOMETRY_JS = r"""
     '.cb-insp-actions',
     '.cb-canvas-hud',
     '.stats-actions',
+    '.settings-cap-ctrl',
     '.cb-modal-row-actions',
     '.lib-header-left',
     '.lib-header-right',
@@ -81,7 +82,7 @@ GEOMETRY_JS = r"""
       const br = bar.getBoundingClientRect();
       if (br.width <= 0 || br.height <= 0) continue;
       const hs = [];
-      for (const el of bar.querySelectorAll(':scope > button, :scope > .btn, :scope > select, :scope > input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="hidden"]), :scope > .cb-hud-zoom')) {
+      for (const el of bar.querySelectorAll(':scope > button, :scope > .btn, :scope > select, :scope > .seg, :scope > input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="hidden"]), :scope > .cb-hud-zoom')) {
         if (el.classList.contains('cb-modal-close')) continue;
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
@@ -100,6 +101,39 @@ GEOMETRY_JS = r"""
     if (r.width <= 0 || r.height <= 0) continue;
     if (r.height > 24 || sl.scrollHeight > sl.clientHeight + 3) slotWraps++;
   }
+  // Check Board footer chevron does not collide with legend items
+  let chevOverlap = false;
+  const chev = document.getElementById('cb-preview-btn');
+  const legendItems = document.querySelector('#cb-insp-legend:not([hidden]) .cb-legend-items');
+  if (chev && legendItems) {
+    const cr = chev.getBoundingClientRect();
+    const lr = legendItems.getBoundingClientRect();
+    if (cr.width > 0 && lr.width > 0 && cr.right > lr.left + 1 && cr.left < lr.right - 1 && cr.bottom > lr.top + 1 && cr.top < lr.bottom - 1) {
+      chevOverlap = true;
+    }
+  }
+  // Check desktop Publication gates side pane reflows instead of overlaying #ms-center
+  let gatesOverlap = false;
+  const msCenter = document.getElementById('ms-center');
+  const msRight = document.querySelector('#ms-right:not([hidden])');
+  if (vw > 1024 && msCenter && msRight) {
+    const cr = msCenter.getBoundingClientRect();
+    const rr = msRight.getBoundingClientRect();
+    if (rr.width > 0 && cr.width > 0 && cr.right > rr.left + 2) gatesOverlap = true;
+  }
+  // Check visible <select> controls never overflow their immediate parent or form card
+  const selectOverflows = [];
+  for (const sel of document.querySelectorAll('select')) {
+    const sr = sel.getBoundingClientRect();
+    if (sr.width <= 0 || sr.height <= 0) continue;
+    const host = sel.closest('dialog, .ms-empty-card, .settings-panel, .form-stack') || sel.parentElement;
+    if (host) {
+      const hr = host.getBoundingClientRect();
+      if (hr.width > 0 && sr.right > hr.right + 2) {
+        selectOverflows.push({ name: sel.name || sel.id || 'select', diff: Math.round(sr.right - hr.right) });
+      }
+    }
+  }
   return {
     vw,
     vh,
@@ -113,6 +147,9 @@ GEOMETRY_JS = r"""
     containerOverflows: overflows,
     heightDrifts,
     slotWraps,
+    chevOverlap,
+    gatesOverlap,
+    selectOverflows,
     katexErrors
   };
 })()
@@ -256,6 +293,12 @@ def verify_view(
         page_fail.append(f"control height drift: {geom['heightDrifts']}")
     if geom.get("slotWraps", 0) > 0:
         page_fail.append(f"slot header/footer wrapped ({geom['slotWraps']})")
+    if geom.get("chevOverlap"):
+        page_fail.append("Board footer chevron overlaps legend items")
+    if geom.get("gatesOverlap"):
+        page_fail.append("Manuscript Publication gates pane overlays #ms-center on desktop")
+    if geom.get("selectOverflows"):
+        page_fail.append(f"select control overflow: {geom['selectOverflows']}")
     if geom.get("katexErrors"):
         page_fail.append(f"katex errors: {geom['katexErrors']}")
     if net_errors:

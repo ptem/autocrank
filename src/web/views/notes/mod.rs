@@ -1091,11 +1091,21 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
     } else {
         " hidden"
     };
+    let staged_word = if staged_cnt == 1 {
+        "suggested update"
+    } else {
+        "suggested updates"
+    };
+    let warn_word = if warn_cnt == 1 {
+        "cited item needs"
+    } else {
+        "cited items need"
+    };
     let soundness_strip = format!(
         r#"<div id="lab-soundness-strip" class="lab-soundness-strip" role="status"{soundness_hidden}>
   <div id="lab-staged-banner" class="lab-soundness-slot"{staged_hidden}>
     <span class="lab-dot warn" aria-hidden="true"></span>
-    <span><strong id="lab-staged-count">{staged_cnt}</strong> suggested update(s) ready to review</span>
+    <span><strong id="lab-staged-count">{staged_cnt}</strong> {staged_word} ready to review</span>
     <div class="lab-banner-actions">
       <button type="button" class="lab-mini-btn tinted" id="lab-review-plan-btn">Review updates</button>
       <button type="button" class="lab-mini-btn" id="lab-dismiss-plan-btn">Dismiss</button>
@@ -1103,7 +1113,7 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
   </div>
   <div id="lab-suspect-slot" class="lab-soundness-slot"{suspect_hidden}>
     <span class="lab-dot warn" aria-hidden="true"></span>
-    <span><strong id="lab-suspect-count">{warn_cnt}</strong> cited item(s) need a check in this note</span>
+    <span><strong id="lab-suspect-count">{warn_cnt}</strong> {warn_word} a check in this note</span>
     <div class="lab-banner-actions">
       <button type="button" class="lab-mini-btn" data-open-bench="touchpoints">Inspect flagged</button>
     </div>

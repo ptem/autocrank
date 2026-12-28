@@ -1741,8 +1741,12 @@ pub async fn library_spools_add_handler(
     match commit_prepared_spool_add(&state.root, prep, mount_as, note) {
         Ok(out) => {
             let msg = format!(
-                "Added spool @{} ({} v{}, {} items)",
-                out.mount, out.pack_name, out.version, out.item_count
+                "Added spool @{} ({} v{}, {} {})",
+                out.mount,
+                out.pack_name,
+                out.version,
+                out.item_count,
+                if out.item_count == 1 { "item" } else { "items" }
             );
             if wants_json(&headers) {
                 Ok(Json(serde_json::json!({
@@ -1862,8 +1866,12 @@ pub async fn library_spools_upload_handler(
             "ok": true,
             "mount": out.mount,
             "message": format!(
-                "Added spool @{} ({} v{}, {} items)",
-                out.mount, out.pack_name, out.version, out.item_count
+                "Added spool @{} ({} v{}, {} {})",
+                out.mount,
+                out.pack_name,
+                out.version,
+                out.item_count,
+                if out.item_count == 1 { "item" } else { "items" }
             ),
         }))
         .into_response()),

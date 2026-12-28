@@ -490,7 +490,15 @@ fn probe_git_audit_info(
 
     let summary = if unborn {
         if dirty {
-            format!("unborn (dirty: {} path(s))", dirty_paths.len())
+            format!(
+                "unborn (dirty: {} {})",
+                dirty_paths.len(),
+                if dirty_paths.len() == 1 {
+                    "path"
+                } else {
+                    "paths"
+                }
+            )
         } else {
             "unborn (clean)".to_string()
         }
@@ -501,7 +509,15 @@ fn probe_git_audit_info(
         } else if thread_filter.is_some() && !dirty_in_prereqs {
             format!("{short} (dirty; clean in thread prerequisites)")
         } else {
-            format!("{short} (dirty: {} path(s))", dirty_in_prereq_paths.len())
+            format!(
+                "{short} (dirty: {} {})",
+                dirty_in_prereq_paths.len(),
+                if dirty_in_prereq_paths.len() == 1 {
+                    "path"
+                } else {
+                    "paths"
+                }
+            )
         }
     };
 

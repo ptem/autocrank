@@ -418,15 +418,21 @@ pub fn card_slot_telemetry(
     let direct_cav = st.direct_caveat_count();
     let inh_cav = st.inherited_caveat_count();
     let (foot_right, foot_right_tone) = if blocker_count > 0 {
-        (format!("{blocker_count} blk"), "t-err")
+        (format!("{blocker_count} blocked"), "t-err")
     } else if direct_sgn > 0 {
-        (format!("{direct_sgn} sgn"), "t-warn")
+        (format!("{direct_sgn} sign-off"), "t-warn")
     } else if inh_sgn > 0 {
-        (format!("{inh_sgn} inh"), "t-sub")
+        (format!("{inh_sgn} upstream"), "t-sub")
     } else if direct_cav > 0 {
-        (format!("{direct_cav} cav"), "t-warn")
+        (
+            format!(
+                "{direct_cav} {}",
+                if direct_cav == 1 { "caveat" } else { "caveats" }
+            ),
+            "t-warn",
+        )
     } else if inh_cav > 0 {
-        (format!("{inh_cav} inh"), "t-sub")
+        (format!("{inh_cav} upstream"), "t-sub")
     } else {
         (String::new(), "t-sub")
     };
@@ -2284,7 +2290,7 @@ mod tests {
         );
         assert_eq!(card_status_glyph(&st_cav_dir).header_code, "SRC?");
         let (_, r_dir, _, t_dir) = card_slot_telemetry(td, doc, &st_cav_dir, None, 0, 0);
-        assert_eq!((r_dir.as_str(), t_dir), ("1 cav", "t-warn"));
+        assert_eq!((r_dir.as_str(), t_dir), ("1 caveat", "t-warn"));
 
         let st_cav_inh = base_state(
             EpistemicState::RefereedPass,
@@ -2298,7 +2304,7 @@ mod tests {
         );
         assert_eq!(card_status_glyph(&st_cav_inh).header_code, "SRC?");
         let (_, r_inh, _, t_inh) = card_slot_telemetry(td, doc, &st_cav_inh, None, 0, 0);
-        assert_eq!((r_inh.as_str(), t_inh), ("1 inh", "t-sub"));
+        assert_eq!((r_inh.as_str(), t_inh), ("1 upstream", "t-sub"));
     }
 
     #[test]

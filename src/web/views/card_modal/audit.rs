@@ -32,12 +32,26 @@ fn render_sticky_action_bar(ctx: &CardModalCtx<'_>) -> String {
             let opts = render_driver_options(&runnable, sel_drv);
             let run_cls = if is_clean { "btn" } else { "btn primary" };
             let running = ctx.active_jobs.referee.is_some();
-            let dis = if running { " disabled" } else { "" };
+            let blocked_reason = if ctx.st.statement_lock_broken {
+                Some("Resolve the statement lock mismatch before running referee")
+            } else if ctx.st.has_direct_corrupt_evidence() {
+                Some("Fix corrupt evidence receipt before running referee")
+            } else {
+                None
+            };
+            let dis = if running || blocked_reason.is_some() {
+                " disabled"
+            } else {
+                ""
+            };
+            let title_attr = blocked_reason
+                .map(|r| format!(r#" title="{r}""#))
+                .unwrap_or_default();
             let run_lbl = if running { "Running..." } else { "Run referee" };
             rows.push_str(&format!(
                 r#"<div class="cm-audit-row">
   <select id="cm-ref-driver" name="driver" class="cm-ctrl" aria-label="Referee driver" data-cm-mut="1">{opts}</select>
-  <button type="button" class="{run_cls}" data-cm-act="run-referee" data-cm-mut="1"{dis}>{run_lbl}</button>
+  <button type="button" class="{run_cls}" data-cm-act="run-referee" data-cm-mut="1"{dis}{title_attr}>{run_lbl}</button>
 </div>"#
             ));
         }
@@ -101,6 +115,19 @@ fn render_sticky_action_bar(ctx: &CardModalCtx<'_>) -> String {
     )
 }
 
+fn render_inline_math_text(raw: &str) -> String {
+    let rendered = render_markdown_with_math(raw);
+    let trimmed = rendered.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<p>")
+        .and_then(|s| s.strip_suffix("</p>"))
+        && !inner.contains("</p>")
+    {
+        return inner.to_string();
+    }
+    trimmed.to_string()
+}
+
 fn render_blockers_section(ctx: &CardModalCtx<'_>) -> String {
     if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
         return String::new();
@@ -114,7 +141,7 @@ fn render_blockers_section(ctx: &CardModalCtx<'_>) -> String {
         let tone = if *is_err { "err" } else { "warn" };
         rows.push_str(&format!(
             r#"<div class="cm-flat-blocker {tone}">{}</div>"#,
-            escape_html(msg)
+            render_inline_math_text(msg)
         ));
     }
     format!(
@@ -537,7 +564,7 @@ fn render_verify_and_fidelity(ctx: &CardModalCtx<'_>) -> String {
             format!(
                 r#"<div class="xs muted"><strong>Last check:</strong> <code class="{tone}">{}</code>{stale_note} {}</div>"#,
                 escape_html(v),
-                escape_html(rsn)
+                render_inline_math_text(rsn)
             )
         })
         .unwrap_or_default();

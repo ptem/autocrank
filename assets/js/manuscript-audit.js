@@ -454,6 +454,7 @@
         return;
       }
       if (ev.key === "Tab") {
+        if (window.innerWidth > 1024) return;
         var rightEl = document.getElementById("ms-right");
         if (!rightEl || rightEl.hidden) return;
         var foc = Array.from(rightEl.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))

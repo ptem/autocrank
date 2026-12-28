@@ -363,7 +363,7 @@ pub fn render_manuscript_page(
         r##"<div class="ms-loom-shell ms-shell" id="ms-shell" data-ms-slug="{slug_esc}" data-ms-engine="{engine_str}" data-static-prefix="">
   <main class="ms-loom-main" id="ms-center">{center_html}</main>
   <div class="ms-gates-backdrop" id="ms-gates-backdrop"{drawer_hidden}></div>
-  <div class="ms-gates-drawer" id="ms-right" role="dialog" aria-modal="true" tabindex="-1"{drawer_hidden} aria-label="Publication gates">{right_html}</div>
+  <div class="ms-gates-drawer" id="ms-right" role="complementary" aria-modal="false" tabindex="-1"{drawer_hidden} aria-label="Publication gates">{right_html}</div>
 </div>
 {dialogs_html}
 {report_modal_html}

@@ -12,7 +12,7 @@
   var NON_CSS_PREFS = {
     show_full_model_slugs: true, board_group_sources: true, board_preview_default_open: true,
     default_dev_driver: true, default_referee_driver: true, default_dev_effort: true,
-    default_referee_effort: true, allow_unattended_workers: true, sync_auto_check_secs: true,
+    default_referee_effort: true, driver_billing: true, allow_unattended_workers: true, sync_auto_check_secs: true,
     manuscript_char_cap: true,
     sandbox_backend: true, sandbox_on_unavailable: true, sandbox_lab_scripts: true,
     sandbox_pdf_parsers: true, sandbox_pdf_compilers: true, sandbox_checks: true,
@@ -676,6 +676,31 @@
         }
         markSandboxTouchedIfNeeded(t);
         if (t.name === "theme" && customPanel) customPanel.style.display = readLocalVal("theme") === "custom" ? "" : "none";
+        if (t.name === "driver_billing") {
+          var rawVal = readLocalVal("driver_billing");
+          var grp = t.closest ? t.closest("[data-inherited-billing]") : null;
+          var effBilling = rawVal === "inherit" ? ((grp && grp.getAttribute("data-inherited-billing")) || "quota_only") : (rawVal || "quota_only");
+          var isQuota = effBilling !== "allow_api_key";
+          root.querySelectorAll('.settings-list-row[data-metered-http="1"]').forEach(function (row) {
+            var stEl = row.querySelector('[data-drv-status="1"]');
+            var lblEl = row.querySelector('[data-drv-status-lbl="1"]');
+            var dotEl = stEl ? stEl.querySelector(".rr-dot") : null;
+            if (!stEl || !lblEl) return;
+            var rawSt = row.getAttribute("data-raw-status") || "";
+            var rawTone = row.getAttribute("data-raw-tone") || "muted";
+            var nextTone = isQuota ? "warning" : rawTone;
+            var nextLbl = isQuota ? "blocked (quota only)" : rawSt;
+            var nextTip = isQuota
+              ? (rawSt === "ready"
+                ? "Blocked while API billing guard is set to Subscriptions only"
+                : "Blocked while API billing guard is set to Subscriptions only (currently: " + rawSt + ")")
+              : rawSt;
+            stEl.className = "rr-status-inline " + nextTone;
+            stEl.setAttribute("title", nextTip);
+            if (dotEl) dotEl.className = "rr-dot " + nextTone;
+            lblEl.textContent = nextLbl;
+          });
+        }
         if (t.name === "sandbox_extra_ro_mode" || t.name === "sandbox_extra_rw_mode") syncSandboxPathBoxes();
         if (NON_CSS_PREFS[t.name]) pendingNeedsRefresh = true;
         applyOptimisticAppearance(t.name);

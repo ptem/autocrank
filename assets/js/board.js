@@ -673,7 +673,7 @@
       } else if (info.kind === "source" && info.sourceBlob === "spool") {
         inspCounts.textContent = "Spool item \u00b7 Read-only \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
         if (info.isSuspect) {
-          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.className = "cb-insp-blockers cb-insp-blocker-err";
           inspBlockers.textContent = "Suspect spool item: dependent frontier paused.";
         } else if (info.state === "adopted") {
           inspBlockers.className = "cb-insp-blockers muted";
@@ -685,7 +685,7 @@
       } else if (info.kind === "stack" && info.sourceBlob === "spool") {
         inspCounts.textContent = "Spool pack \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
         if (info.isSuspect) {
-          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.className = "cb-insp-blockers cb-insp-blocker-err";
           inspBlockers.textContent = "Contains suspect spool item.";
         } else if (info.state === "adopted") {
           inspBlockers.className = "cb-insp-blockers muted";
@@ -695,9 +695,24 @@
           inspBlockers.textContent = "Read-only reference pack.";
         }
       } else {
-        inspCounts.textContent = "Prerequisites: " + chain.prereqs.length + " \u00b7 Dependents: " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
+        var totalDepCount = info.dependentCards || 0;
+        if (info.kind === "stack" || info.kind === "source") {
+          var srcPrefix = info.kind === "stack" ? "Source group \u00b7 " : "Source \u00b7 ";
+          inspCounts.textContent = srcPrefix + "Cited by " + totalDepCount + (totalDepCount === 1 ? " card" : " cards");
+        } else {
+          var gEdges = DATA.graphEdges || [];
+          var directPrereqCount = 0;
+          var directDepCount = 0;
+          for (var ei = 0; ei < gEdges.length; ei++) {
+            var eu = gEdges[ei][0], ev = gEdges[ei][1];
+            if (ev === activeId && eu.indexOf("card:") === 0) directPrereqCount++;
+            if (eu === activeId && ev.indexOf("card:") === 0) directDepCount++;
+          }
+          var depText = directDepCount + " direct" + (totalDepCount > directDepCount ? (" (" + totalDepCount + " total)") : "");
+          inspCounts.textContent = "Prerequisites: " + directPrereqCount + " direct \u00b7 Dependents: " + depText;
+        }
         if (info.blockers && info.blockers.length > 0) {
-          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.className = "cb-insp-blockers cb-insp-blocker-err";
           var firstB = info.blockers[0] || "";
           var hasPrefix = /^(Referee gap:|Pre-check blocked:|Referee FAIL:|Referee ABSTAIN:)/.test(firstB);
           inspBlockers.textContent = (hasPrefix ? "" : "Blockers: ") + info.blockers.slice(0, 3).join(" \u00b7 ");
@@ -705,7 +720,7 @@
           inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
           inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");
         } else if (info.isSuspect) {
-          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.className = "cb-insp-blockers cb-insp-blocker-err";
           inspBlockers.textContent = "Suspect source: dependent frontier paused.";
         } else if (info.directSignoff > 0 || info.inheritedSignoff > 0) {
           inspBlockers.className = "cb-insp-blockers cb-insp-signoff";
@@ -874,7 +889,7 @@
       if (!previewDrawer) return;
       previewLoadedId = null;
       previewDrawer.innerHTML =
-        '<div class="cb-preview-math-col small muted">Select a card, paper stack, or excerpt to preview its statement and proof here.</div>' +
+        '<div class="cb-preview-math-col small muted">Select a card, source group, or excerpt to preview its statement and proof here.</div>' +
         '<div class="cb-preview-ctx-col"><div class="cb-prev-sec-lbl mono">ATTENTION &amp; CONTEXT</div><div class="small muted">No node selected.</div></div>';
     }
 

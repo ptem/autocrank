@@ -105,22 +105,41 @@
       .replace(/\\Theta(?![A-Za-z])/g, "Θ").replace(/\\Phi(?![A-Za-z])/g, "Φ").replace(/\\Psi(?![A-Za-z])/g, "Ψ")
       .replace(/\\Xi(?![A-Za-z])/g, "Ξ")
       .replace(/\\(?:le|leq)(?![A-Za-z])/g, "≤").replace(/\\(?:ge|geq)(?![A-Za-z])/g, "≥")
+      .replace(/\\nleq(?![A-Za-z])/g, "≰").replace(/\\ngeq(?![A-Za-z])/g, "≱")
       .replace(/\\(?:neq|ne)(?![A-Za-z])/g, "≠").replace(/\\equiv(?![A-Za-z])/g, "≡")
+      .replace(/\\nmid(?![A-Za-z])/g, "∤").replace(/\\mid(?![A-Za-z])/g, " | ")
       .replace(/\\in(?![A-Za-z])/g, "∈").replace(/\\notin(?![A-Za-z])/g, "∉")
       .replace(/\\(?:to|rightarrow)(?![A-Za-z])/g, "→").replace(/\\mapsto(?![A-Za-z])/g, "↦")
       .replace(/\\(?:implies|Rightarrow)(?![A-Za-z])/g, "⇒").replace(/\\(?:iff|Leftrightarrow)(?![A-Za-z])/g, "⇔")
       .replace(/\\subseteq(?![A-Za-z])/g, "⊆").replace(/\\supseteq(?![A-Za-z])/g, "⊇")
       .replace(/\\notsubset(?![A-Za-z])/g, "⊄").replace(/\\subset(?![A-Za-z])/g, "⊂").replace(/\\supset(?![A-Za-z])/g, "⊃")
-      .replace(/\\(?:ldots|cdots|dots)(?![A-Za-z])/g, "…").replace(/\\bullet(?![A-Za-z])/g, "•")
-      .replace(/\\cong(?![A-Za-z])/g, "≅").replace(/\\simeq(?![A-Za-z])/g, "≃").replace(/\\approx(?![A-Za-z])/g, "≈").replace(/\\sim(?![A-Za-z])/g, "∼")
+      .replace(/\\(?:ldots|cdots|dotsb|dotsc|dotsi|dotsm|dotso|dots)(?![A-Za-z])/g, "…").replace(/\\bullet(?![A-Za-z])/g, "•")
+      .replace(/\\ncong(?![A-Za-z])/g, "≇").replace(/\\cong(?![A-Za-z])/g, "≅").replace(/\\simeq(?![A-Za-z])/g, "≃").replace(/\\approx(?![A-Za-z])/g, "≈").replace(/\\nsim(?![A-Za-z])/g, "≁").replace(/\\sim(?![A-Za-z])/g, "∼")
       .replace(/\\otimes(?![A-Za-z])/g, "⊗").replace(/\\oplus(?![A-Za-z])/g, "⊕").replace(/\\circ(?![A-Za-z])/g, "∘")
       .replace(/\\setminus(?![A-Za-z])/g, "∖").replace(/\\(?:emptyset|varnothing)(?![A-Za-z])/g, "∅")
       .replace(/\\forall(?![A-Za-z])/g, "∀").replace(/\\exists(?![A-Za-z])/g, "∃")
-      .replace(/\\partial(?![A-Za-z])/g, "∂").replace(/\\nabla(?![A-Za-z])/g, "∇").replace(/\\mid(?![A-Za-z])/g, " | ")
+      .replace(/\\partial(?![A-Za-z])/g, "∂").replace(/\\nabla(?![A-Za-z])/g, "∇")
+      .replace(/\\nparallel(?![A-Za-z])/g, "∦").replace(/\\parallel(?![A-Za-z])/g, "∥").replace(/\\perp(?![A-Za-z])/g, "⊥")
+      .replace(/\\langle(?![A-Za-z])/g, "⟨").replace(/\\rangle(?![A-Za-z])/g, "⟩")
+      .replace(/\\lceil(?![A-Za-z])/g, "⌈").replace(/\\rceil(?![A-Za-z])/g, "⌉")
+      .replace(/\\lfloor(?![A-Za-z])/g, "⌊").replace(/\\rfloor(?![A-Za-z])/g, "⌋")
+      .replace(/\\propto(?![A-Za-z])/g, "∝").replace(/\\dagger(?![A-Za-z])/g, "†").replace(/\\star(?![A-Za-z])/g, "⋆")
+      .replace(/\\wedge(?![A-Za-z])/g, "∧").replace(/\\vee(?![A-Za-z])/g, "∨").replace(/\\(?:neg|lnot)(?![A-Za-z])/g, "¬")
+      .replace(/\\oint(?![A-Za-z])/g, "∮").replace(/\\int(?![A-Za-z])/g, "∫").replace(/\\colon(?![A-Za-z])/g, ":")
       .replace(/\\(?:cup|bigcup)(?![A-Za-z])/g, "∪").replace(/\\(?:cap|bigcap)(?![A-Za-z])/g, "∩")
       .replace(/\\pm(?![A-Za-z])/g, "±").replace(/\\mp(?![A-Za-z])/g, "∓").replace(/\\prod(?![A-Za-z])/g, "∏").replace(/\\coprod(?![A-Za-z])/g, "∐")
       .replace(/\\varprojlim(?![A-Za-z])/g, "lim←").replace(/\\varinjlim(?![A-Za-z])/g, "lim→")
       .replace(/\\infty(?![A-Za-z])/g, "∞").replace(/\\cdot(?![A-Za-z])/g, "·").replace(/\\times(?![A-Za-z])/g, "×").replace(/\\sum(?![A-Za-z])/g, "∑")
+      .replace(/\^\{([0-9+-]+)\}/g, function (_, inner) {
+        var sup = { "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "+": "⁺", "-": "⁻" };
+        return inner.split("").map(function (c) { return sup[c] || c; }).join("");
+      })
+      .replace(/\^([0-9])/g, function (_, d) { return "⁰¹²³⁴⁵⁶⁷⁸⁹"[parseInt(d, 10)] || ("^" + d); })
+      .replace(/_\{([0-9+-]+)\}/g, function (_, inner) {
+        var sub = { "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉", "+": "₊", "-": "₋" };
+        return inner.split("").map(function (c) { return sub[c] || c; }).join("");
+      })
+      .replace(/_([0-9])/g, function (_, d) { return "₀₁₂₃₄₅₆₇₈₉"[parseInt(d, 10)] || ("_" + d); })
       .replace(/_\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("_(" + inner + ")") : ("_" + inner); })
       .replace(/\^\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("^(" + inner + ")") : ("^" + inner); })
       .replace(/(^|[.:;])\s*-\s+/g, "$1 ")
@@ -1068,12 +1087,12 @@
     var visibleGroups = st.srcBucket === "all"
       ? [
           { key: "attention", label: "Needs attention", items: groups.attention, dot: "err", collapsible: false, paginated: false },
-          { key: "active", label: "Active threads", items: groups.active, dot: "live", collapsible: false, paginated: false },
+          { key: "active", label: "Ready in active threads", items: groups.active, dot: "live", collapsible: false, paginated: false },
           { key: "shelf", label: "Reference shelf", items: groups.shelf, dot: "ok", collapsible: !forceOpenShelf, paginated: true }
         ]
       : [{
           key: st.srcBucket,
-          label: st.srcBucket === "attention" ? "Needs attention" : st.srcBucket === "active" ? "Active threads" : "Reference shelf",
+          label: st.srcBucket === "attention" ? "Needs attention" : st.srcBucket === "active" ? "Ready in active threads" : "Reference shelf",
           items: groups[st.srcBucket] || [],
           dot: st.srcBucket === "attention" ? "err" : st.srcBucket === "active" ? "live" : "ok",
           collapsible: false,
@@ -1364,7 +1383,7 @@
     var tabsHtml = '<div class="lib-sub-tabs">'
       + '<button type="button" class="lib-sub-tab' + (st.srcBucket === "all" ? " is-active" : "") + '" data-src-bucket="all">All <span class="mono subtle">' + allSrcs.length + "</span></button>"
       + '<button type="button" class="lib-sub-tab' + (st.srcBucket === "attention" ? " is-active" : "") + '" data-src-bucket="attention">' + (allAtt ? '<span class="lib-dot warn"></span>' : "") + 'Needs attention <span class="mono subtle">' + allAtt + "</span></button>"
-      + '<button type="button" class="lib-sub-tab' + (st.srcBucket === "active" ? " is-active" : "") + '" data-src-bucket="active">Active threads <span class="mono subtle">' + allAct + "</span></button>"
+      + '<button type="button" class="lib-sub-tab' + (st.srcBucket === "active" ? " is-active" : "") + '" data-src-bucket="active">Ready (active) <span class="mono subtle">' + allAct + "</span></button>"
       + '<button type="button" class="lib-sub-tab' + (st.srcBucket === "shelf" ? " is-active" : "") + '" data-src-bucket="shelf">Shelf <span class="mono subtle">' + allShf + "</span></button>"
       + "</div>";
 

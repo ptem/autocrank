@@ -58,6 +58,27 @@ fn render_outcome_dots(outcomes: &BTreeMap<String, usize>) -> String {
     parts.join(" ")
 }
 
+fn format_task_type_label(raw: &str) -> String {
+    match raw {
+        "fidelity_check" => "Fidelity check".to_string(),
+        "referee" => "Referee".to_string(),
+        "cook" => "Cook".to_string(),
+        "dev" => "Dev".to_string(),
+        "slot_audit" => "Slot audit".to_string(),
+        "manuscript_verify" => "Manuscript verify".to_string(),
+        "explore" => "Explore".to_string(),
+        "triage" => "Triage".to_string(),
+        other => {
+            let spaced = other.replace('_', " ");
+            let mut chars = spaced.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 fn render_advanced_rigor_section(
     ws_stats: &WorkspaceProgressStats,
     advanced: &AdvancedLedgerStats,
@@ -106,11 +127,12 @@ fn render_advanced_rigor_section(
         ),
     ];
     if ws_stats.stale_check_after_referee > 0 {
+        let n = ws_stats.stale_check_after_referee;
         left_rows.push((
             "Post-referee drift",
             format!(
-                "{} card(s) with check modified since referee",
-                ws_stats.stale_check_after_referee
+                "{n} {} with check modified since referee",
+                if n == 1 { "card" } else { "cards" }
             ),
         ));
     }
@@ -305,7 +327,7 @@ fn render_advanced_sections(
   <td class="num">{inp}</td>
   <td class="num">{out}</td>
 </tr>"#,
-                task = escape_html(&t.task_type),
+                task = escape_html(&format_task_type_label(&t.task_type)),
                 runs = t.runs,
                 reqs = t.requests,
                 multi = t.multi_request_runs,
@@ -509,7 +531,7 @@ fn render_stats_ledger_section(
   <td class="num">{avg}</td>
   <td>{outcomes}</td>
 </tr>"#,
-            task = escape_html(&b.task_type),
+            task = escape_html(&format_task_type_label(&b.task_type)),
             model = escape_html(&b.model),
             effort = escape_html(&b.effort),
             runs = b.runs,
@@ -631,7 +653,7 @@ fn render_stats_recent_runs(entries: &[crate::ledger::RunLedgerEntry]) -> String
   <td><span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{outcome}</span></td>
 </tr>"#,
             ts = e.recorded_at.format("%m-%d %H:%M"),
-            task = escape_html(&e.task_type),
+            task = escape_html(&format_task_type_label(&e.task_type)),
             target = escape_html(&target),
             model = escape_html(&model_disp),
             effort = escape_html(e.effort.as_deref().unwrap_or("default")),

@@ -1328,14 +1328,19 @@
     }
     if (sBtn) sBtn.setAttribute("aria-expanded", ui.stashPopOpen ? "true" : "false");
 
-    // Gates slide-over drawer
+    // Gates side pane on desktop (> 1024px) or modal slide-over drawer on narrow viewports
     var rightEl = document.getElementById("ms-right");
     var wasGatesOpen = !!(rightEl && !rightEl.hidden);
-    if (rightEl) rightEl.hidden = !ui.gatesOpen;
+    var isOverlay = window.innerWidth <= 1024;
+    if (rightEl) {
+      rightEl.hidden = !ui.gatesOpen;
+      rightEl.setAttribute("role", isOverlay ? "dialog" : "complementary");
+      rightEl.setAttribute("aria-modal", isOverlay && ui.gatesOpen ? "true" : "false");
+    }
     var centerMain = document.getElementById("ms-center");
-    if (centerMain) centerMain.inert = !!ui.gatesOpen;
+    if (centerMain) centerMain.inert = !!(ui.gatesOpen && isOverlay);
     var backdrop = document.getElementById("ms-gates-backdrop");
-    if (backdrop) backdrop.hidden = !ui.gatesOpen;
+    if (backdrop) backdrop.hidden = !(ui.gatesOpen && isOverlay);
     var gatesBtn = document.getElementById("ms-gates-btn");
     if (gatesBtn) {
       gatesBtn.classList.toggle("is-toggled", ui.gatesOpen);
@@ -1968,13 +1973,32 @@
       return;
     }
     if (ev.key === "Escape") {
-      if (ui.gatesOpen) { ui.gatesOpen = false; applyUiState(); return; }
+      if (ui.gatesOpen) {
+        var isOverlayEsc = window.innerWidth <= 1024;
+        var rightElEsc = document.getElementById("ms-right");
+        var focusInGates = !!(rightElEsc && rightElEsc.contains(document.activeElement));
+        if (isOverlayEsc || !typing || focusInGates) {
+          ui.gatesOpen = false;
+          applyUiState();
+          return;
+        }
+      }
       if (typing) return;
       if (ui.ghostPopOpen || ui.stashPopOpen) { ui.ghostPopOpen = false; ui.stashPopOpen = false; applyUiState(); return; }
       if (ui.focusedSlot && !shell.querySelector(".ms-card-slab.is-editing")) { focusBeat(""); return; }
       if (ui.view === "tex" && texCtl) { texCtl.clearSourceJump(); }
     }
   });
+
+  if (typeof window.matchMedia === "function") {
+    var gatesMq = window.matchMedia("(max-width: 1024px)");
+    var onGatesBpChange = function () { if (ui.gatesOpen) applyUiState(); };
+    if (typeof gatesMq.addEventListener === "function") {
+      gatesMq.addEventListener("change", onGatesBpChange);
+    } else if (typeof gatesMq.addListener === "function") {
+      gatesMq.addListener(onGatesBpChange);
+    }
+  }
 
   // Shared bridge for sibling manuscript modules (slots, audits, PDF, Loom).
   window.Autocrank.manuscript = {

@@ -140,7 +140,7 @@ async fn board_preview_drawers_signoff_modal_and_static_export_omit_live_control
         r#"id="cb-preview-btn""#,
         r#"id="cb-preview-drawer""#,
         "slot-foot-right mono t-warn",
-        "1 sgn",
+        "1 sign-off",
         "top-sweep",
         "Hold Shift: peek sources",
         "Hold Ctrl: peek frontier",

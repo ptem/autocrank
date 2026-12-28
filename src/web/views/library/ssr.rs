@@ -119,6 +119,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
           <span class="small muted">Cached on this machine</span>
           <span class="small subtle" id="lib-add-spool-store-cnt"></span>
         </div>
+        <input type="search" class="ctrl-xs lib-spool-store-filter" id="lib-add-spool-store-filter" placeholder="Filter cached packs..." aria-label="Filter cached packs" hidden />
         <div class="lib-spool-store-list" id="lib-add-spool-store-list"></div>
       </div>
       <div class="lib-spool-dropzone" id="lib-add-spool-drop" role="button" tabindex="0">

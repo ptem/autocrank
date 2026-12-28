@@ -799,7 +799,14 @@
       var defs = d.scope.defaults || {};
       var dKeys = Object.keys(defs);
       if (dKeys.length) {
-        parts.push('<div class="small mono muted">Defaults: ' + dKeys.map(function (k) { return esc(k + "=" + defs[k]); }).join(", ") + "</div>");
+        var fmtDefaultPair = function (k, v) {
+          if (k === "natural_numbers" && v === "from_1") return "Natural numbers: 1, 2, …";
+          if (k === "natural_numbers" && v === "from_0") return "Natural numbers: 0, 1, …";
+          var kLbl = String(k).replace(/_/g, " ");
+          kLbl = kLbl.charAt(0).toUpperCase() + kLbl.slice(1);
+          return kLbl + ": " + String(v).replace(/_/g, " ");
+        };
+        parts.push('<div class="small muted"><strong>Defaults:</strong> ' + dKeys.map(function (k) { return esc(fmtDefaultPair(k, defs[k])); }).join(" · ") + "</div>");
       }
       if (syms.length) {
         var renderSymRow = function (s) {

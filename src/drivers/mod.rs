@@ -660,6 +660,16 @@ pub(super) fn is_safe_loopback_billing_url(raw: &str) -> bool {
         && u.fragment().is_none()
 }
 
+/// True when a driver routes over a metered non-loopback HTTP API that is blocked under
+/// `DriverBillingMode::QuotaOnly`.
+pub fn is_metered_http_driver(cfg: &DriverConfig) -> bool {
+    match cfg {
+        DriverConfig::Cli { .. } => false,
+        DriverConfig::Anthropic { .. } => true,
+        DriverConfig::OpenAiCompat { base_url, .. } => !is_safe_loopback_billing_url(base_url),
+    }
+}
+
 pub(super) fn redact_url_for_display(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(mut parsed) => {

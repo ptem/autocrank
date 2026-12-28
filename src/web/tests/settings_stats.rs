@@ -1255,20 +1255,21 @@ async fn settings_drivers_section_renders_and_persists_runner_billing() {
     init_workspace(root, "billing-ui", "t1", VerificationMode::Informal).unwrap();
     let app = TestApp::local_edit_with_csrf(root, "tok");
 
-    // Drivers section renders Runner billing radio group with Quota only default.
+    // Drivers section renders API billing guard radio group with Subscriptions only default.
     let html = app
         .get_ok("/settings?t=t1&section=drivers&scope=repo")
         .await;
     assert!(
-        html.contains("Runner billing"),
-        "expected Runner billing label on Drivers & Sync settings page"
+        html.contains("API billing guard"),
+        "expected API billing guard label on Drivers & Sync settings page"
     );
     assert!(
         html.contains(r#"name="driver_billing""#),
         "expected driver_billing radio inputs"
     );
-    assert!(html.contains("Quota only"));
+    assert!(html.contains("Subscriptions only"));
     assert!(html.contains("Allow API keys"));
+    assert!(html.contains("blocked (quota only)"));
 
     // Save allow_api_key override on repo scope via JSON form endpoint.
     let r_allow = app

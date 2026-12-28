@@ -238,13 +238,23 @@ impl ResolvedCustomTheme {
         }
     }
 
-    fn css_declarations(&self, indent: &str) -> String {
+    fn css_declarations(&self, indent: &str, surface_bg: &str, defaults: &Self) -> String {
+        let chrome_live = clamp_hex_contrast(&self.live, surface_bg, &defaults.live);
+        let chrome_ok = clamp_hex_contrast(&self.success, surface_bg, &defaults.success);
+        let chrome_warn = clamp_hex_contrast(&self.warning, surface_bg, &defaults.warning);
+        let chrome_err = clamp_hex_contrast(&self.error, surface_bg, &defaults.error);
+        let chrome_brand = clamp_hex_contrast(&self.brand, surface_bg, &defaults.brand);
         format!(
             "{indent}--live: {live};\n\
 {indent}--success: {ok};\n\
 {indent}--warning: {warn};\n\
 {indent}--error: {err};\n\
-{indent}--brand-accent: {brand};",
+{indent}--brand-accent: {brand};\n\
+{indent}--chrome-live: {chrome_live};\n\
+{indent}--chrome-success: {chrome_ok};\n\
+{indent}--chrome-warning: {chrome_warn};\n\
+{indent}--chrome-error: {chrome_err};\n\
+{indent}--chrome-brand: {chrome_brand};",
             live = self.live,
             ok = self.success,
             warn = self.warning,
@@ -273,11 +283,21 @@ impl Default for ResolvedDualCustomTheme {
 impl ResolvedDualCustomTheme {
     /// Emits strictly validated Light and Dark CSS override blocks for `:root[data-theme="custom"]`
     /// so `Light`, `Dark`, and `System` color schemes each use their dedicated palette.
-    /// All fields are normalized `#rrggbb` ASCII hex strings.
+    /// All fields are normalized `#rrggbb` ASCII hex strings clamped to >= 4.5:1 WCAG contrast
+    /// against their surface so structural chrome (brand mark, active nav underlines, legend dots)
+    /// never disappears on low-contrast custom hex overrides.
     pub fn to_inline_css(&self) -> String {
-        let light_decls = self.light.css_declarations("  ");
-        let dark_media_decls = self.dark.css_declarations("    ");
-        let dark_decls = self.dark.css_declarations("  ");
+        let def_light = ResolvedCustomTheme::default_light();
+        let def_dark = ResolvedCustomTheme::default_dark();
+        let light_decls = self
+            .light
+            .css_declarations("  ", CUSTOM_THEME_LIGHT_REF_BG, &def_light);
+        let dark_media_decls =
+            self.dark
+                .css_declarations("    ", CUSTOM_THEME_DARK_REF_BG, &def_dark);
+        let dark_decls = self
+            .dark
+            .css_declarations("  ", CUSTOM_THEME_DARK_REF_BG, &def_dark);
         format!(
             "<style id=\"autocrank-custom-theme\">\n\
 :root[data-theme=\"custom\"] {{\n\
@@ -294,6 +314,51 @@ impl ResolvedDualCustomTheme {
 </style>"
         )
     }
+}
+
+fn parse_rgb_hex(raw: &str) -> Option<(u8, u8, u8)> {
+    let norm = normalize_hex_color(raw)?;
+    let hex = &norm[1..];
+    Some((
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ))
+}
+
+/// Ensure a custom accent hex achieves at least `WCAG_AA_TEXT_MIN_RATIO` (4.5:1) against
+/// `bg_hex`. Passing colors are returned unchanged; low-contrast colors are nudged toward
+/// white (on dark surfaces) or black (on light surfaces) preserving hue, falling back to
+/// `fallback_hex` if needed.
+pub fn clamp_hex_contrast(fg_hex: &str, bg_hex: &str, fallback_hex: &str) -> String {
+    if wcag_contrast_ratio(fg_hex, bg_hex).is_some_and(|r| r >= WCAG_AA_TEXT_MIN_RATIO) {
+        return normalize_hex_color(fg_hex).unwrap_or_else(|| fallback_hex.to_string());
+    }
+    let Some((r, g, b)) = parse_rgb_hex(fg_hex) else {
+        return fallback_hex.to_string();
+    };
+    let Some((br, bg, bb)) = parse_rgb_hex(bg_hex) else {
+        return fallback_hex.to_string();
+    };
+    let bg_is_dark = (u16::from(br) + u16::from(bg) + u16::from(bb)) < 384;
+    let target = if bg_is_dark { 255.0 } else { 0.0 };
+    for step in 1..=20 {
+        let t = f64::from(step) / 20.0;
+        let nr = (f64::from(r) + (target - f64::from(r)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let ng = (f64::from(g) + (target - f64::from(g)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let nb = (f64::from(b) + (target - f64::from(b)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let cand = format!("#{nr:02x}{ng:02x}{nb:02x}");
+        if wcag_contrast_ratio(&cand, bg_hex).is_some_and(|ratio| ratio >= WCAG_AA_TEXT_MIN_RATIO) {
+            return cand;
+        }
+    }
+    fallback_hex.to_string()
 }
 
 /// Compute exact WCAG 2.1 contrast ratio (`1.0` to `21.0`) between two CSS hex colors.
@@ -1463,6 +1528,18 @@ mod tests {
                 );
             }
         }
+
+        // Low-contrast custom hex overrides are clamped to >= 4.5:1 in emitted CSS.
+        let clamped_light = clamp_hex_contrast("#f5f5f5", CUSTOM_THEME_LIGHT_REF_BG, "#c2410c");
+        assert!(
+            wcag_contrast_ratio(&clamped_light, CUSTOM_THEME_LIGHT_REF_BG).unwrap()
+                >= WCAG_AA_TEXT_MIN_RATIO
+        );
+        let clamped_dark = clamp_hex_contrast("#15171c", CUSTOM_THEME_DARK_REF_BG, "#e85d26");
+        assert!(
+            wcag_contrast_ratio(&clamped_dark, CUSTOM_THEME_DARK_REF_BG).unwrap()
+                >= WCAG_AA_TEXT_MIN_RATIO
+        );
 
         let def_eff = resolve_effective_settings(
             &ProjectConfig::default(),
