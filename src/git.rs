@@ -322,6 +322,16 @@ impl GitBatchReader {
             .map(|b| String::from_utf8_lossy(b).into_owned())
     }
 
+    /// Read a raw Git object by SHA/OID (used for unmerged index stage blobs).
+    pub(crate) fn read_oid_utf8(&mut self, oid: &str) -> Option<String> {
+        let trimmed = oid.trim();
+        if !is_safe_git_oid_or_head(trimmed) {
+            return None;
+        }
+        self.read_spec(trimmed)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+    }
+
     fn ensure_started(&mut self) -> bool {
         if self.child.is_some() {
             return true;

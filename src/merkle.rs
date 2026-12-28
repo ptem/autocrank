@@ -314,6 +314,11 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
     // 3. Partition results back into per-thread evaluations + workspace diagnostics.
     let mut global_diags = ws.parse_errors.clone();
     global_diags.extend(ws.library.parse_errors.iter().cloned());
+    for mount in &ws.spools.corrupt_pins {
+        global_diags.push(format!(
+            "corrupt spool pin file `.evidence/_spools/{mount}.json`"
+        ));
+    }
 
     let mut threads: BTreeMap<String, ThreadEvaluation> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
@@ -5408,10 +5413,12 @@ Formal.
             None,
             Some(&ev_fail),
             Some(&ev_only_pass),
-            Some(&canonical_h),
-            &all_legacy,
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
+            &crate::merge::EvidenceMergeCtx {
+                current_merkle_hash: Some(&canonical_h),
+                legacy_merkle_hashes: &all_legacy,
+                card_kind: Some(CardKind::Claim),
+                ..Default::default()
+            },
         ) else {
             panic!("expected clean evidence merge");
         };

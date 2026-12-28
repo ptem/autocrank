@@ -706,7 +706,8 @@ pub async fn commit_workspace_changes_checked(
         );
     }
 
-    let (hard_errs, _) = crate::sync::check_structural_gate(ws_root, &BTreeSet::new(), false);
+    let (hard_errs, _) =
+        crate::sync::check_structural_gate(ws_root, &crate::sync::RemoteBrokenLocks::new(), false);
     if !hard_errs.is_empty() {
         bail!(
             "Cannot commit due to workspace structural error(s):\n  - {}",

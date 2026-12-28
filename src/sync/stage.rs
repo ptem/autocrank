@@ -113,6 +113,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
             norm,
             "project.toml"
                 | "conventions.toml"
+                | "spools.toml"
                 | "README.md"
                 | "flake.nix"
                 | "flake.lock"
@@ -308,29 +309,44 @@ pub(super) async fn stage_unstaged_allowlisted_repairs(root: &Path) -> Result<()
     Ok(())
 }
 
-pub(super) async fn unmerged_paths_with_stages(
+pub(super) type UnmergedStageOids = (Option<String>, Option<String>, Option<String>);
+
+pub(super) async fn unmerged_stage_oids(
     root: &Path,
-) -> Result<BTreeMap<String, (bool, bool, bool)>> {
+) -> Result<BTreeMap<String, UnmergedStageOids>> {
     let out = run_git_ok(root, &["ls-files", "-u", "-z"], None).await?;
-    let mut map: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
+    let mut map: BTreeMap<String, UnmergedStageOids> = BTreeMap::new();
     for item in out.split('\0').filter(|s| !s.is_empty()) {
         let Some((meta, path)) = item.split_once('\t') else {
             continue;
         };
-        let stage = meta
-            .split_whitespace()
-            .last()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(0);
-        let entry = map.entry(path.to_string()).or_insert((false, false, false));
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        let Some(stage) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+            continue;
+        };
+        let entry = map.entry(path.to_string()).or_insert((None, None, None));
         match stage {
-            1 => entry.0 = true,
-            2 => entry.1 = true,
-            3 => entry.2 = true,
+            1 => entry.0 = Some(oid.to_string()),
+            2 => entry.1 = Some(oid.to_string()),
+            3 => entry.2 = Some(oid.to_string()),
             _ => {}
         }
     }
     Ok(map)
+}
+
+pub(super) async fn unmerged_paths_with_stages(
+    root: &Path,
+) -> Result<BTreeMap<String, (bool, bool, bool)>> {
+    Ok(unmerged_stage_oids(root)
+        .await?
+        .into_iter()
+        .map(|(p, (s1, s2, s3))| (p, (s1.is_some(), s2.is_some(), s3.is_some())))
+        .collect())
 }
 
 pub(crate) fn generate_math_commit_message(

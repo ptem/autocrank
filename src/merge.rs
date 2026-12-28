@@ -5,9 +5,10 @@ pub use thread_toml::merge_structured_toml_3way;
 
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
-    CardKind, CheckFailureEntry, CheckFailureKind, CheckReceipt, EvidenceFile, HumanSignoff,
-    RefereeRecord, is_dead_end_cx_witness_receipt, sort_and_dedup_check_failure_history,
-    sort_and_dedup_referee_history, sort_and_dedup_statement_history,
+    CardKind, CheckFailureEntry, CheckFailureKind, CheckReceipt, CheckSpec, EvidenceFile,
+    HumanSignoff, RefereeRecord, is_dead_end_cx_witness_receipt,
+    sort_and_dedup_check_failure_history, sort_and_dedup_referee_history,
+    sort_and_dedup_statement_history,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -628,13 +629,18 @@ fn hash_matches_current(
 fn pick_check_receipt(
     o: &CheckReceipt,
     t: &CheckReceipt,
-    current_merkle_hash: Option<&str>,
-    legacy_merkle_hashes: &[&str],
+    ctx: &EvidenceMergeCtx<'_>,
     current_file_hash: Option<&str>,
+    current_spec: Option<&CheckSpec>,
 ) -> CheckReceipt {
     let is_current = |r: &CheckReceipt| -> bool {
-        hash_matches_current(&r.claim_hash, current_merkle_hash, legacy_merkle_hashes)
-            && current_file_hash.is_some_and(|fh| r.file_hash == fh)
+        hash_matches_current(
+            &r.claim_hash,
+            ctx.current_merkle_hash,
+            ctx.legacy_merkle_hashes,
+        ) && current_file_hash.is_some_and(|fh| r.file_hash == fh)
+            && current_spec
+                .is_none_or(|spec| crate::merkle::is_check_receipt_valid_for_spec(spec, r))
     };
     let oc = is_current(o);
     let tc = is_current(t);
@@ -670,8 +676,7 @@ fn pick_check_receipt(
 fn merge_referee_passes(
     o: &EvidenceFile,
     t: &EvidenceFile,
-    current_merkle_hash: Option<&str>,
-    legacy_merkle_hashes: &[&str],
+    ctx: &EvidenceMergeCtx<'_>,
 ) -> (Option<RefereeRecord>, Vec<RefereeRecord>) {
     let mut all: Vec<RefereeRecord> = o
         .all_referee_passes()
@@ -683,12 +688,20 @@ fn merge_referee_passes(
         return (None, Vec::new());
     }
 
-    let any_current = all
-        .iter()
-        .any(|p| hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hashes));
+    let any_current = all.iter().any(|p| {
+        hash_matches_current(
+            &p.claim_hash,
+            ctx.current_merkle_hash,
+            ctx.legacy_merkle_hashes,
+        )
+    });
     if any_current {
         all.retain(|p| {
-            hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hashes)
+            hash_matches_current(
+                &p.claim_hash,
+                ctx.current_merkle_hash,
+                ctx.legacy_merkle_hashes,
+            )
         });
     } else {
         let target_hash = all
@@ -705,14 +718,23 @@ fn merge_referee_passes(
     if all.iter().any(|p| !p.is_precheck()) {
         all.retain(|p| !p.is_precheck());
     }
-    // Apply the same commutative check-only GAP supersession rule as `record_referee_pass_with_context`:
-    // drop a check-only GAP iff a strictly newer non-precheck pass on the same revision audited
-    // different `check_file_hashes`. Mathematical proof GAPs, ABSTAINs, FAILs, and legacy untagged
-    // GAPs always survive.
+    // Check-only GAP supersession: when post-merge `current_check_hashes` are known, a check-only
+    // GAP auditing the current checks MUST survive regardless of wall-clock timestamps on stale
+    // passes, and a stale check-only GAP is superseded only by a strictly newer non-precheck pass
+    // matching the post-merge checks. Mathematical proof GAPs, ABSTAINs, FAILs, and legacy
+    // untagged GAPs always survive.
     let snapshot: Vec<RefereeRecord> = all.clone();
     all.retain(|p| {
         if !p.is_check_only_gap() {
             return true;
+        }
+        if let Some(cur) = ctx.current_check_hashes {
+            if p.check_file_hashes == *cur {
+                return true;
+            }
+            return !snapshot.iter().any(|q| {
+                !q.is_precheck() && q.recorded_at > p.recorded_at && q.check_file_hashes == *cur
+            });
         }
         !snapshot.iter().any(|q| {
             !q.is_precheck()
@@ -853,15 +875,37 @@ pub(super) fn merge_extra_json_maps(
     }
 }
 
+/// Post-merge workspace context passed into [`merge_evidence_3way`].
+#[derive(Debug, Default)]
+pub struct EvidenceMergeCtx<'a> {
+    pub current_merkle_hash: Option<&'a str>,
+    pub legacy_merkle_hashes: &'a [&'a str],
+    /// Post-merge on-disk check file hashes (`Some(&empty)` when the card exists with zero
+    /// checks; `None` when absent or unknown).
+    pub current_check_hashes: Option<&'a BTreeMap<String, String>>,
+    /// Post-merge `[[checks]]` specs keyed by `check_id` for `kind`, `spec_hash`, and Lean axiom
+    /// validation during check-receipt currency comparison.
+    pub current_check_specs: Option<&'a BTreeMap<String, CheckSpec>>,
+    pub card_kind: Option<CardKind>,
+    /// True only when the post-merge workspace loaded cleanly and the owning card file no longer
+    /// exists on disk, preventing deleted cards from resurrecting orphaned receipts.
+    pub card_deleted: bool,
+}
+
 pub fn merge_evidence_3way(
     base: Option<&EvidenceFile>,
     ours: Option<&EvidenceFile>,
     theirs: Option<&EvidenceFile>,
-    current_merkle_hash: Option<&str>,
-    legacy_merkle_hashes: &[&str],
-    current_check_hashes: &BTreeMap<String, String>,
-    card_kind: Option<CardKind>,
+    ctx: &EvidenceMergeCtx<'_>,
 ) -> MergeOutcome<EvidenceFile> {
+    let EvidenceMergeCtx {
+        current_merkle_hash,
+        legacy_merkle_hashes,
+        current_check_hashes,
+        current_check_specs,
+        card_kind,
+        card_deleted,
+    } = *ctx;
     if ours.is_none() && theirs.is_none() {
         return MergeOutcome::Deleted;
     }
@@ -895,13 +939,13 @@ pub fn merge_evidence_3way(
             && *extra == c.extra
     };
     if let (Some(o), None) = (ours, theirs) {
-        if base.is_some_and(|bv| ev_eq(o, bv)) {
+        if card_deleted || base.is_some_and(|bv| ev_eq(o, bv)) {
             return MergeOutcome::Deleted;
         }
         return MergeOutcome::Clean(o.clone());
     }
     if let (None, Some(t)) = (ours, theirs) {
-        if base.is_some_and(|bv| ev_eq(t, bv)) {
+        if card_deleted || base.is_some_and(|bv| ev_eq(t, bv)) {
             return MergeOutcome::Deleted;
         }
         return MergeOutcome::Clean(t.clone());
@@ -925,10 +969,13 @@ pub fn merge_evidence_3way(
             }
             MergePick::Take(None) => {}
             MergePick::Diverged(Some(or), Some(tr)) => {
-                let cur_fh = current_check_hashes.get(*cid).map(String::as_str);
+                let cur_fh = current_check_hashes
+                    .and_then(|m| m.get(*cid))
+                    .map(String::as_str);
+                let cur_spec = current_check_specs.and_then(|m| m.get(*cid));
                 merged_checks.insert(
                     (*cid).clone(),
-                    pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hashes, cur_fh),
+                    pick_check_receipt(or, tr, ctx, cur_fh, cur_spec),
                 );
             }
             MergePick::Diverged(ov, tv) => {
@@ -948,7 +995,7 @@ pub fn merge_evidence_3way(
         } else if t.referee == b.referee && referee_passes_eq(t, b) {
             canonical_referee_slot(o)
         } else {
-            merge_referee_passes(o, t, current_merkle_hash, legacy_merkle_hashes)
+            merge_referee_passes(o, t, ctx)
         };
 
     // 3. Merge `human_signoff`.
@@ -1292,10 +1339,11 @@ mod tests {
             None,
             Some(&ours),
             Some(&theirs),
-            Some("H1"),
-            &[],
-            &cur_files,
-            None,
+            &EvidenceMergeCtx {
+                current_merkle_hash: Some("H1"),
+                current_check_hashes: Some(&cur_files),
+                ..Default::default()
+            },
         ) else {
             panic!("expected clean evidence merge");
         };
@@ -1335,10 +1383,12 @@ mod tests {
             None,
             Some(&ours),
             Some(&legacy_fail),
-            Some("H1"),
-            &["H1_LEGACY"],
-            &cur_files,
-            None,
+            &EvidenceMergeCtx {
+                current_merkle_hash: Some("H1"),
+                legacy_merkle_hashes: &["H1_LEGACY"],
+                current_check_hashes: Some(&cur_files),
+                ..Default::default()
+            },
         ) else {
             panic!("expected clean legacy+canonical merge");
         };
@@ -1362,10 +1412,11 @@ mod tests {
                 None,
                 Some(&lock_a),
                 Some(&lock_b),
-                Some("H1"),
-                &[],
-                &cur_files,
-                None,
+                &EvidenceMergeCtx {
+                    current_merkle_hash: Some("H1"),
+                    current_check_hashes: Some(&cur_files),
+                    ..Default::default()
+                },
             ),
             MergeOutcome::Conflict { .. }
         ));
@@ -1375,10 +1426,11 @@ mod tests {
             Some(&EvidenceFile::default()),
             Some(&lock_a),
             Some(&EvidenceFile::default()),
-            Some("H1"),
-            &[],
-            &cur_files,
-            None,
+            &EvidenceMergeCtx {
+                current_merkle_hash: Some("H1"),
+                current_check_hashes: Some(&cur_files),
+                ..Default::default()
+            },
         ) else {
             panic!("expected single-side lock to merge cleanly");
         };
@@ -1399,10 +1451,10 @@ mod tests {
             Some(&base_v1_lock),
             Some(&ours_unlock),
             Some(&theirs_v2_lock),
-            None,
-            &[],
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
+            &EvidenceMergeCtx {
+                card_kind: Some(CardKind::Claim),
+                ..Default::default()
+            },
         );
         assert!(
             matches!(orphan_attempt, MergeOutcome::Conflict { .. }),
@@ -1578,26 +1630,19 @@ mod tests {
             ..Default::default()
         };
         let cur_files = BTreeMap::new();
-        let MergeOutcome::Clean(m_ot) = merge_evidence_3way(
-            None,
-            Some(&ours),
-            Some(&theirs),
-            Some("H2"),
-            &[],
-            &cur_files,
-            None,
-        ) else {
+        let ev_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H2"),
+            current_check_hashes: Some(&cur_files),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(m_ot) =
+            merge_evidence_3way(None, Some(&ours), Some(&theirs), &ev_ctx)
+        else {
             panic!("expected clean merge");
         };
-        let MergeOutcome::Clean(m_to) = merge_evidence_3way(
-            None,
-            Some(&theirs),
-            Some(&ours),
-            Some("H2"),
-            &[],
-            &cur_files,
-            None,
-        ) else {
+        let MergeOutcome::Clean(m_to) =
+            merge_evidence_3way(None, Some(&theirs), Some(&ours), &ev_ctx)
+        else {
             panic!("expected clean commutative merge");
         };
         assert_eq!(m_ot.referee_history.len(), 2);
@@ -1607,15 +1652,9 @@ mod tests {
 
         // Modify/delete check: adding statement_history on ours vs deleting on theirs MUST NOT delete.
         let base = EvidenceFile::default();
-        let MergeOutcome::Clean(kept) = merge_evidence_3way(
-            Some(&base),
-            Some(&ours),
-            None,
-            Some("H2"),
-            &[],
-            &cur_files,
-            None,
-        ) else {
+        let MergeOutcome::Clean(kept) =
+            merge_evidence_3way(Some(&base), Some(&ours), None, &ev_ctx)
+        else {
             panic!("expected modified history to survive remote deletion");
         };
         assert_eq!(kept.statement_history, vec![s1]);
@@ -1635,14 +1674,17 @@ mod tests {
             .checks
             .insert("cx".into(), mk_check("cx", "H2", "F2", true, 60));
 
+        let claim_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H2"),
+            current_check_hashes: Some(&cur_files),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
         let MergeOutcome::Clean(m_ot) = merge_evidence_3way(
             None,
             Some(&legacy_fail_side),
             Some(&fixed_pass_side),
-            Some("H2"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
+            &claim_ctx,
         ) else {
             panic!("expected clean merge");
         };
@@ -1650,10 +1692,7 @@ mod tests {
             None,
             Some(&fixed_pass_side),
             Some(&legacy_fail_side),
-            Some("H2"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
+            &claim_ctx,
         ) else {
             panic!("expected clean commutative merge");
         };
@@ -1667,10 +1706,12 @@ mod tests {
             None,
             Some(&legacy_fail_side),
             Some(&fixed_pass_side),
-            Some("H2"),
-            &[],
-            &cur_files,
-            Some(CardKind::DeadEnd),
+            &EvidenceMergeCtx {
+                current_merkle_hash: Some("H2"),
+                current_check_hashes: Some(&cur_files),
+                card_kind: Some(CardKind::DeadEnd),
+                ..Default::default()
+            },
         ) else {
             panic!("expected clean dead-end merge");
         };
@@ -1690,10 +1731,7 @@ mod tests {
             None,
             Some(&restamp_side),
             Some(&fixed_pass_side),
-            Some("H2"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
+            &claim_ctx,
         ) else {
             panic!("expected clean restamp merge");
         };
@@ -1710,10 +1748,7 @@ mod tests {
             Some(&legacy_fail_side),
             Some(&legacy_fail_side),
             Some(&EvidenceFile::default()),
-            Some("H2"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
+            &claim_ctx,
         ) else {
             panic!("expected clean remote check delete merge");
         };
@@ -1721,15 +1756,9 @@ mod tests {
         assert_eq!(m_del_chk.check_failure_history.len(), 1);
 
         let base_empty = EvidenceFile::default();
-        let MergeOutcome::Clean(m_keep_file) = merge_evidence_3way(
-            Some(&base_empty),
-            Some(&restamp_side),
-            None,
-            Some("H2"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
-        ) else {
+        let MergeOutcome::Clean(m_keep_file) =
+            merge_evidence_3way(Some(&base_empty), Some(&restamp_side), None, &claim_ctx)
+        else {
             panic!("expected added check_failure_history to survive remote file deletion");
         };
         assert_eq!(m_keep_file.check_failure_history.len(), 1);
@@ -1756,26 +1785,20 @@ mod tests {
         // Tied timestamp: deterministic commutative tie-break by signed_by.
         let hs_a = mk_hs(Some("Alice"), t0);
         let hs_b = mk_hs(Some("Bob"), t0);
-        let MergeOutcome::Clean(m_ab) = merge_evidence_3way(
-            None,
-            Some(&hs_a),
-            Some(&hs_b),
-            Some("H1"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
-        ) else {
+        let hs_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            current_check_hashes: Some(&cur_files),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(m_ab) =
+            merge_evidence_3way(None, Some(&hs_a), Some(&hs_b), &hs_ctx)
+        else {
             panic!("expected clean signoff merge");
         };
-        let MergeOutcome::Clean(m_ba) = merge_evidence_3way(
-            None,
-            Some(&hs_b),
-            Some(&hs_a),
-            Some("H1"),
-            &[],
-            &cur_files,
-            Some(CardKind::Claim),
-        ) else {
+        let MergeOutcome::Clean(m_ba) =
+            merge_evidence_3way(None, Some(&hs_b), Some(&hs_a), &hs_ctx)
+        else {
             panic!("expected clean commutative signoff merge");
         };
         assert_eq!(m_ab.human_signoff, m_ba.human_signoff);
@@ -1842,7 +1865,12 @@ mod tests {
     fn merge_referee_passes_supersedes_check_only_gap_and_retains_math_gap_commutatively() {
         use crate::model::SubcheckStatus;
         let t0 = Utc::now();
-        let empty_chks: BTreeMap<String, String> = BTreeMap::new();
+        let new_chks: BTreeMap<String, String> = BTreeMap::from([("c1".into(), "new_chk".into())]);
+        let new_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            current_check_hashes: Some(&new_chks),
+            ..Default::default()
+        };
         let mk = |verdict: RefereeVerdict,
                   dt_secs: i64,
                   chk_h: &str,
@@ -1886,26 +1914,14 @@ mod tests {
             )),
             ..Default::default()
         };
-        let MergeOutcome::Clean(m_ab) = merge_evidence_3way(
-            None,
-            Some(&ours),
-            Some(&theirs),
-            Some("H1"),
-            &[],
-            &empty_chks,
-            None,
-        ) else {
+        let MergeOutcome::Clean(m_ab) =
+            merge_evidence_3way(None, Some(&ours), Some(&theirs), &new_ctx)
+        else {
             panic!("expected clean merge");
         };
-        let MergeOutcome::Clean(m_ba) = merge_evidence_3way(
-            None,
-            Some(&theirs),
-            Some(&ours),
-            Some("H1"),
-            &[],
-            &empty_chks,
-            None,
-        ) else {
+        let MergeOutcome::Clean(m_ba) =
+            merge_evidence_3way(None, Some(&theirs), Some(&ours), &new_ctx)
+        else {
             panic!("expected clean commutative merge");
         };
         assert_eq!(m_ab.referee.as_ref().unwrap().verdict, RefereeVerdict::Pass);
@@ -1922,26 +1938,14 @@ mod tests {
             )),
             ..Default::default()
         };
-        let MergeOutcome::Clean(m_math_ab) = merge_evidence_3way(
-            None,
-            Some(&ours_math),
-            Some(&theirs),
-            Some("H1"),
-            &[],
-            &empty_chks,
-            None,
-        ) else {
+        let MergeOutcome::Clean(m_math_ab) =
+            merge_evidence_3way(None, Some(&ours_math), Some(&theirs), &new_ctx)
+        else {
             panic!("expected clean math gap merge");
         };
-        let MergeOutcome::Clean(m_math_ba) = merge_evidence_3way(
-            None,
-            Some(&theirs),
-            Some(&ours_math),
-            Some("H1"),
-            &[],
-            &empty_chks,
-            None,
-        ) else {
+        let MergeOutcome::Clean(m_math_ba) =
+            merge_evidence_3way(None, Some(&theirs), Some(&ours_math), &new_ctx)
+        else {
             panic!("expected clean commutative math gap merge");
         };
         assert_eq!(
@@ -1961,21 +1965,220 @@ mod tests {
             )),
             ..Default::default()
         };
-        let MergeOutcome::Clean(m_abst) = merge_evidence_3way(
-            None,
-            Some(&ours_abst),
-            Some(&theirs),
-            Some("H1"),
-            &[],
-            &empty_chks,
-            None,
-        ) else {
+        let MergeOutcome::Clean(m_abst) =
+            merge_evidence_3way(None, Some(&ours_abst), Some(&theirs), &new_ctx)
+        else {
             panic!("expected clean abstain merge");
         };
         assert_eq!(
             m_abst.referee.as_ref().unwrap().verdict,
             RefereeVerdict::Abstain
         );
+    }
+
+    #[test]
+    fn merge_referee_passes_retains_current_check_only_gap_over_newer_stale_pass() {
+        use crate::model::SubcheckStatus;
+        let t0 = Utc::now();
+        let mk = |verdict: RefereeVerdict,
+                  dt_secs: i64,
+                  chk_h: &str,
+                  proof_audit: Option<SubcheckStatus>,
+                  check_audit: Option<SubcheckStatus>| RefereeRecord {
+            verdict,
+            claim_hash: "H1".into(),
+            reviewer: "driver:test".into(),
+            driver: Some("test".into()),
+            model: None,
+            model_family: None,
+            effort: None,
+            notes: format!("{verdict} on {chk_h}"),
+            recorded_at: t0 + chrono::Duration::seconds(dt_secs),
+            check_file_hashes: BTreeMap::from([("py1".into(), chk_h.into())]),
+            unanchored_quote: false,
+            proof_audit,
+            check_audit,
+            excerpt_coverage: Some(SubcheckStatus::Na),
+            eval_runs: Vec::new(),
+        };
+
+        // 1. Check-only GAP on CURRENT F1 at t0 MUST survive newer PASS on STALE F0 at t0+10.
+        let cur_f1 = BTreeMap::from([("py1".into(), "F1".into())]);
+        let ctx_f1 = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            current_check_hashes: Some(&cur_f1),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
+        let gap_on_f1 = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Gap,
+                0,
+                "F1",
+                Some(SubcheckStatus::Pass),
+                Some(SubcheckStatus::Fail),
+            )),
+            ..Default::default()
+        };
+        let stale_pass_on_f0 = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Pass,
+                10,
+                "F0",
+                Some(SubcheckStatus::Pass),
+                Some(SubcheckStatus::Pass),
+            )),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(ab) =
+            merge_evidence_3way(None, Some(&gap_on_f1), Some(&stale_pass_on_f0), &ctx_f1)
+        else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(ba) =
+            merge_evidence_3way(None, Some(&stale_pass_on_f0), Some(&gap_on_f1), &ctx_f1)
+        else {
+            panic!("expected clean commutative merge");
+        };
+        assert_eq!(ab.referee.as_ref().unwrap().verdict, RefereeVerdict::Gap);
+        assert_eq!(ab.referee, ba.referee);
+
+        // 2. When disk moved to F2, a newer PASS on stale F1 must NOT drop a check-only GAP on F0.
+        let cur_f2 = BTreeMap::from([("py1".into(), "F2".into())]);
+        let ctx_f2 = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            current_check_hashes: Some(&cur_f2),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
+        let gap_on_f0 = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Gap,
+                0,
+                "F0",
+                Some(SubcheckStatus::Pass),
+                Some(SubcheckStatus::Fail),
+            )),
+            ..Default::default()
+        };
+        let pass_on_f1 = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Pass,
+                10,
+                "F1",
+                Some(SubcheckStatus::Pass),
+                Some(SubcheckStatus::Pass),
+            )),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(ab2) =
+            merge_evidence_3way(None, Some(&gap_on_f0), Some(&pass_on_f1), &ctx_f2)
+        else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(ba2) =
+            merge_evidence_3way(None, Some(&pass_on_f1), Some(&gap_on_f0), &ctx_f2)
+        else {
+            panic!("expected clean commutative merge");
+        };
+        assert_eq!(ab2.referee.as_ref().unwrap().verdict, RefereeVerdict::Gap);
+        assert_eq!(ab2.referee, ba2.referee);
+    }
+
+    #[test]
+    fn pick_check_receipt_prefers_valid_spec_hash_and_kind_commutatively() {
+        use crate::model::CheckKind;
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cur_files = BTreeMap::from([("py1".into(), "F1".into())]);
+
+        let spec_falsify_py = CheckSpec {
+            id: "py1".into(),
+            kind: CheckKind::Falsification,
+            runner: Some("py".into()),
+            path: "checks/py1.py".into(),
+            target: None,
+            module: None,
+            fresh_checker: false,
+            description: String::new(),
+        };
+        let spec_old_sanity = CheckSpec {
+            kind: CheckKind::Sanity,
+            ..spec_falsify_py.clone()
+        };
+        let spec_old_sh = CheckSpec {
+            runner: Some("sh".into()),
+            ..spec_falsify_py.clone()
+        };
+        let cur_specs = BTreeMap::from([("py1".into(), spec_falsify_py.clone())]);
+        let ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            current_check_hashes: Some(&cur_files),
+            current_check_specs: Some(&cur_specs),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
+
+        let mk_rec = |spec: &CheckSpec, passed: bool, dt_secs: i64| {
+            let mut r = mk_check("py1", "H1", "F1", passed, dt_secs);
+            r.kind = spec.kind;
+            r.spec_hash = Some(spec.spec_hash());
+            r.ran_at = t0 + chrono::Duration::seconds(dt_secs);
+            if !passed {
+                r.failure_kind = Some(CheckFailureKind::Counterexample);
+            }
+            r
+        };
+
+        // 1. Current falsification PASS beats newer stale sanity PASS (same claim_hash & file_hash).
+        let cur_pass = EvidenceFile {
+            checks: BTreeMap::from([("py1".into(), mk_rec(&spec_falsify_py, true, 0))]),
+            ..Default::default()
+        };
+        let stale_sanity_pass = EvidenceFile {
+            checks: BTreeMap::from([("py1".into(), mk_rec(&spec_old_sanity, true, 60))]),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(ab) =
+            merge_evidence_3way(None, Some(&cur_pass), Some(&stale_sanity_pass), &ctx)
+        else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(ba) =
+            merge_evidence_3way(None, Some(&stale_sanity_pass), Some(&cur_pass), &ctx)
+        else {
+            panic!("expected clean merge");
+        };
+        assert_eq!(ab.checks["py1"].kind, CheckKind::Falsification);
+        assert_eq!(
+            ab.checks["py1"].spec_hash.as_deref(),
+            Some(spec_falsify_py.spec_hash().as_str())
+        );
+        assert_eq!(ab.checks, ba.checks);
+
+        // 2. Current runner=py PASS beats older stale runner=sh FAIL (stale failure backfilled).
+        let stale_sh_fail = EvidenceFile {
+            checks: BTreeMap::from([("py1".into(), mk_rec(&spec_old_sh, false, -60))]),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(ab2) =
+            merge_evidence_3way(None, Some(&cur_pass), Some(&stale_sh_fail), &ctx)
+        else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(ba2) =
+            merge_evidence_3way(None, Some(&stale_sh_fail), Some(&cur_pass), &ctx)
+        else {
+            panic!("expected clean merge");
+        };
+        assert!(ab2.checks["py1"].passed);
+        assert_eq!(
+            ab2.checks["py1"].spec_hash.as_deref(),
+            Some(spec_falsify_py.spec_hash().as_str())
+        );
+        assert_eq!(ab2.checks, ba2.checks);
+        assert_eq!(ab2.check_failure_history.len(), 1);
     }
 
     #[test]
@@ -2176,24 +2379,14 @@ mod tests {
         });
 
         let check_hashes = BTreeMap::from([("c1".into(), "F1".into()), ("c2".into(), "F2".into())]);
-        let ev_ab = merge_evidence_3way(
-            None,
-            Some(&ev_o),
-            Some(&ev_t),
-            Some("H1"),
-            &[],
-            &check_hashes,
-            Some(CardKind::Claim),
-        );
-        let ev_ba = merge_evidence_3way(
-            None,
-            Some(&ev_t),
-            Some(&ev_o),
-            Some("H1"),
-            &[],
-            &check_hashes,
-            Some(CardKind::Claim),
-        );
+        let ev_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            current_check_hashes: Some(&check_hashes),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
+        let ev_ab = merge_evidence_3way(None, Some(&ev_o), Some(&ev_t), &ev_ctx);
+        let ev_ba = merge_evidence_3way(None, Some(&ev_t), Some(&ev_o), &ev_ctx);
         let (MergeOutcome::Clean(m_ab), MergeOutcome::Clean(m_ba)) = (&ev_ab, &ev_ba) else {
             panic!("expected clean commutative evidence merges");
         };
@@ -2233,10 +2426,11 @@ mod tests {
             None,
             Some(&pre_ev),
             Some(&real_ev),
-            Some("H1"),
-            &[],
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
+            &EvidenceMergeCtx {
+                current_merkle_hash: Some("H1"),
+                card_kind: Some(CardKind::Claim),
+                ..Default::default()
+            },
         ) else {
             panic!("expected clean precheck supersession");
         };
@@ -2251,15 +2445,7 @@ mod tests {
         let mut cx_t = EvidenceFile::default();
         cx_t.extra.insert("future_k".into(), serde_json::json!("b"));
         assert!(matches!(
-            merge_evidence_3way(
-                None,
-                Some(&cx_o),
-                Some(&cx_t),
-                None,
-                &[],
-                &BTreeMap::new(),
-                None
-            ),
+            merge_evidence_3way(None, Some(&cx_o), Some(&cx_t), &EvidenceMergeCtx::default()),
             MergeOutcome::Conflict { .. }
         ));
     }
@@ -2817,25 +3003,17 @@ mod tests {
             cur_checks.insert("c1".into(), (*rng.pick(&["F1", "F2"])).into());
             let kind = *rng.pick(&kinds);
 
+            let prop_ctx = EvidenceMergeCtx {
+                current_merkle_hash: cur_h,
+                legacy_merkle_hashes: leg_h,
+                current_check_hashes: Some(&cur_checks),
+                card_kind: kind,
+                ..Default::default()
+            };
+
             // 1. Strict commutativity: merge(b, o, t) == merge(b, t, o).
-            let ab = merge_evidence_3way(
-                b.as_ref(),
-                o.as_ref(),
-                t.as_ref(),
-                cur_h,
-                leg_h,
-                &cur_checks,
-                kind,
-            );
-            let ba = merge_evidence_3way(
-                b.as_ref(),
-                t.as_ref(),
-                o.as_ref(),
-                cur_h,
-                leg_h,
-                &cur_checks,
-                kind,
-            );
+            let ab = merge_evidence_3way(b.as_ref(), o.as_ref(), t.as_ref(), &prop_ctx);
+            let ba = merge_evidence_3way(b.as_ref(), t.as_ref(), o.as_ref(), &prop_ctx);
             assert_outcome_eq(&ab, &ba, evidence_exact_eq, &format!("ev commute #{iter}"));
 
             // 2. Epistemic conservatism on concurrent check merges: a current failing check on
@@ -2866,15 +3044,7 @@ mod tests {
             // 3. Canonical idempotence & identity (non-history fields + monotonic histories).
             let bc = gen_evidence(&mut rng, base_ts, true);
             let ac = gen_evidence(&mut rng, base_ts, true);
-            let idem = merge_evidence_3way(
-                Some(&bc),
-                Some(&ac),
-                Some(&ac),
-                cur_h,
-                leg_h,
-                &cur_checks,
-                kind,
-            );
+            let idem = merge_evidence_3way(Some(&bc), Some(&ac), Some(&ac), &prop_ctx);
             assert_outcome_eq(
                 &idem,
                 &MergeOutcome::Clean(ac.clone()),
@@ -2882,15 +3052,7 @@ mod tests {
                 &format!("ev idempotence #{iter}"),
             );
 
-            let ident = merge_evidence_3way(
-                Some(&bc),
-                Some(&ac),
-                Some(&bc),
-                cur_h,
-                leg_h,
-                &cur_checks,
-                kind,
-            );
+            let ident = merge_evidence_3way(Some(&bc), Some(&ac), Some(&bc), &prop_ctx);
             let MergeOutcome::Clean(m) = ident else {
                 panic!("ev identity #{iter}: expected Clean, got {ident:?}");
             };
@@ -3095,9 +3257,10 @@ mod tests {
             })
         {
             c_other.ran_at = c_base.ran_at;
+            let empty_ctx = EvidenceMergeCtx::default();
             assert_eq!(
-                pick_check_receipt(&c_base, &c_other, None, &[], None),
-                pick_check_receipt(&c_other, &c_base, None, &[], None),
+                pick_check_receipt(&c_base, &c_other, &empty_ctx, None, None),
+                pick_check_receipt(&c_other, &c_base, &empty_ctx, None, None),
                 "pick_check_receipt must be commutative on all CheckReceipt fields"
             );
         }
@@ -3105,8 +3268,12 @@ mod tests {
         c_cx.failure_kind = Some(CheckFailureKind::Counterexample);
         let mut c_err = mk_check("c1", "H1", "F1", false, 60);
         c_err.failure_kind = Some(CheckFailureKind::RunnerError);
-        let p_ab = pick_check_receipt(&c_cx, &c_err, Some("H1"), &[], Some("F1"));
-        let p_ba = pick_check_receipt(&c_err, &c_cx, Some("H1"), &[], Some("F1"));
+        let h1_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            ..Default::default()
+        };
+        let p_ab = pick_check_receipt(&c_cx, &c_err, &h1_ctx, Some("F1"), None);
+        let p_ba = pick_check_receipt(&c_err, &c_cx, &h1_ctx, Some("F1"), None);
         assert_eq!(
             p_ab, c_cx,
             "earlier Counterexample must beat later RunnerError"
@@ -3182,14 +3349,16 @@ mod tests {
             referee_passes: vec![r_base],
             ..EvidenceFile::default()
         };
+        let s_ctx = EvidenceMergeCtx {
+            current_merkle_hash: Some("H1"),
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
         let MergeOutcome::Clean(m1) = merge_evidence_3way(
             None,
             Some(&ev_empty_passes),
             Some(&ev_singleton_passes),
-            Some("H1"),
-            &[],
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
+            &s_ctx,
         ) else {
             panic!("expected clean referee merge");
         };
@@ -3197,10 +3366,7 @@ mod tests {
             None,
             Some(&ev_singleton_passes),
             Some(&ev_empty_passes),
-            Some("H1"),
-            &[],
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
+            &s_ctx,
         ) else {
             panic!("expected clean referee merge");
         };
@@ -3220,26 +3386,18 @@ mod tests {
             checks: BTreeMap::from([("c1".into(), fail_b)]),
             ..EvidenceFile::default()
         };
-        let MergeOutcome::Clean(fb_ab) = merge_evidence_3way(
-            None,
-            Some(&ev_fa),
-            Some(&ev_fb),
-            None,
-            &[],
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
-        ) else {
+        let fb_ctx = EvidenceMergeCtx {
+            card_kind: Some(CardKind::Claim),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(fb_ab) =
+            merge_evidence_3way(None, Some(&ev_fa), Some(&ev_fb), &fb_ctx)
+        else {
             panic!("expected clean backfill merge");
         };
-        let MergeOutcome::Clean(fb_ba) = merge_evidence_3way(
-            None,
-            Some(&ev_fb),
-            Some(&ev_fa),
-            None,
-            &[],
-            &BTreeMap::new(),
-            Some(CardKind::Claim),
-        ) else {
+        let MergeOutcome::Clean(fb_ba) =
+            merge_evidence_3way(None, Some(&ev_fb), Some(&ev_fa), &fb_ctx)
+        else {
             panic!("expected clean backfill merge");
         };
         assert!(evidence_exact_eq(&fb_ab, &fb_ba));

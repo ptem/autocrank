@@ -2057,7 +2057,7 @@ fn sync_resolves_manuscripts_namespace_file_hash_and_checks_manuscript_card_lock
         .unwrap();
         let broken = broken_locks_in_ref(&bob, "HEAD").await;
         assert!(
-            broken.contains("main/manuscript-intro"),
+            broken.contains_key("main/manuscript-intro"),
             "broken_locks_in_ref must detect broken locks on `manuscript-*` cards, got {broken:?}"
         );
     });
@@ -2084,6 +2084,11 @@ fn check_stageable_path_allows_root_formal_and_git_handles_non_ascii_paths() {
         .unwrap();
         fs::write(root.join("formal/.lake/build/out.olean"), "bin").unwrap();
 
+        fs::write(root.join("spools.toml"), "[[spool]]\nname = \"p\"\n").unwrap();
+        assert!(
+            check_stageable_path(root, "spools.toml", true).is_ok(),
+            "untracked spools.toml must be auto-stageable"
+        );
         assert!(
             check_stageable_path(root, "formal/Lemma.lean", true).is_ok(),
             "untracked formal/*.lean must be auto-stageable"

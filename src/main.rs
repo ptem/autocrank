@@ -217,7 +217,7 @@ enum Commands {
         override_usage = "autocrank prompt <ROLE> <THREAD> [CLAIM] [OPTIONS]\n       autocrank prompt <ROLE> <THREAD>/<CLAIM> [OPTIONS]\n       autocrank prompt <manuscript-fidelity|manuscript-proof> <MANUSCRIPT> <SLOT>\n       autocrank prompt --role <ROLE> <THREAD> [CLAIM] [OPTIONS]"
     )]
     Prompt {
-        /// Optional role flag alias (equivalent to passing `<ROLE>` positionally): context | scout | falsify | develop | fix | referee | fidelity | manuscript-fidelity | manuscript-proof
+        /// Optional role flag alias (equivalent to passing `<ROLE>` positionally): context | scout | falsify | develop | fix | referee | triage-s1 | fidelity | manuscript-fidelity | manuscript-proof
         #[arg(long = "role", value_name = "ROLE")]
         role_flag: Option<String>,
         /// Positional arguments: `<ROLE> <THREAD> [CLAIM]`, `<ROLE> <THREAD>/<CLAIM>`, or `<ROLE> <MANUSCRIPT> <SLOT>` (omit `<ROLE>` when `--role` is passed)

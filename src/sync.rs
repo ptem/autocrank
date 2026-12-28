@@ -7,10 +7,11 @@ mod tests;
 
 use conflicts::{ResumeConflictScan, collect_resume_conflicts};
 pub use conflicts::{abort_sync, read_conflict_versions, resolve_sync_conflict};
+use evidence::detect_card_ev_renames;
 pub(crate) use evidence::resolve_deferred_evidence;
 use stage::{
     ensure_no_local_staged_blocked_during_merge, stage_unstaged_allowlisted_repairs,
-    unmerged_paths_with_stages,
+    unmerged_paths_with_stages, unmerged_stage_oids,
 };
 pub(crate) use stage::{ensure_no_staged_blocked, generate_math_commit_message, scan_working_tree};
 pub(crate) use status::{
@@ -392,12 +393,20 @@ fn collect_broken_locks(eval: &WorkspaceEvaluation) -> BTreeSet<String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BrokenLockFingerprint {
+    pub statement_hash: String,
+    pub interface_hash: Option<String>,
+}
+
+pub(crate) type RemoteBrokenLocks = BTreeMap<String, BTreeSet<BrokenLockFingerprint>>;
+
 /// Evaluate structural errors (parse errors, conflict markers, cycles, dangling refs, broken locks),
 /// separating broken-statement-lock cards so sync can enforce the `--allow-broken-lock` rule cleanly
-/// without allowing unrelated remote broken locks to deadlock other threads.
+/// without allowing unrelated remote broken locks to deadlock other threads or waive brand-new edits.
 pub(crate) fn check_structural_gate(
     root: &Path,
-    remote_broken_locks: &BTreeSet<String>,
+    remote_broken_locks: &RemoteBrokenLocks,
     allow_broken_lock: bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut hard_errors = Vec::new();
@@ -412,26 +421,43 @@ pub(crate) fn check_structural_gate(
         }
     };
     let eval = evaluate_workspace(&ws);
-    for d in &ws.parse_errors {
+    for d in &eval.diagnostics {
+        if d.contains("statement lock broken:") {
+            // Handled below via per-card lock inspection so remote pre-existing broken locks
+            // do not virally block unrelated collaborators or waive brand-new edits.
+            continue;
+        }
         hard_errors.push(d.clone());
     }
+    let (thread_cfg_errors, _) = crate::workspace_ops::validate_thread_configs(&ws, None);
+    hard_errors.extend(thread_cfg_errors);
+    hard_errors.extend(validate_manuscript_tomls(root));
     let mut local_broken_locks = Vec::new();
     for (ts, te) in &eval.threads {
-        for d in &te.diagnostics {
-            if d.contains("statement lock broken:") {
-                // Handled below via per-card lock inspection so remote pre-existing broken locks
-                // do not virally block unrelated collaborators.
-                continue;
-            }
-            hard_errors.push(d.clone());
-        }
         for (cid, st) in &te.states {
             if st.state == EpistemicState::Cycle {
                 hard_errors.push(format!("{ts}/{cid}: dependency cycle"));
             }
             if st.statement_lock_broken {
                 let key = format!("{ts}/{cid}");
-                if !remote_broken_locks.contains(&key) {
+                let matches_remote = remote_broken_locks.get(&key).is_some_and(|fps| {
+                    let Some(doc) = ws.threads.get(ts).and_then(|td| td.claims.get(cid)) else {
+                        return false;
+                    };
+                    let local_sh = crate::merkle::compute_card_statement_hash(
+                        doc.frontmatter.kind,
+                        &doc.statement_section,
+                    );
+                    let ev = ws.threads.get(ts).and_then(|td| td.evidence.get(cid));
+                    let local_ih = ev
+                        .and_then(|e| e.locked_interface_hash.as_ref())
+                        .map(|_| crate::merkle::compute_card_interface_hash(&ws, ts, cid));
+                    fps.contains(&BrokenLockFingerprint {
+                        statement_hash: local_sh,
+                        interface_hash: local_ih,
+                    })
+                });
+                if !matches_remote {
                     local_broken_locks.push(key);
                 }
             }
@@ -446,6 +472,42 @@ pub(crate) fn check_structural_gate(
         }
     }
     (hard_errors, local_broken_locks)
+}
+
+fn validate_manuscript_tomls(root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let base = root.join("manuscripts");
+    let Ok(entries) = fs::read_dir(&base) else {
+        return errors;
+    };
+    let mut slugs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with('.') && crate::manuscript::validate_manuscript_slug(&name).is_ok() {
+            slugs.push(name);
+        }
+    }
+    slugs.sort();
+    for slug in slugs {
+        let dir = base.join(&slug);
+        if dir.join("paper.toml").is_file()
+            && let Err(e) = crate::manuscript::load_paper_manifest(root, &slug)
+        {
+            errors.push(format!("manuscripts/{slug}/paper.toml: {e:#}"));
+        }
+        if dir.join("stash.toml").is_file()
+            && let Err(e) = crate::manuscript::load_prose_stash(root, &slug)
+        {
+            errors.push(format!("manuscripts/{slug}/stash.toml: {e:#}"));
+        }
+    }
+    errors
 }
 
 fn parse_optional_toml_blob<T: serde::de::DeserializeOwned + Default>(
@@ -622,8 +684,8 @@ fn load_remote_interface_workspace(
 
 /// Determine which cards on a remote ref ALREADY had a broken statement or interface lock by
 /// comparing each card's hashes against its lock receipts in that ref (zero checkout needed).
-async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
-    let mut broken = BTreeSet::new();
+async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> RemoteBrokenLocks {
+    let mut broken = RemoteBrokenLocks::new();
     // Filter server-side to `.evidence/` receipts containing either lock field (1 git call),
     // then stream all needed blobs through a single `git cat-file --batch` reader.
     let list = match run_git_ok(
@@ -678,9 +740,9 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
     let root_buf = root.to_path_buf();
     let ref_str = git_ref.to_string();
     let computed = tokio::task::spawn_blocking(move || {
-        let mut out = BTreeSet::new();
+        let mut out = RemoteBrokenLocks::new();
         let mut reader = crate::git::GitBatchReader::new(&root_buf);
-        let mut iface_checks: Vec<(String, String, String)> = Vec::new();
+        let mut iface_checks: Vec<(String, String, String, Option<String>)> = Vec::new();
         for (ev_path, thread, card) in targets {
             let Some(ev_raw) = reader.read_repo_blob_utf8(&ref_str, &ev_path) else {
                 continue;
@@ -698,30 +760,52 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
             let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) else {
                 continue;
             };
-            if let Some(ref locked_hash) = ev.locked_statement_hash {
-                let cur_sh = crate::merkle::compute_card_statement_hash(
-                    doc.frontmatter.kind,
-                    &doc.statement_section,
-                );
-                if cur_sh != *locked_hash {
-                    out.insert(format!("{thread}/{card}"));
-                    continue;
-                }
-            }
-            if let Some(locked_ih) = ev.locked_interface_hash {
-                iface_checks.push((thread, card, locked_ih));
+            let cur_sh = crate::merkle::compute_card_statement_hash(
+                doc.frontmatter.kind,
+                &doc.statement_section,
+            );
+            let stmt_broken = ev
+                .locked_statement_hash
+                .as_ref()
+                .is_some_and(|locked_hash| cur_sh != *locked_hash);
+            if ev.locked_interface_hash.is_some() {
+                iface_checks.push((
+                    thread,
+                    card,
+                    cur_sh,
+                    if stmt_broken {
+                        None
+                    } else {
+                        ev.locked_interface_hash
+                    },
+                ));
+            } else if stmt_broken {
+                out.entry(format!("{thread}/{card}"))
+                    .or_default()
+                    .insert(BrokenLockFingerprint {
+                        statement_hash: cur_sh,
+                        interface_hash: None,
+                    });
             }
         }
         if !iface_checks.is_empty() {
             let seeds: Vec<(String, String)> = iface_checks
                 .iter()
-                .map(|(t, c, _)| (t.clone(), c.clone()))
+                .map(|(t, c, _, _)| (t.clone(), c.clone()))
                 .collect();
             let remote_ws = load_remote_interface_workspace(&mut reader, &ref_str, &seeds);
-            for (thread, card, want_ih) in iface_checks {
+            for (thread, card, cur_sh, want_ih_opt) in iface_checks {
                 let cur_ih = crate::merkle::compute_card_interface_hash(&remote_ws, &thread, &card);
-                if cur_ih != want_ih {
-                    out.insert(format!("{thread}/{card}"));
+                let is_broken = want_ih_opt
+                    .as_deref()
+                    .is_none_or(|want_ih| cur_ih != want_ih);
+                if is_broken {
+                    out.entry(format!("{thread}/{card}")).or_default().insert(
+                        BrokenLockFingerprint {
+                            statement_hash: cur_sh,
+                            interface_hash: Some(cur_ih),
+                        },
+                    );
                 }
             }
         }
@@ -770,14 +854,26 @@ async fn merge_target_ref(
         return Ok((false, Vec::new()));
     }
 
-    // Verify related histories before merging.
-    let mb_out = run_git_raw(root, &["merge-base", "HEAD", target_ref], None).await?;
-    if !mb_out.success() || mb_out.stdout.trim().is_empty() {
+    // Verify related histories and refuse ambiguous criss-cross merge bases (multiple LCAs).
+    let mb_out = run_git_raw(root, &["merge-base", "--all", "HEAD", target_ref], None).await?;
+    let mb_bases: Vec<&str> = mb_out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !mb_out.success() || mb_bases.is_empty() {
         bail!(
             "local repository and `{target_ref}` have unrelated Git histories (if GitHub created an initial README on a brand-new repo, pull/merge that initial commit once before using `autocrank sync`)"
         );
     }
-    let merge_base = mb_out.stdout.trim().to_string();
+    if mb_bases.len() > 1 {
+        bail!(
+            "criss-cross merge history with `{target_ref}` ({} merge bases); merge manually with `git merge {target_ref}` and resume with `autocrank sync`",
+            mb_bases.len()
+        );
+    }
+    let merge_base = mb_bases[0].to_string();
 
     // Collect every path modified on BOTH sides since merge-base so structured mergers also catch
     // clean Git merges that create invalid duplicate TOML keys!
@@ -824,6 +920,14 @@ async fn merge_target_ref(
     let mut structured_candidates: BTreeSet<String> = both_changed.clone();
     for p in unmerged_initial.keys() {
         structured_candidates.insert(p.clone());
+    }
+    // Also enqueue `.evidence/<old>.json` whenever one side renamed `<old>.md -> <new>.md`
+    // and the other side newly created or modified `<old>.json` (which never hits `both_changed`).
+    let card_renames = detect_card_ev_renames(root, Some(&merge_base), "MERGE_HEAD").await;
+    for old_ev in card_renames.keys() {
+        if ours_changed.contains(old_ev) || theirs_changed.contains(old_ev) {
+            structured_candidates.insert(old_ev.clone());
+        }
     }
 
     let mut remaining_conflicts: Vec<SyncConflict> = Vec::new();
@@ -910,9 +1014,29 @@ pub(crate) async fn resolve_structured_toml_path(
     if !kind.is_toml() {
         return Ok(());
     }
-    let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
-    let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
-    let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
+    let stage_oids = unmerged_stage_oids(root).await?;
+    let (base_txt, ours_txt, theirs_txt) = if let Some((s1, s2, s3)) = stage_oids.get(path) {
+        (
+            match s1.as_deref() {
+                Some(oid) => git_show_opt(root, oid).await,
+                None => None,
+            },
+            match s2.as_deref() {
+                Some(oid) => git_show_opt(root, oid).await,
+                None => None,
+            },
+            match s3.as_deref() {
+                Some(oid) => git_show_opt(root, oid).await,
+                None => None,
+            },
+        )
+    } else {
+        (
+            git_show_opt(root, &format!("{merge_base}:{path}")).await,
+            git_show_opt(root, &format!("HEAD:{path}")).await,
+            git_show_opt(root, &format!("{target_ref}:{path}")).await,
+        )
+    };
     let outcome = match merge_structured_toml_3way(
         kind,
         base_txt.as_deref(),
@@ -1058,19 +1182,28 @@ async fn build_merge_targets(
     merge_targets
 }
 
+fn extend_remote_broken(dst: &mut RemoteBrokenLocks, src: RemoteBrokenLocks) {
+    for (k, fps) in src {
+        dst.entry(k).or_default().extend(fps);
+    }
+}
+
 async fn collect_remote_broken_locks(
     root: &Path,
     default_branch: &str,
     merge_targets: &[String],
-) -> BTreeSet<String> {
-    let mut broken = BTreeSet::new();
+) -> RemoteBrokenLocks {
+    let mut broken = RemoteBrokenLocks::new();
     for target in merge_targets {
-        broken.extend(broken_locks_in_ref(root, target).await);
+        extend_remote_broken(&mut broken, broken_locks_in_ref(root, target).await);
     }
     if merge_targets.is_empty() {
         let default_remote_ref = format!("refs/remotes/origin/{default_branch}");
         if ref_exists(root, &default_remote_ref).await {
-            broken.extend(broken_locks_in_ref(root, &format!("origin/{default_branch}")).await);
+            extend_remote_broken(
+                &mut broken,
+                broken_locks_in_ref(root, &format!("origin/{default_branch}")).await,
+            );
         }
     }
     broken
@@ -1145,7 +1278,7 @@ fn pause_merge_with_conflicts(
 async fn merge_targets_and_push(
     ctx: &MergePushContext<'_>,
     initial_targets: Vec<String>,
-    remote_broken: &mut BTreeSet<String>,
+    remote_broken: &mut RemoteBrokenLocks,
     auto_resolved: &mut Vec<String>,
 ) -> Result<MergePushResult> {
     let mut pushed = false;
@@ -1168,7 +1301,8 @@ async fn merge_targets_and_push(
                 ctx.pull_default_into_branch,
             )
             .await;
-            remote_broken.extend(
+            extend_remote_broken(
+                remote_broken,
                 collect_remote_broken_locks(ctx.root, ctx.default_branch, &refreshed).await,
             );
             refreshed
@@ -1364,16 +1498,27 @@ async fn resume_sync_merge(
     // Include any `.evidence/` or receipt files modified on BOTH sides (even if Git's
     // textual 3-way merge succeeded without conflict markers before pausing on a card
     // conflict) unless the user already resolved them explicitly.
-    let mb_out = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None).await?;
+    let mb_out = run_git_raw(root, &["merge-base", "--all", "HEAD", "MERGE_HEAD"], None).await?;
     let mb: Option<String> = if mb_out.success() {
-        let s = mb_out.stdout.trim();
-        (!s.is_empty()).then(|| s.to_string())
+        let bases: Vec<&str> = mb_out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if bases.len() > 1 {
+            bail!(
+                "criss-cross merge history with MERGE_HEAD ({} merge bases); finish this merge manually with Git",
+                bases.len()
+            );
+        }
+        bases.first().map(|s| (*s).to_string())
     } else if mb_out.code == 1 && mb_out.stderr.trim().is_empty() {
         // Exit 1 with empty stderr indicates unrelated histories (no common ancestor).
         None
     } else {
         bail!(
-            "git merge-base HEAD MERGE_HEAD failed during sync resume: {}",
+            "git merge-base --all HEAD MERGE_HEAD failed during sync resume: {}",
             mb_out.stderr.trim()
         );
     };
@@ -1394,15 +1539,18 @@ async fn resume_sync_merge(
         )
     {
         let ours_set: BTreeSet<&str> = ours_diff.lines().collect();
-        for p in theirs_diff.lines() {
-            if !ours_set.contains(p) || resolved_evidence.contains(p) {
+        let theirs_set: BTreeSet<&str> = theirs_diff.lines().collect();
+        let card_renames = detect_card_ev_renames(root, mb.as_deref(), "MERGE_HEAD").await;
+        for p in ours_set.union(&theirs_set) {
+            let is_both = ours_set.contains(p) && theirs_set.contains(p);
+            if (!is_both && !card_renames.contains_key(*p)) || resolved_evidence.contains(*p) {
                 continue;
             }
             if let Some(kind) = classify_structured_path_in_repo(root, p)
                 && is_evidence_structured_kind(kind)
                 && !deferred_evidence.iter().any(|(existing, _)| existing == p)
             {
-                deferred_evidence.push((p.to_string(), kind));
+                deferred_evidence.push(((*p).to_string(), kind));
             }
         }
     }
@@ -1487,8 +1635,10 @@ async fn resume_sync_merge(
         Vec::new()
     };
     if !remaining_targets.is_empty() {
-        remote_broken
-            .extend(collect_remote_broken_locks(root, &default_branch, &remaining_targets).await);
+        extend_remote_broken(
+            &mut remote_broken,
+            collect_remote_broken_locks(root, &default_branch, &remaining_targets).await,
+        );
     }
 
     let effective_opts = SyncOptions {
@@ -1662,10 +1812,26 @@ async fn run_fresh_sync(
         &mut remote_broken,
         &mut auto_resolved,
     )
-    .await?
+    .await
     {
-        MergePushResult::Paused(outcome) => return Ok(outcome),
-        MergePushResult::Done { pushed, .. } => pushed,
+        Ok(MergePushResult::Paused(outcome)) => return Ok(outcome),
+        Ok(MergePushResult::Done { pushed, .. }) => pushed,
+        Err(e) => {
+            // Unwind any synthetic auto-commit if merge failed before creating MERGE_HEAD.
+            if ctx.created_auto_commit
+                && !crate::git::is_git_merge_in_progress(root)
+                && let Some(ref pre_head) = ctx.pre_sync_head
+                && ctx.auto_commit_sha.is_some()
+                && head_sha(root).await == ctx.auto_commit_sha
+                && let Err(reset_err) =
+                    run_git_ok(root, &["reset", "--mixed", pre_head], None).await
+            {
+                return Err(e.context(format!(
+                    "also failed to unwind synthetic auto-commit: {reset_err:#}"
+                )));
+            }
+            return Err(e);
+        }
     };
 
     clear_sync_state(root);
@@ -1674,7 +1840,7 @@ async fn run_fresh_sync(
     let ws_after = Workspace::load(root)?;
     let eval_after = evaluate_workspace(&ws_after);
     for bl in collect_broken_locks(&eval_after) {
-        if remote_broken.contains(&bl) {
+        if remote_broken.contains_key(&bl) {
             warnings.push(format!(
                 "pre-existing remote broken statement lock on `{bl}` (not blocking your sync)"
             ));
