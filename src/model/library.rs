@@ -169,6 +169,10 @@ pub struct LibrarySource {
     /// `--scanned` entries stay protected from OCR indexing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_index_pending: bool,
+    /// True when explicit `--scanned` suppression was requested on a non-`scanned_pdf` provenance
+    /// (such as `unrefereed_preprint`). Excluded from Merkle hashes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_text_index: bool,
     /// Optional git-tracked transcript inside `library/` (e.g. `transcripts/lec1.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
@@ -193,6 +197,13 @@ pub(crate) fn is_safe_http_url(s: &str) -> bool {
 }
 
 impl LibrarySource {
+    /// True when `pdftotext` indexing should be suppressed for this source (explicit `--scanned`
+    /// or a confirmed `scanned_pdf` without `text_index_pending`).
+    pub fn skips_text_index(&self) -> bool {
+        self.skip_text_index
+            || (self.provenance == SourceProvenance::ScannedPdf && !self.text_index_pending)
+    }
+
     pub fn effective_kind(&self) -> SourceKind {
         if let Some(k) = self.kind {
             return k;

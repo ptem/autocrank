@@ -265,7 +265,7 @@ fn count_unindexed_local_pdfs(
         }
         // Skip confirmed scans (`--scanned` or `SparseOrScan`) while still surfacing PDFs
         // stored without `pdftotext` (`text_index_pending = true`) even after poppler is installed.
-        if src.provenance == crate::model::SourceProvenance::ScannedPdf && !src.text_index_pending {
+        if src.skips_text_index() {
             continue;
         }
         let has_tex = src

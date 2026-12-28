@@ -504,6 +504,8 @@ fn collect_toolchain_ro_binds_with_home(
     home_env: Option<&Path>,
     extra_masked_roots: &[PathBuf],
 ) -> Vec<PathBuf> {
+    #[cfg(not(any(target_os = "linux", test)))]
+    let _ = extra_masked_roots;
     let home_canon = home_env.and_then(|p| p.canonicalize().ok());
     let config_root_canon = crate::fsutil::autocrank_config_root()
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));

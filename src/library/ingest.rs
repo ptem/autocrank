@@ -709,6 +709,7 @@ pub async fn add_arxiv_source(
         tex_dir: has_tex.then_some(tex_rel),
         text_cache,
         text_index_pending: false,
+        skip_text_index: false,
         transcript: None,
         sha256,
         scan_flags: Vec::new(),
@@ -942,6 +943,7 @@ async fn register_pdf_source(
         tex_dir: None,
         text_cache,
         text_index_pending: tool_missing && !opts.scanned,
+        skip_text_index: opts.scanned && provenance != SourceProvenance::ScannedPdf,
         transcript: None,
         sha256: Some(sha),
         scan_flags: Vec::new(),
@@ -1203,10 +1205,7 @@ pub async fn attach_local_pdf(
                 | SourceProvenance::RecalledUnverified
         )
         || (existing.provenance == SourceProvenance::ScannedPdf && existing.sha256.is_none());
-    let skip_probe = scanned
-        || (existing.provenance == SourceProvenance::ScannedPdf
-            && !existing.text_index_pending
-            && !reclassify);
+    let skip_probe = scanned || (existing.skips_text_index() && !reclassify);
     // Probe `pdf_src` BEFORE touching `library/blobs/<source_id>.pdf` so a failed sandbox probe
     // never deletes or clobbers an existing attached blob.
     let (text_cache, tool_missing) = if skip_probe {
@@ -1280,18 +1279,27 @@ pub async fn attach_local_pdf(
     } else {
         existing.text_index_pending
     };
+    let target_skip_text_index = if scanned {
+        target_prov != SourceProvenance::ScannedPdf
+    } else if !hash_matched {
+        false
+    } else {
+        existing.skip_text_index
+    };
 
     // Preserve tracked `library/index.toml` verbatim on hash-matched hydration so running
     // `source fetch --from` or `source attach` on a machine with/without `pdftotext` never
     // dirties Git or alters shared provenance/Merkle hashes unless explicitly changed.
     let prov_changed = target_prov != existing.provenance;
     let pending_changed = target_text_index_pending != existing.text_index_pending;
+    let skip_changed = target_skip_text_index != existing.skip_text_index;
     let clear_cache = scanned && existing.text_cache.is_some();
     let needs_index_update = !hash_matched
         || existing.sha256.is_none()
         || existing.pdf_blob.as_deref() != Some(pdf_rel.as_str())
         || prov_changed
         || pending_changed
+        || skip_changed
         || clear_cache;
     let mut updated = existing;
     if needs_index_update {
@@ -1301,6 +1309,7 @@ pub async fn attach_local_pdf(
         }
         updated.provenance = target_prov;
         updated.text_index_pending = target_text_index_pending;
+        updated.skip_text_index = target_skip_text_index;
         if skip_probe
             || (!hash_matched && text_cache.is_none())
             || (target_prov == SourceProvenance::ScannedPdf && text_cache.is_none())
@@ -1316,6 +1325,7 @@ pub async fn attach_local_pdf(
         let new_prov = updated.provenance;
         let new_text_cache = updated.text_cache.clone();
         let new_text_index_pending = updated.text_index_pending;
+        let new_skip_text_index = updated.skip_text_index;
         let new_scan_flags = updated.scan_flags.clone();
         let mut final_src = updated;
         mutate_library_index(root, |idx| {
@@ -1327,6 +1337,7 @@ pub async fn attach_local_pdf(
             entry.provenance = new_prov;
             entry.text_cache = new_text_cache.clone();
             entry.text_index_pending = new_text_index_pending;
+            entry.skip_text_index = new_skip_text_index;
             entry.scan_flags = new_scan_flags.clone();
             final_src = entry.clone();
             Ok(())
@@ -1542,6 +1553,7 @@ pub fn add_reference_source(
         tex_dir: None,
         text_cache: None,
         text_index_pending: false,
+        skip_text_index: false,
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),
@@ -1670,6 +1682,7 @@ pub fn import_bibtex_str(
             tex_dir: None,
             text_cache: None,
             text_index_pending: false,
+            skip_text_index: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
@@ -1811,6 +1824,7 @@ pub async fn add_doi_source(
                 tex_dir: None,
                 text_cache: None,
                 text_index_pending: false,
+                skip_text_index: false,
                 transcript: None,
                 sha256: None,
                 scan_flags: Vec::new(),
@@ -2032,6 +2046,7 @@ pub fn add_grouped_reference_excerpt(
             tex_dir: None,
             text_cache: None,
             text_index_pending: false,
+            skip_text_index: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
@@ -2073,6 +2088,7 @@ pub fn add_grouped_reference_excerpt(
             tex_dir: None,
             text_cache: None,
             text_index_pending: false,
+            skip_text_index: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),

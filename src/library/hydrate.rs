@@ -67,9 +67,7 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
     }
     if has_pdf && !has_tex {
-        let keep_scanned =
-            src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
-        let _ = sync_pdf_text_cache(&lib_dir, slug, &pdf_path, keep_scanned).await;
+        let _ = sync_pdf_text_cache(&lib_dir, slug, &pdf_path, src.skips_text_index()).await;
     }
     let flags = scan_source_artifacts(root, slug, src, None).await;
     for f in flags {
@@ -128,8 +126,7 @@ pub async fn hydrate_url_pdf(
     }
 
     atomic_write_bytes(&dest, &bytes)?;
-    let keep_scanned = src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
-    let _ = sync_pdf_text_cache(&lib_dir, slug, &dest, keep_scanned).await;
+    let _ = sync_pdf_text_cache(&lib_dir, slug, &dest, src.skips_text_index()).await;
 
     let flags = scan_source_artifacts(root, slug, src, Some(&bytes)).await;
     for f in flags {
@@ -165,12 +162,10 @@ pub async fn hydrate_local_pdfs_from_paths(
             continue;
         }
         if let Some(ref want_sha) = src.sha256 {
-            let keep_scanned =
-                src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
             wanted
                 .entry(want_sha.clone())
                 .or_default()
-                .push((slug.clone(), keep_scanned));
+                .push((slug.clone(), src.skips_text_index()));
         }
     }
     if wanted.is_empty() {
@@ -529,9 +524,8 @@ async fn rescan_hydrated_source(
             .map(|p| !p.is_file())
             .unwrap_or(false)
     };
-    let skip_index = src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
     if !has_tex
-        && !skip_index
+        && !src.skips_text_index()
         && cache_missing
         && let Ok(pdf_path) = resolve_local_pdf_blob(root, slug, src)
     {

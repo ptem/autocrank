@@ -648,6 +648,9 @@ fn apply_merged_source_fields(
         if inherited.text_index_pending {
             dst.text_index_pending = true;
         }
+        if inherited.skip_text_index {
+            dst.skip_text_index = true;
+        }
     }
     if dst.tex_dir.is_none() {
         dst.tex_dir = inherited.tex_dir.clone();
@@ -659,6 +662,9 @@ fn apply_merged_source_fields(
         dst.transcript = inherited.transcript.clone();
     }
     dst.provenance = merge_source_provenance(dst.provenance, src_entry.provenance);
+    if dst.provenance == SourceProvenance::ScannedPdf && !dst.text_index_pending {
+        dst.skip_text_index = false;
+    }
     for flag in &src_entry.scan_flags {
         if !dst.scan_flags.contains(flag) {
             dst.scan_flags.push(flag.clone());
@@ -752,6 +758,7 @@ pub fn merge_sources(
             .then(|| src_entry.text_cache.clone())
             .flatten(),
         text_index_pending: dst_entry.pdf_blob.is_none() && src_entry.text_index_pending,
+        skip_text_index: dst_entry.pdf_blob.is_none() && src_entry.skips_text_index(),
         transcript: dst_missing_transcript
             .then(|| src_entry.transcript.clone())
             .flatten(),

@@ -2239,6 +2239,7 @@ fn test_source(citation: &str, provenance: SourceProvenance) -> LibrarySource {
         tex_dir: None,
         text_cache: None,
         text_index_pending: false,
+        skip_text_index: false,
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),

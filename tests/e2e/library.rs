@@ -944,7 +944,31 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
     ));
     fs::write(root.join("library/index.toml"), &idx_with_legacy).unwrap();
 
-    for sid in ["explicit-scan", "legacy-scan"] {
+    let pdf_unref_scan = pdf_dir.path().join("unref-noisy-scan.pdf");
+    let mut pdf_unref_bytes = pdf_b_bytes.clone();
+    pdf_unref_bytes.extend_from_slice(b"% distinct sha for --scanned --unrefereed\n");
+    fs::write(&pdf_unref_scan, &pdf_unref_bytes).unwrap();
+    let add_unref_scan = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            pdf_unref_scan.to_str().unwrap(),
+            "--id",
+            "unref-scan",
+            "--scanned",
+            "--unrefereed",
+            "--citation",
+            "Unrefereed Noisy Scan",
+        ],
+    );
+    assert!(
+        add_unref_scan.status.success(),
+        "source add --scanned --unrefereed failed:\n{}",
+        String::from_utf8_lossy(&add_unref_scan.stderr)
+    );
+
+    for sid in ["explicit-scan", "legacy-scan", "unref-scan"] {
         let search_scan = ac_cmd(root)
             .env("PATH", "")
             .args(["source", "search", "Cayley", "--source", sid])
@@ -986,6 +1010,10 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         assert!(
             !root.join("library/cache/legacy-scan.pages.txt").exists(),
             "source fetch --rescan must NOT OCR-index pre-v0.5.3 legacy scanned_pdf entries"
+        );
+        assert!(
+            !root.join("library/cache/unref-scan.pages.txt").exists(),
+            "source fetch --rescan must NOT OCR-index --scanned --unrefereed entries"
         );
         assert_eq!(
             fs::read_to_string(root.join("library/index.toml")).unwrap(),
