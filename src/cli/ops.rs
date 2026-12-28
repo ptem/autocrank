@@ -638,11 +638,12 @@ impl CliPromptRole {
             "develop" => Ok(Self::Card(PromptRole::Develop)),
             "fix" | "fixer" => Ok(Self::Card(PromptRole::Fix)),
             "referee" => Ok(Self::Card(PromptRole::Referee)),
+            "triage-s1" => Ok(Self::Card(PromptRole::TriageS1)),
             "fidelity" => Ok(Self::Card(PromptRole::Fidelity)),
             "manuscript-fidelity" => Ok(Self::ManuscriptFidelity),
             "manuscript-proof" => Ok(Self::ManuscriptProof),
             _ => bail!(
-                "unknown role `{raw}` (expected context | scout | falsify | develop | fix | referee | fidelity | manuscript-fidelity | manuscript-proof)"
+                "unknown role `{raw}` (expected context | scout | falsify | develop | fix | referee | triage-s1 | fidelity | manuscript-fidelity | manuscript-proof)"
             ),
         }
     }

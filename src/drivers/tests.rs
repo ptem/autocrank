@@ -302,8 +302,40 @@ fn agy_cli_prepares_stream_json_roles_effort_legacy_dash_p_and_parses_ndjson() {
             .policy_flags
             .contains(&"sandbox_enabled".to_string())
     );
-    assert!(prep_ref.args.windows(2).any(|w| w == ["--mode", "plan"]));
-    assert!(prep_ref.policy_flags.contains(&"plan_mode".to_string()));
+    assert!(
+        !prep_ref.args.windows(2).any(|w| w == ["--mode", "plan"]),
+        "agy ignores --mode plan when --disable-slash-commands is set"
+    );
+    assert!(
+        prep_ref
+            .args
+            .windows(2)
+            .any(|w| w == ["--settings", AGY_REFEREE_LOCKDOWN_SETTINGS])
+    );
+    assert!(
+        prep_ref
+            .policy_flags
+            .contains(&"strict_tool_deny".to_string())
+    );
+    // Validate the injected lockdown settings JSON parses cleanly and denies all tool namespaces.
+    let lockdown_json: serde_json::Value =
+        serde_json::from_str(AGY_REFEREE_LOCKDOWN_SETTINGS).unwrap();
+    assert_eq!(lockdown_json["toolPermission"], "strict");
+    assert_eq!(lockdown_json["allowNonWorkspaceAccess"], false);
+    let deny = lockdown_json["permissions"]["deny"].as_array().unwrap();
+    for rule in [
+        "read_file(*)",
+        "write_file(*)",
+        "command(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "mcp(*)",
+    ] {
+        assert!(
+            deny.iter().any(|v| v.as_str() == Some(rule)),
+            "missing deny rule {rule} in AGY_REFEREE_LOCKDOWN_SETTINGS"
+        );
+    }
     assert!(
         prep_ref
             .args
@@ -3015,5 +3047,36 @@ printf '%s\n' \
         inv.warnings.iter().any(|w| w.contains("search_web")),
         "expected warning naming search_web, got {:?}",
         inv.warnings
+    );
+}
+
+#[test]
+fn parse_cli_json_distinguishes_denied_and_executed_agy_tool_calls() {
+    let ndjson = concat!(
+        r#"{"event":"init","conversation_id":"t2","init":{"model":"gemini-4-neon-high"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command"}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","error":{"type":"TOOL_ERROR","message":"permission check failed for command \"echo hi\": Permission denied for command(echo hi). Matches user-configured deny rule."}}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file"}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","error":{"type":"TOOL_ERROR","message":"Permission denied for read_file(/etc/hostname). Matches user-configured deny rule."}}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web"}}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web"}}}"#,
+        "\n",
+        r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        "\n"
+    );
+    let parsed = parse_cli_json_output(ndjson).unwrap();
+    assert_eq!(
+        parsed.tool_calls,
+        vec![
+            "run_command (denied)".to_string(),
+            "read_file (denied)".to_string(),
+            "search_web".to_string()
+        ]
     );
 }

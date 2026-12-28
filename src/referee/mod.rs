@@ -4,10 +4,12 @@ mod exec;
 mod fidelity;
 mod prompt;
 mod spools;
+mod triage;
 
 pub use exec::*;
 pub use fidelity::*;
 pub use prompt::*;
+pub use triage::*;
 
 use crate::model::*;
 use anyhow::{Result, anyhow, bail};
@@ -180,6 +182,13 @@ pub enum PromptRole {
     Fix,
     Referee,
     Fidelity,
+    TriageS1,
+}
+
+impl PromptRole {
+    pub(super) const fn is_blind_card_audit(self) -> bool {
+        matches!(self, Self::Referee | Self::TriageS1)
+    }
 }
 
 pub(super) fn fence_lang_for_path(path: &str) -> &'static str {

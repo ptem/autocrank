@@ -2067,6 +2067,8 @@ pub struct RefereePythonRuntime {
     pub version: String,
     pub has_sympy: bool,
     pub has_numpy: bool,
+    pub has_scipy: bool,
+    pub has_mpmath: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2111,6 +2113,12 @@ impl RefereeEvalRuntime {
             }
             if py.has_numpy {
                 pkgs.push("numpy");
+            }
+            if py.has_scipy {
+                pkgs.push("scipy");
+            }
+            if py.has_mpmath {
+                pkgs.push("mpmath");
             }
             let pkg_note = if pkgs.is_empty() {
                 "stdlib only".to_string()
@@ -2415,11 +2423,17 @@ fn parse_python_probe_stdout(cmd: Vec<String>, stdout: &str) -> Option<RefereePy
     let version = parts.next()?.to_string();
     let mut has_sympy = false;
     let mut has_numpy = false;
+    let mut has_scipy = false;
+    let mut has_mpmath = false;
     for tok in parts {
         if let Some(v) = tok.strip_prefix("sympy=") {
             has_sympy = v == "1";
         } else if let Some(v) = tok.strip_prefix("numpy=") {
             has_numpy = v == "1";
+        } else if let Some(v) = tok.strip_prefix("scipy=") {
+            has_scipy = v == "1";
+        } else if let Some(v) = tok.strip_prefix("mpmath=") {
+            has_mpmath = v == "1";
         }
     }
     Some(RefereePythonRuntime {
@@ -2427,6 +2441,8 @@ fn parse_python_probe_stdout(cmd: Vec<String>, stdout: &str) -> Option<RefereePy
         version,
         has_sympy,
         has_numpy,
+        has_scipy,
+        has_mpmath,
     })
 }
 
@@ -2456,7 +2472,9 @@ async fn probe_python_cached(
     const PROBE: &str = "import sys, importlib.util\n\
 s = int(importlib.util.find_spec('sympy') is not None)\n\
 n = int(importlib.util.find_spec('numpy') is not None)\n\
-print(f'AUTOCRANK_PY {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]} sympy={s} numpy={n}')\n";
+sc = int(importlib.util.find_spec('scipy') is not None)\n\
+m = int(importlib.util.find_spec('mpmath') is not None)\n\
+print(f'AUTOCRANK_PY {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]} sympy={s} numpy={n} scipy={sc} mpmath={m}')\n";
     let res = run_raw_eval_in_sandbox(
         ws_root_canon,
         backend,
@@ -3908,6 +3926,8 @@ Formalized in Lean.
                 version: "3.12".into(),
                 has_sympy: false,
                 has_numpy: false,
+                has_scipy: false,
+                has_mpmath: false,
             }),
             sage: None,
         };
@@ -3935,6 +3955,8 @@ Formalized in Lean.
                 version: "3.12".into(),
                 has_sympy: false,
                 has_numpy: false,
+                has_scipy: false,
+                has_mpmath: false,
             }),
             sage: None,
         };

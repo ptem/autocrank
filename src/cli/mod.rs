@@ -14,6 +14,7 @@ pub(crate) mod source;
 pub(crate) mod spool;
 pub(crate) mod sync;
 pub(crate) mod threads;
+pub(crate) mod triage;
 pub(crate) mod trust;
 pub(crate) mod upgrade;
 

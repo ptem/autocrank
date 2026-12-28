@@ -58,6 +58,7 @@ use crate::cli::referee::RefereeAction;
 use crate::cli::serve::{ServeAction, ServeCliArgs};
 use crate::cli::source::SourceAction;
 use crate::cli::threads::ThreadAction;
+use crate::cli::triage::TriageAction;
 use crate::cli::trust::TrustAction;
 use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env};
 
@@ -195,6 +196,11 @@ enum Commands {
     Referee {
         #[command(subcommand)]
         action: RefereeAction,
+    },
+    /// Run read-only adversarial triage stages (Stage 1 proof-free falsification)
+    Triage {
+        #[command(subcommand)]
+        action: TriageAction,
     },
     /// Record human sign-off on a card's current Merkle hash
     Verify {
@@ -608,6 +614,10 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                 "workers must not approve or revoke machine-local command trust",
             ),
         },
+        Commands::Triage { .. } => refuse(
+            "triage",
+            "workers must not spawn nested blind triage LLM invocations",
+        ),
         Commands::SetupHarness { .. } => refuse(
             "setup-harness",
             "workers must not modify harness hooks or configs",
@@ -960,6 +970,9 @@ async fn main() -> Result<()> {
         }
         Commands::Referee { action } => {
             cli::referee::run_referee_command(cli.root, action).await?;
+        }
+        Commands::Triage { action } => {
+            cli::triage::run_triage_command(cli.root, action).await?;
         }
         Commands::Verify {
             thread,

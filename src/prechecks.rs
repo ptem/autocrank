@@ -263,6 +263,39 @@ fn contains_tex_macro(text: &str, macro_name: &str) -> bool {
     false
 }
 
+/// Run statement-only deterministic pre-checks for proof-free Stage 1 falsification (`triage falsify`).
+/// Reuses `run_referee_prechecks`, drops proof-only blockers (`vacuous_proof`, `placeholder_proof`,
+/// `missing_proof_file`, `stub_marker`, `handwave_gesture`), and elevates `non_claim_card` to a blocker.
+pub fn run_triage_s1_prechecks(
+    ws: &crate::workspace::Workspace,
+    td: &ThreadData,
+    eval: &ThreadEvaluation,
+    claim_id: &str,
+) -> PrecheckReport {
+    let mut report = run_referee_prechecks(ws, td, eval, claim_id);
+    report.blockers.retain(|b| {
+        !matches!(
+            b.code,
+            "placeholder_proof"
+                | "vacuous_proof"
+                | "missing_proof_file"
+                | "stub_marker"
+                | "handwave_gesture"
+        )
+    });
+    let mut non_claim = Vec::new();
+    report.warnings.retain(|w| {
+        if w.code == "non_claim_card" {
+            non_claim.push(w.clone());
+            false
+        } else {
+            true
+        }
+    });
+    report.blockers.extend(non_claim);
+    report
+}
+
 /// Run deterministic, zero-token pre-checks on a card before invoking an LLM referee.
 /// Purely additive: can only catch broken/vacuous drafts or surface warnings, never upgrade status.
 pub fn run_referee_prechecks(

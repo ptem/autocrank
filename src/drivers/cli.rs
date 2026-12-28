@@ -390,6 +390,17 @@ fn apply_codex_cli_policy(draft: &mut CliInvocationDraft, opts: &InvokeOptions) 
     }
 }
 
+/// Session-only `agy --settings` JSON injected for `DriverRole::Referee` to lock down tool access
+/// without mutating `~/.gemini/antigravity-cli/settings.json`.
+///
+/// Forces default `agentMode` (overriding `"auto"`), `toolPermission: "strict"`, disables
+/// non-workspace access, and denies all file, command, URL, and MCP permission namespaces
+/// (`Deny > Ask > Allow`, so these win even when the user's global `settings.json` has `allow`
+/// rules). Because explicit `deny` rules return a clean `TOOL_ERROR` instead of aborting headless
+/// turns with an empty response, a referee that forgets the no-tool prompt recovers and emits its
+/// verdict block.
+pub const AGY_REFEREE_LOCKDOWN_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"allow":[],"ask":[],"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
+
 fn apply_agy_cli_policy(draft: &mut CliInvocationDraft, stdin_prompt: bool, opts: &InvokeOptions) {
     // Backward compatibility: older drivers.toml configs used `["agy", "-p"]` with
     // `stdin_prompt = true`, but `agy -p` requires a prompt argument. Strip a bare
@@ -431,10 +442,10 @@ fn apply_agy_cli_policy(draft: &mut CliInvocationDraft, stdin_prompt: bool, opts
                 draft.args.push("--sandbox".into());
                 draft.policy_flags.push("sandbox_enabled".into());
             }
-            if !has_cli_flag(&draft.args, "--mode") {
-                draft.args.push("--mode".into());
-                draft.args.push("plan".into());
-                draft.policy_flags.push("plan_mode".into());
+            if !has_cli_flag(&draft.args, "--settings") {
+                draft.args.push("--settings".into());
+                draft.args.push(AGY_REFEREE_LOCKDOWN_SETTINGS.into());
+                draft.policy_flags.push("strict_tool_deny".into());
             }
         }
         DriverRole::Dev => {
@@ -525,12 +536,38 @@ pub struct ParsedCliOutput {
     pub tool_calls: Vec<String>,
 }
 
+fn agy_step_is_permission_denied(su: &serde_json::Value) -> bool {
+    let state_err = su
+        .get("state")
+        .and_then(|s| s.as_str())
+        .is_some_and(|st| st.eq_ignore_ascii_case("ERROR"));
+    let err_txt = su
+        .get("tool_info")
+        .and_then(|ti| ti.get("error"))
+        .and_then(extract_json_error_text)
+        .or_else(|| su.get("error").and_then(extract_json_error_text));
+    if let Some(msg) = err_txt {
+        let low = msg.to_ascii_lowercase();
+        if low.contains("permission") || low.contains("denied") {
+            return true;
+        }
+    }
+    state_err
+        && su
+            .get("tool_info")
+            .and_then(|ti| ti.get("error"))
+            .and_then(|e| e.get("type"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("PERMISSION_DENIED"))
+}
+
 fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
-    let mut tools = Vec::new();
-    let mut push_unique = |name: &str| {
+    let mut agy_steps: Vec<(Option<u64>, String, bool)> = Vec::new();
+    let mut extra_tools: Vec<String> = Vec::new();
+    let mut push_extra = |name: &str| {
         let trimmed = name.trim();
-        if !trimmed.is_empty() && !tools.iter().any(|t: &String| t == trimmed) {
-            tools.push(trimmed.to_string());
+        if !trimmed.is_empty() && !extra_tools.iter().any(|t| t == trimmed) {
+            extra_tools.push(trimmed.to_string());
         }
     };
     for v in lines {
@@ -557,8 +594,21 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                             .and_then(|s| s.as_str())
                             .filter(|s| !s.trim().is_empty())
                     })
-                    .unwrap_or("tool");
-                push_unique(name);
+                    .unwrap_or("tool")
+                    .trim();
+                let step_idx = su.get("step_index").and_then(|n| n.as_u64());
+                let denied = agy_step_is_permission_denied(su);
+                if let Some(idx) = step_idx
+                    && let Some(existing) = agy_steps
+                        .iter_mut()
+                        .find(|(i, n, _)| *i == Some(idx) && n == name)
+                {
+                    if denied {
+                        existing.2 = true;
+                    }
+                } else {
+                    agy_steps.push((step_idx, name.to_string(), denied));
+                }
             }
             if let Some(subs) = su
                 .get("subagent_info")
@@ -570,7 +620,7 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                         .get("type_name")
                         .and_then(|s| s.as_str())
                         .unwrap_or("subagent");
-                    push_unique(&format!("subagent:{tname}"));
+                    push_extra(&format!("subagent:{tname}"));
                 }
             }
         }
@@ -584,10 +634,34 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                 for b in blocks {
                     if b.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
                         let name = b.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
-                        push_unique(name);
+                        push_extra(name);
                     }
                 }
             }
+        }
+    }
+
+    let mut tools = Vec::new();
+    let mut seen_names: Vec<String> = Vec::new();
+    for (_, name, _) in &agy_steps {
+        if !seen_names.iter().any(|n| n == name) {
+            seen_names.push(name.clone());
+        }
+    }
+    for name in seen_names {
+        let all_denied = agy_steps
+            .iter()
+            .filter(|(_, n, _)| n == &name)
+            .all(|(_, _, denied)| *denied);
+        if all_denied {
+            tools.push(format!("{name} (denied)"));
+        } else {
+            tools.push(name);
+        }
+    }
+    for name in extra_tools {
+        if !tools.iter().any(|t| t == &name) {
+            tools.push(name);
         }
     }
     tools

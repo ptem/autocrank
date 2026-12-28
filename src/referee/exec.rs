@@ -1,6 +1,6 @@
 use super::eval::{
-    MIN_STEP_TIMEOUT_FOR_EVAL_SECS, RefereeEvalLoopOutcome, RefereeEvalLoopParams,
-    run_referee_eval_loop,
+    MIN_STEP_TIMEOUT_FOR_EVAL_SECS, REFEREE_EVAL_PROFILE, RefereeEvalLoopOutcome,
+    RefereeEvalLoopParams, run_referee_eval_loop,
 };
 use super::{
     AuditCorpus, ContextBudgetReport, MAX_QUOTE_RETRY_CORPUS_BYTES, QUOTE_RETRY_MAX_SECS,
@@ -199,6 +199,8 @@ where
     let started = Instant::now();
     let driver_name = params.driver_name;
     let driver = params.driver;
+    let orig_prompt = params.prompt;
+    let orig_effort = params.effort;
     let system_prompt = params.system_prompt;
     let cwd = params.cwd;
     let model = params.model.clone();
@@ -235,13 +237,27 @@ where
                     invocation: inv,
                 });
             };
-            let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
-            let repair_prompt = build_repair_prompt(&parse_err.to_string(), &prior);
+            let empty_prior = inv.text.trim().is_empty();
+            let repair_prompt = if empty_prior {
+                inv.policy_flags.push("empty_output_retry".into());
+                format!(
+                    "{orig_prompt}\n\n\
+                     Your previous turn returned empty output ({parse_err}). \
+                     Do NOT call tools; emit ONLY your final required fenced verdict block now.\n"
+                )
+            } else {
+                let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
+                build_repair_prompt(&parse_err.to_string(), &prior)
+            };
             inv.policy_flags.push("parse_retry".into());
             let retry_opts = InvokeOptions {
                 role: DriverRole::Referee,
                 model,
-                effort: Some(EffortLevel::Low),
+                effort: Some(if empty_prior {
+                    orig_effort
+                } else {
+                    EffortLevel::Low
+                }),
                 no_session_persistence: true,
                 cook_worker: true,
                 system_prompt: Some(system_prompt.into()),
@@ -369,7 +385,7 @@ async fn finalize_referee_invocation_with_retry(
 ) -> Result<RefereeInvokeResult> {
     let RefereeRetryParams {
         driver,
-        prompt: _,
+        prompt,
         cwd,
         opts,
         corpus,
@@ -554,23 +570,36 @@ async fn finalize_referee_invocation_with_retry(
         });
     };
 
-    let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
-    let repair_prompt = format!(
-        "Your previous referee audit omitted the required `autocrank-verdict` block (or omitted `ABSTAIN_REASON:` for `VERDICT: ABSTAIN`). \
-         Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings, and preserve `[SECTION:LINE] \"verbatim quote\"` anchors on every item in `CRITICAL_ERRORS` and `GAPS`):\n\
-         ```autocrank-verdict\n\
-         VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
-         PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
-         CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
-         EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
-         CRITICAL_ERRORS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
-         GAPS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
-         ABSTAIN_REASON: none | <required if ABSTAIN>\n\
-         UNUSED_HYPOTHESES: none | <items>\n\
-         SUMMARY: <concise summary>\n\
-         ```\n\n\
-         Previous audit text:\n{prior}\n"
-    );
+    let empty_prior = inv.text.trim().is_empty();
+    let repair_prompt = if empty_prior {
+        inv.policy_flags.push("empty_output_retry".into());
+        retry_opts.effort = opts.effort;
+        format!(
+            "{prompt}\n\n\
+             ## Final verdict required (previous turn returned empty output)\n\
+             Your previous turn returned empty output without an `autocrank-verdict` block. \
+             Do NOT emit any `autocrank-eval` blocks or call tools. \
+             Using the packet and any scratchpad outputs above, emit ONLY your final fenced `autocrank-verdict` block now.\n"
+        )
+    } else {
+        let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
+        format!(
+            "Your previous referee audit omitted the required `autocrank-verdict` block (or omitted `ABSTAIN_REASON:` for `VERDICT: ABSTAIN`). \
+             Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings, and preserve `[SECTION:LINE] \"verbatim quote\"` anchors on every item in `CRITICAL_ERRORS` and `GAPS`):\n\
+             ```autocrank-verdict\n\
+             VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
+             PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
+             CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
+             EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
+             CRITICAL_ERRORS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
+             GAPS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
+             ABSTAIN_REASON: none | <required if ABSTAIN>\n\
+             UNUSED_HYPOTHESES: none | <items>\n\
+             SUMMARY: <concise summary>\n\
+             ```\n\n\
+             Previous audit text:\n{prior}\n"
+        )
+    };
     inv.policy_flags.push("parse_retry".into());
     let retry_fut = invoke_driver_with_options_streaming(
         driver,
@@ -1142,6 +1171,7 @@ pub async fn execute_prepared_referee_pass(
             base_prompt: &prepared.prompt,
             base_opts: &invoke_opts,
             runtime: rt,
+            profile: &REFEREE_EVAL_PROFILE,
             max_rounds: opts.max_eval_rounds as usize,
             step_timeout: opts.step_timeout,
             started,
@@ -1153,6 +1183,7 @@ pub async fn execute_prepared_referee_pass(
             Ok(RefereeEvalLoopOutcome::FinalTurn {
                 invocation,
                 eval_runs: runs,
+                last_prompt,
             }) => {
                 eval_runs = runs;
                 finalize_referee_invocation_with_retry(
@@ -1160,7 +1191,7 @@ pub async fn execute_prepared_referee_pass(
                     started,
                     RefereeRetryParams {
                         driver: opts.driver,
-                        prompt: &prepared.prompt,
+                        prompt: &last_prompt,
                         cwd: opts.ws_root,
                         opts: &invoke_opts,
                         corpus: Some(&prepared.corpus),
