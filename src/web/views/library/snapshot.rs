@@ -401,7 +401,6 @@ fn build_source_index_item(
     ctx: &SourceIndexBuildCtx<'_>,
     sid: &str,
     src: &LibrarySource,
-    etag_buf: &mut String,
 ) -> (SourceIndexItem, Vec<String>) {
     let ws = ctx.ws;
     let maps = ctx.maps;
@@ -503,7 +502,7 @@ fn build_source_index_item(
                     } else {
                         None
                     };
-                    let item = ExcerptIndexItem {
+                    ExcerptIndexItem {
                         slug: ex_slug.clone(),
                         title: doc.frontmatter.title.clone(),
                         locator: doc.frontmatter.locator.clone(),
@@ -537,16 +536,7 @@ fn build_source_index_item(
                         verbatim_text: doc.verbatim_body.trim().to_string(),
                         notes_text: doc.notes_section.trim().to_string(),
                         canonical_url: excerpt_canonical_url(src, &doc.frontmatter),
-                    };
-                    etag_buf.push_str(&format!(
-                        "{sid}#{ex_slug}:{}:{}:{}:{}:{};",
-                        raw_sha256,
-                        item.effective_status,
-                        item.suspect,
-                        item.erratum.as_deref().unwrap_or(""),
-                        item.used_by.len()
-                    ));
-                    item
+                    }
                 })
                 .collect()
         })
@@ -573,33 +563,6 @@ fn build_source_index_item(
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
 
-    let mut src_etag_buf = String::with_capacity(256);
-    for ex in &excerpts {
-        src_etag_buf.push_str(&format!(
-            "E:{}:{}:{}:{}:{}:{}:{};",
-            ex.slug,
-            ex.raw_sha256,
-            ex.effective_status,
-            ex.suspect,
-            ex.erratum.as_deref().unwrap_or(""),
-            ex.used_by.len(),
-            ex.audited_by.len()
-        ));
-        for u in &ex.used_by {
-            src_etag_buf.push_str(&format!("u:{}:{};", u.key, u.tone));
-        }
-        for a in &ex.audited_by {
-            src_etag_buf.push_str(&format!("a:{}:{};", a.key, a.tone));
-        }
-        for m in &ex.manuscripts {
-            src_etag_buf.push_str(m);
-            src_etag_buf.push(',');
-        }
-    }
-    let transcript_hash = transcript_loaded
-        .as_ref()
-        .map(|(_, text)| crate::merkle::sha256_bytes(text.as_bytes()))
-        .unwrap_or_default();
     let src_sa = src
         .standing_assumptions
         .as_deref()
@@ -609,41 +572,11 @@ fn build_source_index_item(
     let src_sa_html = src_sa
         .as_deref()
         .map(|s| render_markdown_in_workspace(s, ws, ctx.active_thread));
-    let src_defs_sig: String = src
-        .defaults
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    src_etag_buf.push_str(&format!(
-        "S:{sid}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",
-        src.citation,
-        src.effective_kind().label(),
-        src.provenance.label(),
-        src.doi.as_deref().unwrap_or(""),
-        src.url.as_deref().unwrap_or(""),
-        src.identifier.as_deref().unwrap_or(""),
-        src.ref_note,
-        src_sa.as_deref().unwrap_or(""),
-        src_defs_sig,
-        src.bibtex.as_deref().unwrap_or(""),
-        has_pdf,
-        has_tex,
-        transcript_hash,
-        src.scan_flags.join("|"),
-        used_by.len(),
-        src_ms.join(","),
-    ));
-    for u in &used_by {
-        src_etag_buf.push_str(&format!("su:{}:{};", u.key, u.tone));
-    }
-    let src_version_etag = crate::merkle::sha256_bytes(src_etag_buf.as_bytes())[..16].to_string();
-    etag_buf.push_str(&format!("SE:{sid}:{src_version_etag};"));
 
     (
         SourceIndexItem {
             id: sid.to_string(),
-            version_etag: src_version_etag,
+            version_etag: String::new(),
             ref_code: String::new(),
             citation: src.citation.clone(),
             title,
@@ -778,7 +711,6 @@ fn build_library_snapshot_inner(
         })
         .collect();
 
-    let mut etag_buf = String::new();
     let mut sources = Vec::with_capacity(ws.library.index.sources.len());
     let mut surnames_per_source = Vec::with_capacity(ws.library.index.sources.len());
     let src_ctx = SourceIndexBuildCtx {
@@ -789,7 +721,7 @@ fn build_library_snapshot_inner(
         source_dependents: &source_dependents,
     };
     for (sid, src) in &ws.library.index.sources {
-        let (item, surnames) = build_source_index_item(&src_ctx, sid, src, &mut etag_buf);
+        let (item, surnames) = build_source_index_item(&src_ctx, sid, src);
         sources.push(item);
         surnames_per_source.push(surnames);
     }
@@ -801,26 +733,13 @@ fn build_library_snapshot_inner(
     let ref_codes = compute_canonical_ref_codes(&ref_inputs);
     for (src, code) in sources.iter_mut().zip(ref_codes) {
         src.ref_code = code;
-    }
-    for cv in &conventions {
-        let (km_k, km_v) = cv
-            .katex_macro
-            .as_ref()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .unwrap_or(("", ""));
-        etag_buf.push_str(&format!(
-            "C:{}:{}:{}:{km_k}={km_v}:{}:{};",
-            cv.key,
-            cv.symbol,
-            cv.definition,
-            cv.source_notation.as_deref().unwrap_or(""),
-            cv.expanded_tex.as_deref().unwrap_or("")
-        ));
+        let bytes = serde_json::to_vec(src).unwrap_or_default();
+        src.version_etag = crate::merkle::sha256_bytes(&bytes)[..16].to_string();
     }
     let (spools, cited_spools, missing_spool_count) =
-        build_spools_snapshot_data(ws, eval, &card_href, &mut etag_buf);
-    LibraryWorkspaceSnapshot {
-        version_etag: crate::merkle::sha256_bytes(etag_buf.as_bytes())[..16].to_string(),
+        build_spools_snapshot_data(ws, eval, &card_href);
+    let mut snap = LibraryWorkspaceSnapshot {
+        version_etag: String::new(),
         active_thread: active_thread.slug.clone(),
         read_only: mode.is_read_only(),
         static_export: is_static,
@@ -834,14 +753,16 @@ fn build_library_snapshot_inner(
         spools,
         cited_spools,
         missing_spool_count,
-    }
+    };
+    let snap_bytes = serde_json::to_vec(&snap).unwrap_or_default();
+    snap.version_etag = crate::merkle::sha256_bytes(&snap_bytes)[..16].to_string();
+    snap
 }
 
 fn build_spools_snapshot_data(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
     card_href: &dyn Fn(&str, &str) -> String,
-    etag_buf: &mut String,
 ) -> (Vec<SpoolMountSummary>, Vec<CitedSpoolItemSummary>, usize) {
     let mut citers_by_ref: BTreeMap<(String, String), Vec<CardRefItem>> = BTreeMap::new();
     for (th, td) in &ws.threads {
@@ -880,13 +801,6 @@ fn build_spools_snapshot_data(
         let pins = ws.spools.pins.get(mount);
         let cited_count = pins.map_or(0, |pf| pf.pins.len());
         let suspect_count = pins.map_or(0, |pf| pf.suspect.len());
-        etag_buf.push_str(&format!(
-            "SP:{mount}:{}:{}:{}:{}:{cited_count}:{suspect_count};",
-            m.version,
-            m.trust.label(),
-            &m.file_sha256[..12.min(m.file_sha256.len())],
-            if hydrated { 1 } else { 0 }
-        ));
         spools.push(SpoolMountSummary {
             mount: mount.clone(),
             pack_name: m.pack_name.clone(),

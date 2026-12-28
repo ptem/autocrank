@@ -706,6 +706,9 @@ pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
 /// `(path, size, mtime)`). Passing `Some(ws_root)` applies that workspace's sandbox config
 /// even when the PDF lives outside the standard `library/blobs/` nesting depth.
 pub fn cached_pdf_page_count_in_ws(ws_root: Option<&Path>, path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    type CacheKey = (PathBuf, u64, u64, u32, u64, i64, i64);
+    #[cfg(not(unix))]
     type CacheKey = (PathBuf, u64, u64, u32);
     static PAGE_CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<u32>>>> = OnceLock::new();
 
@@ -716,6 +719,20 @@ pub fn cached_pdf_page_count_in_ws(ws_root: Option<&Path>, path: &Path) -> Optio
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let key = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            path.to_path_buf(),
+            md.len(),
+            secs,
+            nanos,
+            md.ino(),
+            md.ctime(),
+            md.ctime_nsec(),
+        )
+    };
+    #[cfg(not(unix))]
     let key = (path.to_path_buf(), md.len(), secs, nanos);
     let cache = PAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -754,15 +771,15 @@ pub fn cached_pdf_page_count_in_ws(ws_root: Option<&Path>, path: &Path) -> Optio
     for notice in &prepared.notices {
         eprintln!("[autocrank] {notice}");
     }
-    let pages = crate::subprocess::run_command_bounded_sync(
+    let Ok(Some((st, stdout))) = crate::subprocess::run_command_bounded_sync(
         prepared.command,
         std::time::Duration::from_secs(5),
         64 * 1024,
-    )
-    .ok()
-    .flatten()
-    .filter(|(st, _)| st.success())
-    .and_then(|(_, stdout)| {
+    ) else {
+        // Do not poison PAGE_CACHE on spawn failure or 5s timeout.
+        return None;
+    };
+    let pages = st.success().then_some(stdout).and_then(|stdout| {
         let txt = String::from_utf8_lossy(&stdout);
         for line in txt.lines() {
             if let Some(rest) = line.strip_prefix("Pages:")

@@ -583,6 +583,20 @@ pub(crate) async fn serve_pdf_file(
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let tag = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "W/\"{}-{}-{}-{}-{}-{}\"",
+            md.len(),
+            secs,
+            nanos,
+            md.ino(),
+            md.ctime(),
+            md.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
     let tag = format!("W/\"{}-{}-{}\"", md.len(), secs, nanos);
     if req_headers
         .get(header::IF_NONE_MATCH)

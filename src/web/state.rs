@@ -269,6 +269,12 @@ impl SpoolReaderCache {
         let Some(m) = spools.get_mount(mount) else {
             return Ok(None);
         };
+        let Some(blob) = crate::spool::find_hydrated_spool_blob(&m.file_sha256) else {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.map.remove(&m.file_sha256);
+            guard.lru.retain(|k| k != &m.file_sha256);
+            return Ok(None);
+        };
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.map.get(&m.file_sha256).cloned() {
@@ -279,9 +285,6 @@ impl SpoolReaderCache {
                 return Ok(Some(existing));
             }
         }
-        let Some(blob) = crate::spool::find_hydrated_spool_blob(&m.file_sha256) else {
-            return Ok(None);
-        };
         self.get_or_open_pool(&m.file_sha256, &blob).map(Some)
     }
 
@@ -309,12 +312,20 @@ fn spools_state_fingerprint(root: &std::path::Path) -> u64 {
                      p: &std::path::Path| {
         if let Ok(md) = std::fs::symlink_metadata(p) {
             true.hash(hasher);
+            md.file_type().is_symlink().hash(hasher);
             md.len().hash(hasher);
             if let Ok(mt) = md.modified()
                 && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
             {
                 dur.as_secs().hash(hasher);
                 dur.subsec_nanos().hash(hasher);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                md.ino().hash(hasher);
+                md.ctime().hash(hasher);
+                md.ctime_nsec().hash(hasher);
             }
         } else {
             false.hash(hasher);

@@ -61,9 +61,7 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
             let p = entry.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if ft.is_dir() {
-                if name.starts_with('.')
-                    || matches!(name, "blobs" | "cache" | "target" | "__pycache__" | "site")
-                {
+                if name.starts_with('.') || matches!(name, "__pycache__" | "node_modules") {
                     continue;
                 }
                 walk(base, &p, depth + 1, hits);

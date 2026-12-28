@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 const MAX_DAG_LAYOUT_CACHE_ENTRIES: usize = 32;
+const MAX_SOURCE_DETAIL_CACHE_ENTRIES: usize = 256;
+const MAX_FIDELITY_LABEL_CACHE_ENTRIES: usize = 256;
 
 type LibrarySnapshotEntry = (
     Arc<crate::web::views::LibraryWorkspaceSnapshot>,
@@ -155,6 +157,11 @@ impl CachedWorkspace {
         sid: &str,
         mode: AccessMode,
     ) -> Option<Arc<crate::web::views::SourceDetailPayload>> {
+        if !self.ws.library.index.sources.contains_key(sid)
+            || !self.ws.threads.contains_key(thread_slug)
+        {
+            return None;
+        }
         let key = (
             sid.to_string(),
             thread_slug.to_string(),
@@ -172,17 +179,22 @@ impl CachedWorkspace {
         let ws = Arc::clone(&self.ws);
         let slug_owned = thread_slug.to_string();
         let sid_owned = sid.to_string();
-        let built = tokio::task::spawn_blocking(move || {
+        let Ok(built) = tokio::task::spawn_blocking(move || {
             let td = ws.threads.get(&slug_owned)?;
             crate::web::views::build_source_detail(&ws, td, &sid_owned, mode, 0).map(Arc::new)
         })
         .await
-        .ok()
-        .flatten();
-        self.source_details
+        else {
+            return None;
+        };
+        let mut guard = self
+            .source_details
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, built.clone());
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_SOURCE_DETAIL_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
         built
     }
 
@@ -313,6 +325,7 @@ impl CachedWorkspace {
     }
 
     pub(crate) async fn fidelity_auto_label(&self, thread: &str, card: &str) -> Option<String> {
+        self.ws.card(thread, card)?;
         let root_oid = self.ws.root.clone();
         let head_oid =
             tokio::task::spawn_blocking(move || crate::git::read_head_oid_fast(&root_oid))
@@ -332,16 +345,21 @@ impl CachedWorkspace {
         let ws = Arc::clone(&self.ws);
         let thread_owned = thread.to_string();
         let card_owned = card.to_string();
-        let computed = tokio::task::spawn_blocking(move || {
+        let Ok(computed) = tokio::task::spawn_blocking(move || {
             crate::referee::resolve_fidelity_auto_label(&ws, &thread_owned, &card_owned, 15)
         })
         .await
-        .ok()
-        .flatten();
-        self.fidelity_auto_labels
+        else {
+            return None;
+        };
+        let mut guard = self
+            .fidelity_auto_labels
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, computed.clone());
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_FIDELITY_LABEL_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, computed.clone());
         computed
     }
 }

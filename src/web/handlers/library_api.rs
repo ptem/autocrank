@@ -84,6 +84,12 @@ pub async fn library_source_detail_handler(
         return Err(json_error(StatusCode::BAD_REQUEST, "Invalid source slug"));
     }
     let cw = load_ws_cached_api(&state).await?;
+    if !cw.ws.library.index.sources.contains_key(&source) {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            format!("Library source `{source}` not found"),
+        ));
+    }
     let td = resolve_library_thread(&cw.ws, q.t.as_deref(), false)?;
     let detail = cw.source_detail(&td.slug, &source, state.mode).await;
     let Some(detail) = detail else {

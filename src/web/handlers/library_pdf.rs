@@ -124,12 +124,22 @@ pub async fn library_pdf_page_handler(
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let (ino, ctime, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (md.ino(), md.ctime(), md.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime, ctime_nsec) = (0u64, 0i64, 0i64);
     let key_input = format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         pdf_path.display(),
         md.len(),
         secs,
         nanos,
+        ino,
+        ctime,
+        ctime_nsec,
         dpi,
         page
     );
