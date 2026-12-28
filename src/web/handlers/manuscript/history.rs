@@ -79,6 +79,7 @@ pub(super) fn build_partial_for_state(
             msg,
             err,
             history: Some(&history),
+            precomputed_insp: None,
         },
         state.mode,
         &state.csrf_token,

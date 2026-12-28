@@ -43,6 +43,7 @@ pub struct ManuscriptViewOpts<'a> {
     pub msg: Option<&'a str>,
     pub err: Option<&'a str>,
     pub history: Option<&'a ManuscriptHistorySummary>,
+    pub precomputed_insp: Option<&'a ManuscriptInspection>,
 }
 
 pub use slab_editor::SlotEditorFragmentSpec;
@@ -193,14 +194,21 @@ pub fn build_manuscript_partial(
     csrf_token: &str,
 ) -> anyhow::Result<ManuscriptPartialPayload> {
     let summaries = list_manuscripts(&ws.root)?;
-    let insp = inspect_manuscript(ws, ws_eval, slug)?;
+    let owned_insp;
+    let insp = match opts.precomputed_insp.filter(|i| i.slug == slug) {
+        Some(i) => i,
+        None => {
+            owned_insp = inspect_manuscript(ws, ws_eval, slug)?;
+            &owned_insp
+        }
+    };
     let stash = load_prose_stash(&ws.root, slug)?;
     let view = assemble_manuscript_view(&ManuscriptRenderInputs {
         ws,
         ws_eval,
         drivers,
         summaries: &summaries,
-        insp: &insp,
+        insp,
         stash: &stash,
         opts: &opts,
         mode,
@@ -217,10 +225,10 @@ pub fn build_manuscript_partial(
         "extra_preamble": fmt.extra_preamble.unwrap_or_default(),
     });
     Ok(ManuscriptPartialPayload {
-        slug: insp.slug,
-        title: insp.manifest.title,
-        source_sha256: insp.source_sha256,
-        manifest_sha256: insp.manifest_sha256,
+        slug: insp.slug.clone(),
+        title: insp.manifest.title.clone(),
+        source_sha256: insp.source_sha256.clone(),
+        manifest_sha256: insp.manifest_sha256.clone(),
         has_pdf: insp.has_pdf,
         pdf_is_stale: insp.pdf_is_stale,
         history: view.history,
@@ -257,30 +265,37 @@ pub fn render_manuscript_page(
         return render_empty_manuscript_page(ws, active_thread, &summaries, opts.msg, err, chrome);
     };
 
-    let insp = match inspect_manuscript(ws, ws_eval, slug) {
-        Ok(i) => i,
-        Err(e) => {
-            let err_msg = if !summaries.iter().any(|s| s.slug == slug)
-                && !ws
-                    .root
-                    .join("manuscripts")
-                    .join(slug)
-                    .join("paper.toml")
-                    .exists()
-            {
-                format!("Manuscript `{slug}` not found.")
-            } else {
-                format!("Could not load manuscript `{slug}`: {e:#}")
-            };
-            return render_empty_manuscript_page(
-                ws,
-                active_thread,
-                &summaries,
-                opts.msg,
-                Some(&err_msg),
-                chrome,
-            );
-        }
+    let owned_insp;
+    let insp = match opts.precomputed_insp.filter(|i| i.slug == slug) {
+        Some(i) => i,
+        None => match inspect_manuscript(ws, ws_eval, slug) {
+            Ok(i) => {
+                owned_insp = i;
+                &owned_insp
+            }
+            Err(e) => {
+                let err_msg = if !summaries.iter().any(|s| s.slug == slug)
+                    && !ws
+                        .root
+                        .join("manuscripts")
+                        .join(slug)
+                        .join("paper.toml")
+                        .exists()
+                {
+                    format!("Manuscript `{slug}` not found.")
+                } else {
+                    format!("Could not load manuscript `{slug}`: {e:#}")
+                };
+                return render_empty_manuscript_page(
+                    ws,
+                    active_thread,
+                    &summaries,
+                    opts.msg,
+                    Some(&err_msg),
+                    chrome,
+                );
+            }
+        },
     };
     let (stash, stash_err) = match load_prose_stash(&ws.root, slug) {
         Ok(s) => (s, None),
@@ -304,7 +319,7 @@ pub fn render_manuscript_page(
         ws_eval,
         drivers,
         summaries: &summaries,
-        insp: &insp,
+        insp,
         stash: &stash,
         opts: &view_opts,
         mode,
@@ -315,7 +330,7 @@ pub fn render_manuscript_page(
     let inherited_fmt =
         resolve_manuscript_format(&global_fmt, ws.config.manuscript_format.as_ref(), None);
     let dialogs_html =
-        dialogs::render_manuscript_dialogs(ws, mode, csrf_token, &insp, &inherited_fmt);
+        dialogs::render_manuscript_dialogs(ws, mode, csrf_token, insp, &inherited_fmt);
     let report_modal_html = if mode.is_static_export() {
         String::new()
     } else {
@@ -395,18 +410,10 @@ pub(super) fn collect_manuscript_cite_targets(ws: &Workspace) -> Vec<ManuscriptC
     for (mount, m) in &ws.spools.config.spools {
         let default_key = format!("spool-{}", m.pack_name);
         let default_title = format!("@{} ({} v{})", mount, m.pack_name, m.version);
-        let (cite_key, title) =
-            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
-                let mf = reader.manifest();
-                let t = mf
-                    .citation
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(default_title);
-                (mf.effective_cite_key(), t)
-            } else {
-                (default_key.clone(), default_title)
-            };
+        let (cite_key, title) = match cached_spool_cite_meta(&m.file_sha256) {
+            Some((ck, cit_opt)) => (ck, cit_opt.unwrap_or(default_title)),
+            None => (default_key.clone(), default_title),
+        };
         let fallback_cite_key = (cite_key != default_key).then_some(default_key);
         out.push(ManuscriptCiteTarget {
             source_id: mount.clone(),
@@ -417,6 +424,35 @@ pub(super) fn collect_manuscript_cite_targets(ws: &Workspace) -> Vec<ManuscriptC
         });
     }
     out
+}
+
+type SpoolCiteMeta = (String, Option<String>);
+type SpoolCiteCache = std::collections::HashMap<String, SpoolCiteMeta>;
+
+fn cached_spool_cite_meta(file_sha256: &str) -> Option<SpoolCiteMeta> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<SpoolCiteCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(SpoolCiteCache::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(file_sha256)
+    {
+        return Some(hit.clone());
+    }
+    let blob_path = crate::spool::find_hydrated_spool_blob(file_sha256)?;
+    let meta = crate::spool::SpoolReader::inspect_blob_manifest_only(&blob_path)
+        .ok()
+        .map(|info| {
+            let cite_key = info.manifest.effective_cite_key();
+            let citation = info.manifest.citation.filter(|s| !s.trim().is_empty());
+            (cite_key, citation)
+        })?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(file_sha256.to_string(), meta.clone());
+    }
+    Some(meta)
 }
 
 pub(super) fn render_ms_flash(err: Option<&str>, msg: Option<&str>) -> String {

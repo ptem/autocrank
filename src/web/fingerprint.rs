@@ -1,9 +1,52 @@
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const MAX_FINGERPRINT_DEPTH: usize = 32;
+
+type SpoolsTomlKey = (PathBuf, u64, u64, u32);
+type SpoolsTomlMounts = Vec<(String, String)>;
+
+fn cached_spools_toml_mounts(spools_toml: &Path) -> Option<SpoolsTomlMounts> {
+    static CACHE: OnceLock<Mutex<HashMap<SpoolsTomlKey, Option<SpoolsTomlMounts>>>> =
+        OnceLock::new();
+    let md = fs::symlink_metadata(spools_toml).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return None;
+    }
+    let (secs, nanos) = md
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let key = (spools_toml.to_path_buf(), md.len(), secs, nanos);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let parsed = fs::read_to_string(spools_toml)
+        .ok()
+        .and_then(|raw| toml::from_str::<crate::model::SpoolsConfig>(&raw).ok())
+        .map(|cfg| {
+            cfg.spools
+                .into_iter()
+                .map(|(mount, m)| (mount, m.file_sha256))
+                .collect::<Vec<_>>()
+        });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, parsed.clone());
+    }
+    parsed
+}
 
 fn hash_file_metadata(md: &fs::Metadata, hasher: &mut DefaultHasher) {
     md.file_type().is_symlink().hash(hasher);
@@ -120,15 +163,12 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
         }
     }
     let spools_toml = root.join("spools.toml");
-    if spools_toml.is_file()
-        && let Ok(raw) = fs::read_to_string(&spools_toml)
-        && let Ok(cfg) = toml::from_str::<crate::model::SpoolsConfig>(&raw)
-    {
+    if let Some(mounts) = cached_spools_toml_mounts(&spools_toml) {
         "spool-blobs:".hash(&mut hasher);
-        for (mount, m) in &cfg.spools {
+        for (mount, file_sha256) in &mounts {
             mount.hash(&mut hasher);
-            m.file_sha256.hash(&mut hasher);
-            if let Ok(blob) = crate::spool::store::spool_blob_path(&m.file_sha256)
+            file_sha256.hash(&mut hasher);
+            if let Ok(blob) = crate::spool::store::spool_blob_path(file_sha256)
                 && let Ok(md) = fs::symlink_metadata(&blob)
             {
                 hash_file_metadata(&md, &mut hasher);

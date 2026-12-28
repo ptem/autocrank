@@ -208,6 +208,12 @@ pub struct GraphLiveControls<'a> {
     pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
 }
 
+pub struct GraphRenderCtx<'a> {
+    pub ws: &'a Workspace,
+    pub active_thread: &'a ThreadData,
+    pub ws_eval: &'a WorkspaceEvaluation,
+}
+
 /// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
 pub fn render_graph_page(
     ws: &Workspace,
@@ -217,29 +223,92 @@ pub fn render_graph_page(
     live: Option<GraphLiveControls<'_>>,
     chrome: PageChrome<'_>,
 ) -> String {
-    render_graph_page_with_opts(
-        ws,
-        active_thread,
-        ws_eval,
+    let ws_opts = crate::graph::WorkspaceViewOpts::default();
+    let layout = crate::graph::build_dag_layout_with_opts(ws, ws_eval, scope, &ws_opts);
+    render_graph_page_with_layout(
+        &GraphRenderCtx {
+            ws,
+            active_thread,
+            ws_eval,
+        },
+        &layout,
         scope,
-        &crate::graph::WorkspaceViewOpts::default(),
+        &ws_opts,
         live,
         chrome,
     )
 }
 
-pub fn render_graph_page_with_opts(
+fn compute_stage_bounds(layout: &crate::graph::DagLayout) -> (f64, f64, f64, f64) {
+    let mut all_min_x = layout.min_x;
+    let mut all_min_y = layout.min_y;
+    let mut all_max_x = layout.max_x;
+    let mut all_max_y = layout.max_y;
+    for n in &layout.nodes {
+        all_min_x = all_min_x.min(n.x);
+        all_min_y = all_min_y.min(n.y);
+        all_max_x = all_max_x.max(n.x + n.w);
+        all_max_y = all_max_y.max(n.y + n.h);
+    }
+    let shift_x = -all_min_x + 72.0;
+    let shift_y = -all_min_y + 92.0;
+    let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
+    let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
+    (shift_x, shift_y, stage_w, stage_h)
+}
+
+fn collect_scoped_card_deps(
     ws: &Workspace,
-    active_thread: &ThreadData,
-    ws_eval: &WorkspaceEvaluation,
+    layout: &crate::graph::DagLayout,
+    is_workspace: bool,
+    mode: AccessMode,
+) -> BTreeMap<String, Vec<String>> {
+    if mode.is_read_only() {
+        return BTreeMap::new();
+    }
+    if is_workspace {
+        return compute_card_direct_deps(ws);
+    }
+    let all_deps = compute_card_direct_deps(ws);
+    let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    for n in &layout.nodes {
+        if let Some(key) = n.id.strip_prefix("card:")
+            && reachable.insert(key.to_string())
+        {
+            queue.push_back(key.to_string());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(deps) = all_deps.get(&cur) {
+            for dep in deps {
+                if reachable.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    all_deps
+        .into_iter()
+        .filter(|(k, _)| reachable.contains(k.as_str()))
+        .collect()
+}
+
+pub fn render_graph_page_with_layout(
+    ctx: &GraphRenderCtx<'_>,
+    layout: &crate::graph::DagLayout,
     scope: GraphScope<'_>,
     ws_opts: &crate::graph::WorkspaceViewOpts,
     live: Option<GraphLiveControls<'_>>,
     chrome: PageChrome<'_>,
 ) -> String {
+    let GraphRenderCtx {
+        ws,
+        active_thread,
+        ws_eval,
+    } = *ctx;
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
-    let layout = crate::graph::build_dag_layout_with_opts(ws, ws_eval, scope, ws_opts);
     let slug_esc = escape_html(&active_thread.slug);
     let is_workspace = matches!(scope, GraphScope::Workspace);
     let live_ctx = if mode.is_read_only() { None } else { live };
@@ -276,22 +345,9 @@ pub fn render_graph_page_with_opts(
         .collect();
 
     // Compute positive stage coordinate shift so left-column sources & top cycle arcs never clip.
-    let mut all_min_x = layout.min_x;
-    let mut all_min_y = layout.min_y;
-    let mut all_max_x = layout.max_x;
-    let mut all_max_y = layout.max_y;
-    for n in &layout.nodes {
-        all_min_x = all_min_x.min(n.x);
-        all_min_y = all_min_y.min(n.y);
-        all_max_x = all_max_x.max(n.x + n.w);
-        all_max_y = all_max_y.max(n.y + n.h);
-    }
-    let shift_x = -all_min_x + 72.0;
-    let shift_y = -all_min_y + 92.0;
-    let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
-    let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
+    let (shift_x, shift_y, stage_w, stage_h) = compute_stage_bounds(layout);
 
-    let (lanes_html, edges_svg) = render_board_lanes_and_edges(&layout, shift_x, shift_y, mode);
+    let (lanes_html, edges_svg) = render_board_lanes_and_edges(layout, shift_x, shift_y, mode);
     let collect_open_lists = live_ctx.is_some() && !cli_dev_drivers.is_empty();
     let BoardNodesRender {
         nodes_html,
@@ -302,7 +358,7 @@ pub fn render_graph_page_with_opts(
         ws,
         active_thread,
         ws_eval,
-        &layout,
+        layout,
         (shift_x, shift_y),
         is_workspace,
         mode,
@@ -311,11 +367,7 @@ pub fn render_graph_page_with_opts(
         show_full_slugs,
         collect_open_lists,
     );
-    let card_deps = if mode.is_read_only() {
-        BTreeMap::new()
-    } else {
-        compute_card_direct_deps(ws)
-    };
+    let card_deps = collect_scoped_card_deps(ws, layout, is_workspace, mode);
     let dead_ends_json = nodes::collect_board_dead_ends(ws, ws_eval, scope, mode, &mut meta_map);
     let archived_cards_json = nodes::collect_board_archived_cards(ws, scope, ws_opts, mode);
 
@@ -434,7 +486,7 @@ pub fn render_graph_page_with_opts(
         is_workspace,
         ws_opts,
         mode,
-        &layout,
+        layout,
         &dead_ends_json,
         has_cookable_cli,
         frontier_claims.len(),
@@ -642,4 +694,76 @@ fn render_board_lanes_and_edges(
         ));
     }
     (lanes_html, edges_svg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CardKind, VerificationMode};
+    use crate::workspace::{create_card, create_thread, init_workspace};
+    use tempfile::tempdir;
+
+    #[test]
+    fn single_thread_card_deps_retains_local_and_cross_thread_bridge_edges() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_thread(root, "t2", "T2", "", VerificationMode::Hybrid).unwrap();
+        create_thread(root, "t3", "T3", "", VerificationMode::Hybrid).unwrap();
+
+        create_card(root, "t1", "a", "A", CardKind::Claim).unwrap();
+        create_card(root, "t1", "c", "C", CardKind::Claim).unwrap();
+        create_card(root, "t2", "b1", "B1", CardKind::Claim).unwrap();
+        create_card(root, "t2", "b2", "B2", CardKind::Claim).unwrap();
+        create_card(root, "t3", "u1", "U1", CardKind::Claim).unwrap();
+        create_card(root, "t3", "u2", "U2", CardKind::Claim).unwrap();
+
+        // Bridge: t1/c -> t2/b1 -> t2/b2 -> t1/a; unrelated: t3/u2 -> t3/u1
+        std::fs::write(
+            root.join("threads/t2/cards/b2.md"),
+            "+++\ntitle = \"B2\"\ndeps = [\"t1/a\"]\n+++\n\n## Statement\n\n$1$.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/b1.md"),
+            "+++\ntitle = \"B1\"\ndeps = [\"b2\"]\n+++\n\n## Statement\n\n$1$.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c.md"),
+            "+++\ntitle = \"C\"\ndeps = [\"t2/b1\"]\n+++\n\n## Statement\n\n$1$.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t3/cards/u2.md"),
+            "+++\ntitle = \"U2\"\ndeps = [\"u1\"]\n+++\n\n## Statement\n\n$1$.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ev = crate::merkle::evaluate_workspace(&ws);
+        let layout = crate::graph::build_dag_layout_with_opts(
+            &ws,
+            &ev,
+            GraphScope::Thread("t1"),
+            &crate::graph::WorkspaceViewOpts::default(),
+        );
+        let deps = collect_scoped_card_deps(&ws, &layout, false, AccessMode::LocalEdit);
+        assert_eq!(
+            deps.get("t1/c").map(Vec::as_slice),
+            Some(&["t2/b1".to_string()][..])
+        );
+        assert_eq!(
+            deps.get("t2/b1").map(Vec::as_slice),
+            Some(&["t2/b2".to_string()][..])
+        );
+        assert_eq!(
+            deps.get("t2/b2").map(Vec::as_slice),
+            Some(&["t1/a".to_string()][..])
+        );
+        assert!(
+            !deps.contains_key("t3/u2"),
+            "unreachable unrelated thread edges must be excluded"
+        );
+    }
 }

@@ -2615,9 +2615,13 @@ async fn library_atomic_verify_commit_rolls_back_on_drift_and_static_export_uses
     assert!(!lib_post.is_excerpt_verified("spec25", "spectral-gap"));
     assert!(lib_post.is_excerpt_verified("spec25", "suspect-bound"));
 
-    // Static export produces relative links across depths 1, 2, 4
+    // Static export writes one shared `assets/library-snapshot.js` and produces relative links across depths 1, 2, 4
     let exp_dir = tempdir().unwrap();
     crate::export::export_static_site(root, exp_dir.path(), true).unwrap();
+    let shared_snap_js =
+        fs::read_to_string(exp_dir.path().join("assets/library-snapshot.js")).unwrap();
+    assert!(shared_snap_js.starts_with("window.__AUTOCRANK_LIB_SNAPSHOT = "));
+    assert!(shared_snap_js.contains(r#""include_pdfs":true"#));
     for (rel, expected_prefix) in [
         ("library/index.html", "../"),
         ("library/spec25/index.html", "../../"),
@@ -2625,9 +2629,18 @@ async fn library_atomic_verify_commit_rolls_back_on_drift_and_static_export_uses
     ] {
         let html = fs::read_to_string(exp_dir.path().join(rel)).unwrap();
         assert!(!html.contains(r#"href="/"#) && !html.contains(r#"src="/"#));
+        assert!(
+            html.contains(&format!(
+                r#"src="{expected_prefix}assets/library-snapshot.js""#
+            )),
+            "expected shared library-snapshot.js script tag in {rel}"
+        );
         let b = extract_library_boot_json(&html);
-        assert_eq!(b["snapshot"]["static_prefix"], expected_prefix);
-        assert_eq!(b["snapshot"]["include_pdfs"], true);
+        assert_eq!(b["static_prefix"], expected_prefix);
+        assert!(
+            b.get("snapshot").is_none(),
+            "static export must reference shared library-snapshot.js instead of inlining snapshot JSON"
+        );
     }
 }
 

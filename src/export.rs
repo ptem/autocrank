@@ -181,7 +181,17 @@ pub fn export_static_site_with_opts(
         crate::web::views::render_project_map_page(&ws, active_thread, &ws_eval, chrome.clone());
     write_page(out_dir, "graph/map", &pm_html, &mut stats)?;
 
-    let lib_catalog = LibraryExportCatalog::build(&ws, active_thread, chrome.mode);
+    let lib_catalog =
+        LibraryExportCatalog::build_with_eval(&ws, &ws_eval, active_thread, chrome.mode);
+    let lib_snapshot_js = format!(
+        "window.__AUTOCRANK_LIB_SNAPSHOT = {};\n",
+        crate::web::types::json_for_script(&lib_catalog.base_snapshot)
+    );
+    fs::write(
+        out_dir.join("assets").join("library-snapshot.js"),
+        lib_snapshot_js,
+    )?;
+    stats.assets += 1;
     let lib_index_html = render_library_page_with_catalog(
         &ws,
         active_thread,
@@ -267,6 +277,7 @@ pub fn export_static_site_with_opts(
                 msg: None,
                 err: None,
                 history: None,
+                precomputed_insp: None,
             },
             chrome.clone(),
         );
@@ -300,6 +311,7 @@ pub fn export_static_site_with_opts(
                 msg: None,
                 err: None,
                 history: None,
+                precomputed_insp: None,
             },
             chrome.clone(),
         )

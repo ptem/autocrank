@@ -9,7 +9,7 @@ use crate::library::{
 };
 use crate::manuscript::WorkspaceManuscriptCitations;
 use crate::markdown::{render_markdown_in_workspace, rewrite_html_links};
-use crate::merkle::{WorkspaceEvaluation, evaluate_workspace};
+use crate::merkle::WorkspaceEvaluation;
 use crate::model::{
     BadgeTone, CardKind, ExcerptVerifyMethod, LibrarySource, Lifecycle, SourceProvenance,
 };
@@ -247,22 +247,6 @@ pub struct LibraryWorkspaceSnapshot {
     pub missing_spool_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct LibraryBootPayload {
-    pub initial_tab: String,
-    pub selected_source: Option<String>,
-    pub selected_excerpt: Option<String>,
-    pub selected_spool_ref: Option<String>,
-    pub initial_spool_mount: Option<String>,
-    pub initial_from: Option<String>,
-    pub initial_page: Option<u32>,
-    pub initial_query: Option<String>,
-    pub flash: Option<String>,
-    pub flash_err: Option<String>,
-    pub snapshot: LibraryWorkspaceSnapshot,
-    pub initial_detail: Option<SourceDetailPayload>,
-}
-
 pub fn resolve_source_transcript_on_disk(
     ws: &Workspace,
     sid: &str,
@@ -285,17 +269,6 @@ pub fn resolve_source_transcript_on_disk(
 
 fn effective_status_code(st: EffectiveExcerptStatus) -> &'static str {
     st.prompt_tag()
-}
-
-pub fn build_library_snapshot(
-    ws: &Workspace,
-    active_thread: &ThreadData,
-    mode: AccessMode,
-    static_depth: usize,
-) -> LibraryWorkspaceSnapshot {
-    let ms = WorkspaceManuscriptCitations::collect(ws);
-    let eval = evaluate_workspace(ws);
-    build_library_snapshot_inner(ws, &eval, active_thread, &ms, mode, static_depth)
 }
 
 pub fn build_library_snapshot_with_eval(

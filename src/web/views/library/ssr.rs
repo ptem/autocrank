@@ -1,5 +1,5 @@
-use super::LibraryViewOpts;
-use super::snapshot::{LibraryBootPayload, SourceDetailPayload};
+use super::snapshot::{LibraryWorkspaceSnapshot, SourceDetailPayload};
+use super::{LibraryBootMeta, LibraryViewOpts};
 use crate::markdown::escape_html;
 use crate::web::types::{AccessMode, PageChrome, json_for_script};
 use crate::web::views::shell::page_shell;
@@ -352,7 +352,8 @@ fn truncate_ssr_html_top_level(html: &str, max_bytes: usize) -> &str {
 
 fn render_ssr_initial_content(
     ws: &Workspace,
-    boot: &LibraryBootPayload,
+    boot: &LibraryBootMeta,
+    snapshot: &LibraryWorkspaceSnapshot,
     detail: Option<&SourceDetailPayload>,
     mode: AccessMode,
 ) -> String {
@@ -381,7 +382,7 @@ fn render_ssr_initial_content(
     }
 
     if let Some(sid) = boot.selected_source.as_deref()
-        && let Some(src) = boot.snapshot.sources.iter().find(|s| s.id == sid)
+        && let Some(src) = snapshot.sources.iter().find(|s| s.id == sid)
     {
         let raw_src = ws.library.index.sources.get(sid);
         let flag_note = raw_src
@@ -524,8 +525,8 @@ fn render_ssr_initial_content(
         );
     }
 
-    let n_src = boot.snapshot.sources.len();
-    let n_ex: usize = boot.snapshot.sources.iter().map(|s| s.excerpts.len()).sum();
+    let n_src = snapshot.sources.len();
+    let n_ex: usize = snapshot.sources.iter().map(|s| s.excerpts.len()).sum();
     format!(
         r#"{flash_html}<div class="lib-ssr-fallback">
   <div class="lib-ssr-head"><h1>Reference library</h1><span class="mono t-sub">{n_src} sources &middot; {n_ex} excerpts</span></div>
@@ -533,20 +534,40 @@ fn render_ssr_initial_content(
     )
 }
 
+fn build_boot_json_with_optional_snapshot(
+    boot: &LibraryBootMeta,
+    snapshot_json_escaped: Option<&str>,
+) -> String {
+    let mut meta_json = json_for_script(boot);
+    if let Some(snap_raw) = snapshot_json_escaped
+        && meta_json.ends_with('}')
+    {
+        meta_json.pop();
+        let mut combined = String::with_capacity(meta_json.len() + snap_raw.len() + 14);
+        combined.push_str(&meta_json);
+        combined.push_str(",\"snapshot\":");
+        combined.push_str(snap_raw);
+        combined.push('}');
+        return combined;
+    }
+    meta_json
+}
+
 pub(super) fn render_library_html(
     ws: &Workspace,
     active_thread: &ThreadData,
     opts: &LibraryViewOpts<'_>,
-    boot: &LibraryBootPayload,
+    boot: &LibraryBootMeta,
+    snapshot: &LibraryWorkspaceSnapshot,
+    snapshot_json_escaped: Option<&str>,
     chrome: PageChrome<'_>,
 ) -> String {
     let mode = chrome.mode;
     let csrf_esc = escape_html(chrome.csrf_token);
     let t_slug_esc = escape_html(&active_thread.slug);
-    let n_sources = boot.snapshot.sources.len();
-    let n_spools = boot.snapshot.spools.len();
-    let n_pending: usize = boot
-        .snapshot
+    let n_sources = snapshot.sources.len();
+    let n_spools = snapshot.spools.len();
+    let n_pending: usize = snapshot
         .sources
         .iter()
         .flat_map(|s| s.excerpts.iter())
@@ -563,9 +584,15 @@ pub(super) fn render_library_html(
         r#"<button type="button" class="ctrl-sm primary" id="lib-add-source-btn" data-lib-add-open="1">+ Add source</button>"#.to_string()
     };
     let search_q_val = escape_html(opts.search_query.unwrap_or(""));
-    let ssr_fallback = render_ssr_initial_content(ws, boot, boot.initial_detail.as_ref(), mode);
+    let ssr_fallback =
+        render_ssr_initial_content(ws, boot, snapshot, boot.initial_detail.as_ref(), mode);
     let dialogs = render_ssr_dialogs(mode, &csrf_esc, &t_slug_esc);
-    let boot_json = json_for_script(boot);
+    let boot_json = build_boot_json_with_optional_snapshot(boot, snapshot_json_escaped);
+    let external_snapshot_script = if mode.is_static_export() && snapshot_json_escaped.is_none() {
+        "\n<script src=\"/assets/library-snapshot.js\" defer></script>"
+    } else {
+        ""
+    };
 
     let page_title = if let Some(sid) = boot.selected_source.as_deref() {
         if let Some(ex) = boot.selected_excerpt.as_deref()
@@ -615,7 +642,7 @@ pub(super) fn render_library_html(
   </div>
 </div>
 {dialogs}
-<script type="application/json" id="autocrank-library-data">{boot_json}</script>
+<script type="application/json" id="autocrank-library-data">{boot_json}</script>{external_snapshot_script}
 <script src="/assets/js/library.js" defer></script>
 <script src="/assets/js/library-spools.js" defer></script>
 <script src="/assets/js/library-reader.js" defer></script>"#,

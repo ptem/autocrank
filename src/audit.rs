@@ -3,7 +3,7 @@ use crate::frontier::{build_reverse_adjacency, collect_dependent_cards};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merge::scan_workspace_conflict_markers;
 use crate::merkle::{
-    CardKey, WorkspaceEvaluation, is_check_receipt_current_for_state, parse_card_ref, sha256_file,
+    CardKey, WorkspaceEvaluation, is_check_receipt_current_cached, parse_card_ref, sha256_file,
 };
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -147,7 +147,7 @@ pub fn summarize_card_referee_audit(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitAuditInfo {
     pub in_git_repo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1194,7 +1194,7 @@ fn record_card_checks_and_failures(
     for spec in &doc.frontmatter.checks {
         let cur_rec = ev_opt
             .and_then(|e| e.checks.get(&spec.id))
-            .filter(|rec| is_check_receipt_current_for_state(td, spec, rec, st));
+            .filter(|rec| is_check_receipt_current_cached(td, spec, rec, st));
         if crate::model::is_dead_end_cx_witness(doc.frontmatter.kind, spec.kind)
             && !cur_rec.is_some_and(|r| r.is_runner_error())
         {
@@ -1642,6 +1642,66 @@ fn collect_source_dependents(
     (excerpts, bare_sources)
 }
 
+fn format_audit_banner(
+    counts: &ClaimTierCounts,
+    git_summary: &str,
+    short_math_root: &str,
+) -> String {
+    let signed_extra = if counts.human_signed_with_flags > 0 {
+        format!(
+            " (+{} human-signed with open blockers/flags)",
+            counts.human_signed_with_flags
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{}/{} human-verified{} · {} formal · {} refereed · {} caveat-flagged · {} open/blocked · commit {} · math root {}",
+        counts.tier_2_clean_human_verified,
+        counts.total_active_claims,
+        signed_extra,
+        counts.tier_3_clean_formal_proved,
+        counts.tier_4_clean_refereed_pass,
+        counts.tier_1_passed_with_caveats,
+        counts.tier_0_blocked_or_open,
+        git_summary,
+        short_math_root,
+    )
+}
+
+/// Cached workspace-derived audit report plus the prerequisite scope sets needed to refresh
+/// live Git status (`HEAD`, dirty paths, worktree/subdir state) without recomputing card/receipt
+/// audit summaries when the workspace fingerprint has not changed.
+#[derive(Clone)]
+pub(crate) struct CachedAuditBundle {
+    pub(crate) report: std::sync::Arc<AuditReport>,
+    prereq_threads: BTreeSet<String>,
+    prereq_paths: BTreeSet<String>,
+}
+
+impl CachedAuditBundle {
+    /// Re-probe live Git status and update `git`/`banner` only if Git state changed.
+    pub(crate) fn refresh_git(
+        &self,
+        ws: &Workspace,
+        thread_filter: Option<&str>,
+    ) -> std::sync::Arc<AuditReport> {
+        let fresh_git =
+            probe_git_audit_info(ws, thread_filter, &self.prereq_threads, &self.prereq_paths);
+        if fresh_git == self.report.git {
+            return std::sync::Arc::clone(&self.report);
+        }
+        let mut updated = (*self.report).clone();
+        updated.banner = format_audit_banner(
+            &updated.counts,
+            &fresh_git.summary,
+            &updated.short_math_root,
+        );
+        updated.git = fresh_git;
+        std::sync::Arc::new(updated)
+    }
+}
+
 /// Build the complete deterministic hand-off audit report for either the whole workspace or a
 /// single validated thread slug.
 pub fn build_audit_report(
@@ -1650,6 +1710,16 @@ pub fn build_audit_report(
     drivers: &DriversFile,
     thread_filter: Option<&str>,
 ) -> Result<AuditReport> {
+    let bundle = build_audit_bundle(ws, eval, drivers, thread_filter)?;
+    Ok(std::sync::Arc::unwrap_or_clone(bundle.report))
+}
+
+pub(crate) fn build_audit_bundle(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    thread_filter: Option<&str>,
+) -> Result<CachedAuditBundle> {
     if let Some(tf) = thread_filter
         && !ws.threads.contains_key(tf)
     {
@@ -1729,26 +1799,7 @@ pub fn build_audit_report(
 
     let scope = thread_filter.map_or_else(|| "all".to_string(), |t| format!("thread:{t}"));
 
-    let signed_extra = if counts.human_signed_with_flags > 0 {
-        format!(
-            " (+{} human-signed with open blockers/flags)",
-            counts.human_signed_with_flags
-        )
-    } else {
-        String::new()
-    };
-    let banner = format!(
-        "{}/{} human-verified{} · {} formal · {} refereed · {} caveat-flagged · {} open/blocked · commit {} · math root {}",
-        counts.tier_2_clean_human_verified,
-        counts.total_active_claims,
-        signed_extra,
-        counts.tier_3_clean_formal_proved,
-        counts.tier_4_clean_refereed_pass,
-        counts.tier_1_passed_with_caveats,
-        counts.tier_0_blocked_or_open,
-        git.summary,
-        short_math_root,
-    );
+    let banner = format_audit_banner(&counts, &git.summary, &short_math_root);
 
     let cards: Vec<AuditCardHashItem> = prereq_cards
         .iter()
@@ -1767,25 +1818,29 @@ pub fn build_audit_report(
         })
         .collect();
 
-    Ok(AuditReport {
-        schema_version: AUDIT_SCHEMA_VERSION,
-        project: ws.config.name.clone(),
-        scope,
-        thread: thread_filter.map(str::to_string),
-        math_merkle_root,
-        short_math_root,
-        git,
-        strict_failed,
-        banner,
-        counts,
-        integrity_errors,
-        open_blockers,
-        statement_revisions,
-        excerpts,
-        bare_sources,
-        referee_scrutiny,
-        checks_summary,
-        cards,
+    Ok(CachedAuditBundle {
+        report: std::sync::Arc::new(AuditReport {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            project: ws.config.name.clone(),
+            scope,
+            thread: thread_filter.map(str::to_string),
+            math_merkle_root,
+            short_math_root,
+            git,
+            strict_failed,
+            banner,
+            counts,
+            integrity_errors,
+            open_blockers,
+            statement_revisions,
+            excerpts,
+            bare_sources,
+            referee_scrutiny,
+            checks_summary,
+            cards,
+        }),
+        prereq_threads,
+        prereq_paths,
     })
 }
 

@@ -1,9 +1,10 @@
+pub(crate) use super::cached_workspace::CachedWorkspace;
 use super::types::{AccessMode, ActiveJobInfo, PageChrome, SwarmStripSummary, SyncWebReport};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 pub(crate) const MAX_JOBS_RETAINED: usize = 50;
 pub(crate) const MAX_JOB_LOG_LINES: usize = 4_000;
@@ -455,11 +456,14 @@ pub(crate) struct JobFinishGuard {
 
 impl Drop for JobFinishGuard {
     fn drop(&mut self) {
-        let mut guard = lock_jobs(&self.state);
-        if let Some(rec) = guard.1.get_mut(&self.job_id) {
-            rec.tx = None;
-            rec.cancel_tx = None;
+        {
+            let mut guard = lock_jobs(&self.state);
+            if let Some(rec) = guard.1.get_mut(&self.job_id) {
+                rec.tx = None;
+                rec.cancel_tx = None;
+            }
         }
+        self.state.invalidate_workspace_cache();
     }
 }
 
@@ -547,212 +551,21 @@ impl DedupLaunch {
     }
 }
 
-type LibrarySnapshotEntry = (
-    Arc<crate::web::views::LibraryWorkspaceSnapshot>,
-    String,
-    Arc<[u8]>,
-);
-type LibrarySnapshotCache = HashMap<(String, bool), LibrarySnapshotEntry>;
-type SourceDetailCache =
-    HashMap<(String, String, bool), Option<Arc<crate::web::views::SourceDetailPayload>>>;
-type FidelityAutoLabelCache = HashMap<(String, String, Option<String>), Option<String>>;
-
-/// Cached parsed workspace + lazily computed Merkle evaluation, drivers, library snapshots,
-/// source details, and per-card fidelity auto-labels, keyed by `workspace_fingerprint(&root)`.
-pub(crate) struct CachedWorkspace {
-    pub fingerprint: u64,
-    pub ws: Arc<crate::workspace::Workspace>,
-    eval: OnceCell<Arc<crate::merkle::WorkspaceEvaluation>>,
-    drivers: OnceCell<Arc<crate::drivers::DriversFile>>,
-    library_snapshots: Mutex<LibrarySnapshotCache>,
-    source_details: Mutex<SourceDetailCache>,
-    fidelity_auto_labels: Mutex<FidelityAutoLabelCache>,
+struct FingerprintTtlEntry {
+    at: std::time::Instant,
+    fp: u64,
 }
 
-impl CachedWorkspace {
-    fn new(fingerprint: u64, ws: crate::workspace::Workspace) -> Self {
-        Self {
-            fingerprint,
-            ws: Arc::new(ws),
-            eval: OnceCell::new(),
-            drivers: OnceCell::new(),
-            library_snapshots: Mutex::new(HashMap::new()),
-            source_details: Mutex::new(HashMap::new()),
-            fidelity_auto_labels: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub(crate) async fn eval(&self) -> Arc<crate::merkle::WorkspaceEvaluation> {
-        let ws = Arc::clone(&self.ws);
-        Arc::clone(
-            self.eval
-                .get_or_init(|| async move {
-                    let ws_bg = Arc::clone(&ws);
-                    match tokio::task::spawn_blocking(move || {
-                        Arc::new(crate::merkle::evaluate_workspace(&ws_bg))
-                    })
-                    .await
-                    {
-                        Ok(ev) => ev,
-                        Err(_) => Arc::new(crate::merkle::evaluate_workspace(&ws)),
-                    }
-                })
-                .await,
-        )
-    }
-
-    pub(crate) async fn drivers(&self) -> Arc<crate::drivers::DriversFile> {
-        let root = self.ws.root.clone();
-        Arc::clone(
-            self.drivers
-                .get_or_init(|| async move {
-                    let root_bg = root.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        Arc::new(crate::drivers::load_drivers(&root_bg).unwrap_or_default())
-                    })
-                    .await
-                    {
-                        Ok(d) => d,
-                        Err(_) => Arc::new(crate::drivers::load_drivers(&root).unwrap_or_default()),
-                    }
-                })
-                .await,
-        )
-    }
-
-    async fn library_snapshot_entry(
-        &self,
-        thread_slug: &str,
-        mode: AccessMode,
-    ) -> Option<LibrarySnapshotEntry> {
-        let key = (thread_slug.to_string(), mode.is_read_only());
-        if let Some(hit) = self
-            .library_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            return Some(hit);
-        }
-        let eval = self.eval().await;
-        let ws = Arc::clone(&self.ws);
-        let slug_owned = thread_slug.to_string();
-        let built = tokio::task::spawn_blocking(move || {
-            let td = ws.threads.get(&slug_owned)?;
-            let snap = Arc::new(crate::web::views::build_library_snapshot_with_eval(
-                &ws, &eval, td, mode, 0,
-            ));
-            let etag = format!("\"{}\"", snap.version_etag);
-            let json: Arc<[u8]> = serde_json::to_vec(snap.as_ref())
-                .unwrap_or_else(|_| b"{}".to_vec())
-                .into();
-            Some((snap, etag, json))
-        })
-        .await
-        .ok()
-        .flatten()?;
-        self.library_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, built.clone());
-        Some(built)
-    }
-
-    pub(crate) async fn library_snapshot(
-        &self,
-        thread_slug: &str,
-        mode: AccessMode,
-    ) -> Option<Arc<crate::web::views::LibraryWorkspaceSnapshot>> {
-        self.library_snapshot_entry(thread_slug, mode)
-            .await
-            .map(|(snap, _, _)| snap)
-    }
-
-    pub(crate) async fn library_snapshot_json(
-        &self,
-        thread_slug: &str,
-        mode: AccessMode,
-    ) -> Option<(String, Arc<[u8]>)> {
-        self.library_snapshot_entry(thread_slug, mode)
-            .await
-            .map(|(_, etag, json)| (etag, json))
-    }
-
-    pub(crate) async fn source_detail(
-        &self,
-        thread_slug: &str,
-        sid: &str,
-        mode: AccessMode,
-    ) -> Option<Arc<crate::web::views::SourceDetailPayload>> {
-        let key = (
-            sid.to_string(),
-            thread_slug.to_string(),
-            mode.is_read_only(),
-        );
-        if let Some(hit) = self
-            .source_details
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            return hit;
-        }
-        let ws = Arc::clone(&self.ws);
-        let slug_owned = thread_slug.to_string();
-        let sid_owned = sid.to_string();
-        let built = tokio::task::spawn_blocking(move || {
-            let td = ws.threads.get(&slug_owned)?;
-            crate::web::views::build_source_detail(&ws, td, &sid_owned, mode, 0).map(Arc::new)
-        })
-        .await
-        .ok()
-        .flatten();
-        self.source_details
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, built.clone());
-        built
-    }
-
-    pub(crate) async fn fidelity_auto_label(&self, thread: &str, card: &str) -> Option<String> {
-        let root_oid = self.ws.root.clone();
-        let head_oid =
-            tokio::task::spawn_blocking(move || crate::git::read_head_oid_fast(&root_oid))
-                .await
-                .ok()
-                .flatten();
-        let key = (thread.to_string(), card.to_string(), head_oid);
-        if let Some(hit) = self
-            .fidelity_auto_labels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            return hit;
-        }
-        let ws = Arc::clone(&self.ws);
-        let thread_owned = thread.to_string();
-        let card_owned = card.to_string();
-        let computed = tokio::task::spawn_blocking(move || {
-            crate::referee::resolve_fidelity_auto_label(&ws, &thread_owned, &card_owned, 15)
-        })
-        .await
-        .ok()
-        .flatten();
-        self.fidelity_auto_labels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, computed.clone());
-        computed
-    }
-}
+#[cfg(not(test))]
+const DEFAULT_FINGERPRINT_TTL: std::time::Duration = std::time::Duration::from_millis(300);
+#[cfg(test)]
+const DEFAULT_FINGERPRINT_TTL: std::time::Duration = std::time::Duration::ZERO;
 
 struct WorkspaceCacheState {
     epoch: u64,
     entry: Option<Arc<CachedWorkspace>>,
+    last_fp: Option<FingerprintTtlEntry>,
+    fp_ttl: std::time::Duration,
 }
 
 pub struct AppState {
@@ -827,6 +640,8 @@ impl AppState {
             workspace_cache: Mutex::new(WorkspaceCacheState {
                 epoch: 0,
                 entry: None,
+                last_fp: None,
+                fp_ttl: DEFAULT_FINGERPRINT_TTL,
             }),
             workspace_load_lock: AsyncMutex::new(()),
             sync_indicator_cache: Mutex::new(None),
@@ -899,10 +714,61 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         cache.epoch = cache.epoch.wrapping_add(1);
         cache.entry = None;
+        cache.last_fp = None;
         *self
             .spool_state_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fingerprint_ttl(&self, ttl: std::time::Duration) {
+        let mut cache = self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.fp_ttl = ttl;
+        cache.last_fp = None;
+    }
+
+    /// Return the workspace fingerprint using a short TTL (300 ms in live servers, cleared
+    /// immediately on any mutating HTTP request) so `/api/version` polls and burst page loads
+    /// avoid repeating 9-subtree metadata walks on every request.
+    pub(crate) async fn workspace_fingerprint_cached(&self) -> anyhow::Result<u64> {
+        {
+            let cache = self
+                .workspace_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !cache.fp_ttl.is_zero()
+                && let Some(ref last) = cache.last_fp
+                && last.at.elapsed() < cache.fp_ttl
+            {
+                return Ok(last.fp);
+            }
+        }
+        let epoch_before = self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch;
+        let root_fp = self.root.clone();
+        let fp = tokio::task::spawn_blocking(move || {
+            super::fingerprint::workspace_fingerprint(&root_fp)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("workspace fingerprint task failed: {e}"))?;
+        let mut cache = self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.epoch == epoch_before {
+            cache.last_fp = Some(FingerprintTtlEntry {
+                at: std::time::Instant::now(),
+                fp,
+            });
+        }
+        Ok(fp)
     }
 
     /// Lightweight spool-only workspace state cache (`spools.toml` + `.evidence/_spools/*.json`
@@ -991,6 +857,10 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         if cache.epoch == epoch_before && fp_before == fp_after {
             cache.entry = Some(Arc::clone(&entry));
+            cache.last_fp = Some(FingerprintTtlEntry {
+                at: std::time::Instant::now(),
+                fp: fp_after,
+            });
         }
         Ok(entry)
     }
@@ -1301,9 +1171,12 @@ pub(crate) fn register_cancellable_job(
 }
 
 pub(crate) fn append_job_line(state: &AppState, job_id: &str, line: String) {
+    let is_terminal = line.starts_with("[done]") || line.starts_with("[error]");
+    if is_terminal {
+        state.invalidate_workspace_cache();
+    }
     let mut guard = lock_jobs(state);
     if let Some(rec) = guard.1.get_mut(job_id) {
-        let is_terminal = line.starts_with("[done]") || line.starts_with("[error]");
         let at_cap = rec.lines.len() >= MAX_JOB_LOG_LINES
             || rec.bytes.saturating_add(line.len()) > MAX_JOB_LOG_BYTES;
         if is_terminal || !at_cap {
@@ -1568,6 +1441,40 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&cw1, &cw3),
             "invalidate_workspace_cache must bump epoch and force fresh load"
+        );
+
+        // Fingerprint TTL caches across requests and clears immediately on invalidation.
+        state.set_fingerprint_ttl(std::time::Duration::from_secs(60));
+        let fp1 = state.workspace_fingerprint_cached().await.unwrap();
+        crate::workspace::create_card(root, "t1", "c2", "Claim 2", crate::model::CardKind::Claim)
+            .unwrap();
+        let fp_ttl_hit = state.workspace_fingerprint_cached().await.unwrap();
+        assert_eq!(
+            fp1, fp_ttl_hit,
+            "within TTL, cached fingerprint should be reused"
+        );
+        state.invalidate_workspace_cache();
+        let fp_after_inv = state.workspace_fingerprint_cached().await.unwrap();
+        assert_ne!(
+            fp1, fp_after_inv,
+            "invalidate_workspace_cache must clear fingerprint TTL immediately"
+        );
+
+        // Terminal background job log (`[done]` / `[error]`) must also clear the fingerprint TTL
+        // so immediate SSE onDone refreshes never read stale pre-job state.
+        let _job_guard = register_job(&state, "j-test".to_string());
+        let fp_before_job = state.workspace_fingerprint_cached().await.unwrap();
+        crate::workspace::create_card(root, "t1", "c3", "Claim 3", crate::model::CardKind::Claim)
+            .unwrap();
+        assert_eq!(
+            fp_before_job,
+            state.workspace_fingerprint_cached().await.unwrap()
+        );
+        append_job_line(&state, "j-test", "[done] ok".to_string());
+        let fp_after_job = state.workspace_fingerprint_cached().await.unwrap();
+        assert_ne!(
+            fp_before_job, fp_after_job,
+            "terminal job log must invalidate fingerprint TTL before SSE delivery"
         );
     }
 }

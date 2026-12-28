@@ -306,10 +306,35 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     assert!(html_all.contains("Copy Audit JSON"));
     assert!(html_all.contains(r#"id="stats-md-payload""#));
     assert!(html_all.contains(r#"id="stats-json-payload""#));
-    assert!(html_all.contains(r#"id="stats-audit-md-payload""#));
-    assert!(html_all.contains(r#"id="stats-audit-json-payload""#));
+    assert!(
+        !html_all.contains(r#"id="stats-audit-md-payload""#),
+        "audit Markdown blob must be lazy-fetched via /api/stats/audit instead of inlined"
+    );
+    assert!(
+        !html_all.contains(r#"id="stats-audit-json-payload""#),
+        "audit JSON blob must be lazy-fetched via /api/stats/audit instead of inlined"
+    );
+    assert!(
+        html_all.contains(
+            r#"data-copy-prompt-url="/api/stats/audit?format=md&amp;t=t1&amp;scope=all""#
+        )
+    );
+    assert!(
+        html_all.contains(
+            r#"data-copy-prompt-url="/api/stats/audit?format=json&amp;t=t1&amp;scope=all""#
+        )
+    );
     assert!(html_all.contains("Audit report"));
-    assert!(html_all.contains("math_merkle_root"));
+    let audit_md = app
+        .get_ok("/api/stats/audit?format=md&t=t1&scope=all")
+        .await;
+    assert!(audit_md.contains("# Audit"));
+    assert!(!audit_md.contains(&canon.display().to_string()));
+    let audit_json = app
+        .get_ok("/api/stats/audit?format=json&t=t1&scope=all")
+        .await;
+    assert!(audit_json.contains("math_merkle_root"));
+    assert!(!audit_json.contains(&canon.display().to_string()));
     assert!(html_all.contains("Verification progress"));
     assert!(html_all.contains("Driver &amp; token ledger"));
     assert!(html_all.contains("claude-opus-4-6"));
@@ -1313,5 +1338,52 @@ async fn settings_drivers_section_renders_and_persists_runner_billing() {
     assert_eq!(
         crate::settings::load_repo_settings(root).driver_billing,
         None
+    );
+}
+
+#[tokio::test]
+async fn stats_audit_api_refreshes_git_dirty_state_even_when_workspace_fingerprint_is_unchanged() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "init"]);
+
+    let app = TestApp::local_edit(root);
+    let r1 = app
+        .get_ok("/api/stats/audit?format=json&t=t1&scope=all")
+        .await;
+    let j1: serde_json::Value = serde_json::from_str(&r1).unwrap();
+    assert_eq!(j1["git"]["dirty"], false);
+
+    // Mutate a non-fingerprinted file at repo root so workspace_fingerprint stays identical.
+    std::fs::write(root.join("README.md"), "dirty root file\n").unwrap();
+
+    let r2 = app
+        .get_ok("/api/stats/audit?format=json&t=t1&scope=all")
+        .await;
+    let j2: serde_json::Value = serde_json::from_str(&r2).unwrap();
+    assert_eq!(
+        j2["git"]["dirty"], true,
+        "cached audit report must re-probe live Git dirty state"
+    );
+    assert!(
+        j2["banner"].as_str().unwrap_or("").contains("dirty"),
+        "banner must reflect refreshed Git dirty summary"
     );
 }

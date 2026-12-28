@@ -106,6 +106,29 @@ async fn render_graph_for_scope(
         ),
     };
     let ws_eval = cw.eval().await;
+    let ws_opts = if thread.is_none() {
+        crate::graph::WorkspaceViewOpts {
+            filter_spec: ws_opts.filter_spec.filter(|spec| {
+                matches!(spec.as_str(), "all" | "active")
+                    || spec
+                        .strip_prefix("upstream:")
+                        .is_some_and(|t| ws.threads.contains_key(t))
+            }),
+            expand_threads: ws_opts
+                .expand_threads
+                .into_iter()
+                .filter(|t| ws.threads.contains_key(t))
+                .collect(),
+            collapse_threads: ws_opts
+                .collapse_threads
+                .into_iter()
+                .filter(|t| ws.threads.contains_key(t))
+                .collect(),
+        }
+    } else {
+        ws_opts
+    };
+    let layout = cw.dag_layout(thread, &ws_opts).await;
     let (drivers, active_refs, active_details, swarm_snap) = if state.mode.is_read_only() {
         (None, None, None, None)
     } else {
@@ -135,7 +158,18 @@ async fn render_graph_for_scope(
         _ => None,
     };
     let chrome = state.page_chrome().await;
-    let html = views::render_graph_page_with_opts(ws, td, &ws_eval, scope, &ws_opts, live, chrome);
+    let html = views::render_graph_page_with_layout(
+        &views::GraphRenderCtx {
+            ws,
+            active_thread: td,
+            ws_eval: &ws_eval,
+        },
+        &layout,
+        scope,
+        &ws_opts,
+        live,
+        chrome,
+    );
     Ok(Html(html).into_response())
 }
 

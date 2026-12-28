@@ -1,5 +1,5 @@
 use super::shell::{PageChrome, page_shell};
-use crate::audit::{AuditReport, render_audit_markdown};
+use crate::audit::AuditReport;
 use crate::ledger::{
     AdvancedLedgerStats, LEDGER_SCHEMA_VERSION, StatsShareSnapshot, WorkspaceProgressStats,
     compute_advanced_ledger_stats, format_duration_ms, format_tokens, load_run_ledger,
@@ -670,14 +670,14 @@ fn render_stats_recent_runs(entries: &[crate::ledger::RunLedgerEntry]) -> String
     )
 }
 
-fn render_stats_audit_bar(audit_report: Option<&AuditReport>) -> (String, String) {
+fn render_stats_audit_bar(
+    audit_report: Option<&AuditReport>,
+    thread_slug: &str,
+    scope_param: &str,
+) -> String {
     let Some(rep) = audit_report else {
-        return (String::new(), String::new());
+        return String::new();
     };
-    let audit_md = render_audit_markdown(rep);
-    let audit_md_payload = json_for_script(&audit_md);
-    let audit_json_payload =
-        escape_json_for_script(&serde_json::to_string_pretty(rep).unwrap_or_else(|_| "{}".into()));
     let blocker_ct = rep.integrity_errors.len() + rep.open_blockers.len();
     let status_tone = if blocker_ct > 0 { "warning" } else { "success" };
     let blocker_lbl = if blocker_ct == 1 {
@@ -685,27 +685,27 @@ fn render_stats_audit_bar(audit_report: Option<&AuditReport>) -> (String, String
     } else {
         format!("{blocker_ct} open blockers")
     };
-    let bar = format!(
+    let t_q = crate::web::types::percent_encode_query(thread_slug);
+    let md_url = format!("/api/stats/audit?format=md&t={t_q}&scope={scope_param}");
+    let json_url = format!("/api/stats/audit?format=json&t={t_q}&scope={scope_param}");
+    format!(
         r#"<div class="stats-audit-bar" aria-label="Audit report">
       <div class="stats-audit-meta">
         <span class="rr-status-inline {status_tone}"><span class="rr-dot {status_tone}"></span>Audit report</span>
         <span class="small muted tabular">{hv}/{total} human-verified &middot; {blocker_lbl} &middot; commit <code>{git}</code> &middot; root <code>{root}</code></span>
       </div>
       <div class="stats-actions">
-        <button type="button" title="Copy Merkle-bound audit report (Markdown)" data-copy-payload="stats-audit-md-payload" data-copy-unwrap="1">Copy Audit Markdown</button>
-        <button type="button" title="Copy Merkle-bound audit report (JSON)" data-copy-payload="stats-audit-json-payload">Copy Audit JSON</button>
+        <button type="button" title="Copy Merkle-bound audit report (Markdown)" data-copy-prompt-url="{md_url}" data-copy-prompt-label="Copied">Copy Audit Markdown</button>
+        <button type="button" title="Copy Merkle-bound audit report (JSON)" data-copy-prompt-url="{json_url}" data-copy-prompt-label="Copied">Copy Audit JSON</button>
       </div>
     </div>"#,
         hv = rep.counts.tier_2_clean_human_verified,
         total = rep.counts.total_active_claims,
         git = escape_html(&rep.git.summary),
         root = escape_html(&rep.short_math_root),
-    );
-    let scripts = format!(
-        r#"<script type="application/json" id="stats-audit-md-payload">{audit_md_payload}</script>
-  <script type="application/json" id="stats-audit-json-payload">{audit_json_payload}</script>"#
-    );
-    (bar, scripts)
+        md_url = escape_html(&md_url),
+        json_url = escape_html(&json_url),
+    )
 }
 
 pub fn render_stats_page(
@@ -883,7 +883,7 @@ pub fn render_stats_page(
         )
     };
     let recent_html = render_stats_recent_runs(&entries);
-    let (audit_bar_html, audit_scripts_html) = render_stats_audit_bar(audit_report);
+    let audit_bar_html = render_stats_audit_bar(audit_report, &td.slug, scope_param);
 
     let body = format!(
         r#"<main class="stats-shell">
@@ -964,7 +964,6 @@ pub fn render_stats_page(
   </div>
   <script type="application/json" id="stats-md-payload">{md_script_payload}</script>
   <script type="application/json" id="stats-json-payload">{json_script_payload}</script>
-  {audit_scripts_html}
 </main>"#,
         n_threads = ws.threads.len(),
         proj = escape_html(&ws.config.name),

@@ -34,6 +34,36 @@ fn check_slot_hash_mismatch(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SlotReceiptHashesFile {
+    #[serde(default)]
+    slots: BTreeMap<String, SlotReceiptHashesEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlotReceiptHashesEntry {
+    #[serde(default)]
+    card_ref: String,
+    #[serde(default)]
+    statement_fidelity: Option<SlotFidelityHashOnly>,
+    #[serde(default)]
+    proof_audit: Option<SlotProofHashOnly>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlotFidelityHashOnly {
+    #[serde(default)]
+    card_merkle_hash: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SlotProofHashOnly {
+    #[serde(default)]
+    card_merkle_hash: String,
+    #[serde(default)]
+    backing_merkle_hashes: BTreeMap<String, String>,
+}
+
 fn collect_mismatched_slot_receipt_cards(
     ws: &Workspace,
     hashes: &BTreeMap<CardKey, String>,
@@ -58,37 +88,32 @@ fn collect_mismatched_slot_receipt_cards(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = fs::read(&path) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(parsed) = serde_json::from_slice::<SlotReceiptHashesFile>(&raw) else {
             continue;
         };
-        let Some(slots) = val.get("slots").and_then(|s| s.as_object()) else {
-            continue;
-        };
-        for slot in slots.values() {
-            let Some(card_ref) = slot.get("card_ref").and_then(|v| v.as_str()) else {
+        for slot in parsed.slots.values() {
+            if slot.card_ref.is_empty() {
                 continue;
-            };
-            if let Some(h) = slot
-                .get("statement_fidelity")
-                .and_then(|f| f.get("card_merkle_hash"))
-                .and_then(|v| v.as_str())
-            {
-                check_slot_hash_mismatch(card_ref, h, hashes, targets);
             }
-            if let Some(prf) = slot.get("proof_audit") {
-                if let Some(h) = prf.get("card_merkle_hash").and_then(|v| v.as_str()) {
-                    check_slot_hash_mismatch(card_ref, h, hashes, targets);
+            if let Some(ref fid) = slot.statement_fidelity
+                && !fid.card_merkle_hash.is_empty()
+            {
+                check_slot_hash_mismatch(&slot.card_ref, &fid.card_merkle_hash, hashes, targets);
+            }
+            if let Some(ref prf) = slot.proof_audit {
+                if !prf.card_merkle_hash.is_empty() {
+                    check_slot_hash_mismatch(
+                        &slot.card_ref,
+                        &prf.card_merkle_hash,
+                        hashes,
+                        targets,
+                    );
                 }
-                if let Some(backings) = prf.get("backing_merkle_hashes").and_then(|b| b.as_object())
-                {
-                    for (bref, bh_val) in backings {
-                        if let Some(bh) = bh_val.as_str() {
-                            check_slot_hash_mismatch(bref, bh, hashes, targets);
-                        }
-                    }
+                for (bref, bh) in &prf.backing_merkle_hashes {
+                    check_slot_hash_mismatch(bref, bh, hashes, targets);
                 }
             }
         }

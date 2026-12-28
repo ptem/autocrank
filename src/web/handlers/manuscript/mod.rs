@@ -113,6 +113,7 @@ pub async fn manuscript_index_handler(
             msg: q.msg.as_deref(),
             err,
             history: None,
+            precomputed_insp: None,
         },
         chrome,
     );
@@ -132,29 +133,51 @@ pub async fn manuscript_page_handler(
     let Some(td) = pick_active_thread(ws, q.t.as_deref()) else {
         return Ok(Redirect::to("/").into_response());
     };
+    let td_slug = td.slug.clone();
     let ws_eval = cw.eval().await;
     let drivers = cw.drivers().await;
+    let insp = cw.manuscript_inspection(&slug).await.ok();
     let active_job = if state.mode.is_read_only() {
         None
     } else {
-        q.job.as_deref()
+        q.job.clone()
     };
-    let chrome = state.page_chrome().await;
+    let msg = q.msg.clone();
+    let err = q.err.clone();
+    let sync_ind = state.sync_indicator().await;
+    let swarm_strip = state.swarm_strip_summary();
+    let mode = state.mode;
+    let csrf = state.csrf_token.clone();
     let history = state.manuscript_history_summary(&slug);
-    let html = render_manuscript_page(
-        ws,
-        td,
-        &ws_eval,
-        &drivers,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job,
-            msg: q.msg.as_deref(),
-            err: q.err.as_deref(),
-            history: Some(&history),
-        },
-        chrome,
-    );
+    let html = tokio::task::spawn_blocking(move || {
+        let ws = &cw.ws;
+        let td = &ws.threads[&td_slug];
+        let chrome =
+            crate::web::types::PageChrome::new(mode, &csrf, sync_ind).with_swarm_strip(swarm_strip);
+        render_manuscript_page(
+            ws,
+            td,
+            &ws_eval,
+            &drivers,
+            ManuscriptViewOpts {
+                active_slug: Some(&slug),
+                active_job: active_job.as_deref(),
+                msg: msg.as_deref(),
+                err: err.as_deref(),
+                history: Some(&history),
+                precomputed_insp: insp.as_deref(),
+            },
+            chrome,
+        )
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::web::http::internal_err_msg(&state, e, "Manuscript render task failed"),
+        )
+            .into_response()
+    })?;
     Ok(Html(html).into_response())
 }
 
@@ -170,30 +193,42 @@ pub async fn manuscript_partial_handler(
         ));
     }
     let cw = load_ws_cached_api(&state).await?;
-    let ws = &cw.ws;
     let ws_eval = cw.eval().await;
     let drivers = cw.drivers().await;
+    let insp = cw
+        .manuscript_inspection(&slug)
+        .await
+        .map_err(|e| json_error(StatusCode::NOT_FOUND, e.to_string()))?;
     let active_job = if state.mode.is_read_only() {
         None
     } else {
-        q.job.as_deref()
+        q.job.clone()
     };
+    let msg = q.msg.clone();
+    let err = q.err.clone();
+    let mode = state.mode;
+    let csrf = state.csrf_token.clone();
     let history = state.manuscript_history_summary(&slug);
-    let payload = build_manuscript_partial(
-        ws,
-        &ws_eval,
-        &drivers,
-        &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job,
-            msg: q.msg.as_deref(),
-            err: q.err.as_deref(),
-            history: Some(&history),
-        },
-        state.mode,
-        &state.csrf_token,
-    )
+    let payload = tokio::task::spawn_blocking(move || {
+        build_manuscript_partial(
+            &cw.ws,
+            &ws_eval,
+            &drivers,
+            &slug,
+            ManuscriptViewOpts {
+                active_slug: Some(&slug),
+                active_job: active_job.as_deref(),
+                msg: msg.as_deref(),
+                err: err.as_deref(),
+                history: Some(&history),
+                precomputed_insp: Some(insp.as_ref()),
+            },
+            mode,
+            &csrf,
+        )
+    })
+    .await
+    .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| json_error(StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "partial": payload })).into_response())
 }

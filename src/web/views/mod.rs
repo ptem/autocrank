@@ -20,8 +20,8 @@ pub use card_modal::{
     render_static_card_page,
 };
 pub use graph::{
-    GraphLiveControls, SignoffModalScope, render_card_preview_drawer,
-    render_excerpt_preview_drawer, render_graph_page, render_graph_page_with_opts,
+    GraphLiveControls, GraphRenderCtx, SignoffModalScope, render_card_preview_drawer,
+    render_excerpt_preview_drawer, render_graph_page, render_graph_page_with_layout,
     render_signoff_modal_fragment, render_source_preview_drawer,
 };
 pub use ledger::render_ledger_page;

@@ -1,4 +1,5 @@
 pub mod assets;
+mod cached_workspace;
 mod fingerprint;
 mod handlers;
 pub(crate) mod http;
@@ -10,6 +11,7 @@ pub mod views;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub(crate) use fingerprint::workspace_fingerprint;
 pub use http::validate_serve_bind_policy;
 pub use state::{AppState, generate_csrf_token};
@@ -470,6 +472,11 @@ fn swarm_sync_settings_local_edit_routes()
         ),
         ("/sync/abort", Method::POST, post(sync::sync_abort_handler)),
         ("/stats", Method::GET, get(stats::stats_page_handler)),
+        (
+            "/api/stats/audit",
+            Method::GET,
+            get(stats::stats_audit_export_handler),
+        ),
         (
             "/settings",
             Method::GET,
@@ -974,10 +981,7 @@ pub async fn serve_on_listener(
 }
 
 async fn workspace_version_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let root = state.root.clone();
-    let fp = tokio::task::spawn_blocking(move || workspace_fingerprint(&root))
-        .await
-        .unwrap_or(0);
+    let fp = state.workspace_fingerprint_cached().await.unwrap_or(0);
     (
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),

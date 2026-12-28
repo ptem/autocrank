@@ -2422,11 +2422,85 @@
     }
   };
 
+  function rewriteStaticHtmlLinks(html, prefix) {
+    if (!html || !prefix) return html;
+    return String(html).replace(/\b(href|src)="\/([^"]*)"/g, function (_m, attr, rest) {
+      if (rest.indexOf("/") === 0) return _m;
+      var hashIdx = rest.indexOf("#");
+      var frag = hashIdx >= 0 ? rest.slice(hashIdx) : "";
+      var beforeFrag = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+      var qIdx = beforeFrag.indexOf("?");
+      var rawPath = qIdx >= 0 ? beforeFrag.slice(0, qIdx) : beforeFrag;
+      var query = qIdx >= 0 ? beforeFrag.slice(qIdx + 1) : "";
+      if (rawPath.indexOf("assets/") === 0 || rawPath === "favicon.svg" || rawPath === "apple-touch-icon.png") {
+        return attr + '="' + prefix + rawPath + frag + '"';
+      }
+      if (/^t\/[^/]+\/(pdf|notes\/asset)\//.test(rawPath)) {
+        return attr + '="' + prefix + rawPath + frag + '"';
+      }
+      if (rawPath.indexOf("library/pdf/") === 0) {
+        return attr + '="' + prefix + rawPath + '.pdf' + frag + '"';
+      }
+      var msPdf = rawPath.match(/^manuscript\/([^/]+)\/pdf$/);
+      if (msPdf) {
+        return attr + '="' + prefix + 'manuscript/' + msPdf[1] + '/paper.pdf' + frag + '"';
+      }
+      if (/^t\/[^/]+\/notes$/.test(rawPath)) {
+        if (query) {
+          var params = new URLSearchParams(query.replace(/&amp;/g, "&"));
+          var noteFile = params.get("file");
+          if (noteFile) {
+            var noteSlug = noteFile.replace(/[/\\]/g, "__");
+            return attr + '="' + prefix + rawPath + '/' + noteSlug + '/index.html' + frag + '"';
+          }
+        }
+        return attr + '="' + prefix + rawPath + '/index.html' + frag + '"';
+      }
+      var path = rawPath.replace(/^\/+|\/+$/g, "");
+      if (!path) return attr + '="' + prefix + 'index.html' + frag + '"';
+      return attr + '="' + prefix + path + '/index.html' + frag + '"';
+    });
+  }
+
+  function hydrateExternalStaticSnapshot(rawSnap, prefix) {
+    var snap = rawSnap;
+    snap.static_prefix = prefix;
+    (snap.manuscripts || []).forEach(function (ms) {
+      ms.href = prefix + "manuscript/" + ms.slug + "/index.html";
+    });
+    (snap.conventions || []).forEach(function (cv) {
+      cv.symbol_html = rewriteStaticHtmlLinks(cv.symbol_html, prefix);
+      cv.definition_html = rewriteStaticHtmlLinks(cv.definition_html, prefix);
+      if (cv.source_notation_html) cv.source_notation_html = rewriteStaticHtmlLinks(cv.source_notation_html, prefix);
+      cv.ledger_href = prefix + "t/" + snap.active_thread + "/ledger/index.html#shared-conv-" + cv.key;
+    });
+    (snap.sources || []).forEach(function (src) {
+      if (src.standing_assumptions_html) src.standing_assumptions_html = rewriteStaticHtmlLinks(src.standing_assumptions_html, prefix);
+      (src.used_by || []).forEach(function (c) { c.href = prefix + "t/" + c.thread + "/c/" + c.card + "/index.html"; });
+      (src.excerpts || []).forEach(function (ex) {
+        if (ex.standing_assumptions_html) ex.standing_assumptions_html = rewriteStaticHtmlLinks(ex.standing_assumptions_html, prefix);
+        (ex.used_by || []).forEach(function (c) { c.href = prefix + "t/" + c.thread + "/c/" + c.card + "/index.html"; });
+        (ex.audited_by || []).forEach(function (c) { c.href = prefix + "t/" + c.thread + "/c/" + c.card + "/index.html"; });
+      });
+    });
+    (snap.cited_spools || []).forEach(function (sp) {
+      (sp.used_by || []).forEach(function (c) { c.href = prefix + "t/" + c.thread + "/c/" + c.card + "/index.html"; });
+    });
+    return snap;
+  }
+
   function boot() {
     var root = L.byId("lib-app"), dataEl = L.byId("autocrank-library-data");
     if (!root || !dataEl) return;
     var payload = null;
     try { payload = JSON.parse(dataEl.textContent || "{}"); } catch (_) { return; }
+    if (!payload.snapshot && window.__AUTOCRANK_LIB_SNAPSHOT) {
+      payload.snapshot = hydrateExternalStaticSnapshot(
+        window.__AUTOCRANK_LIB_SNAPSHOT,
+        payload.static_prefix || ""
+      );
+    }
+    if (!payload.snapshot) return;
     L.initFromBoot(payload);
     L.bindStaticDialogs();
     bindEvents();

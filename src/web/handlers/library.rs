@@ -79,8 +79,8 @@ pub async fn library_index_handler(
     let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw
-        .library_snapshot(&td.slug, state.mode)
+    let (snap, snap_escaped) = cw
+        .library_snapshot_with_escaped(&td.slug, state.mode)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
@@ -103,7 +103,8 @@ pub async fn library_index_handler(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
-        (*snap).clone(),
+        snap.as_ref(),
+        &snap_escaped,
         None,
         chrome,
     )))
@@ -128,8 +129,8 @@ pub async fn library_source_handler(
             .into_response());
     }
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw
-        .library_snapshot(&td.slug, state.mode)
+    let (snap, snap_escaped) = cw
+        .library_snapshot_with_escaped(&td.slug, state.mode)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
@@ -156,7 +157,8 @@ pub async fn library_source_handler(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
-        (*snap).clone(),
+        snap.as_ref(),
+        &snap_escaped,
         detail,
         chrome,
     )))
@@ -186,8 +188,8 @@ pub async fn library_excerpt_handler(
             .into_response());
     }
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw
-        .library_snapshot(&td.slug, state.mode)
+    let (snap, snap_escaped) = cw
+        .library_snapshot_with_escaped(&td.slug, state.mode)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
@@ -214,7 +216,8 @@ pub async fn library_excerpt_handler(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
-        (*snap).clone(),
+        snap.as_ref(),
+        &snap_escaped,
         detail,
         chrome,
     )))

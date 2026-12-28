@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Optional view controls for the multi-thread `Active threads` board (`/graph`):
 /// subset filtering (`all`, `active`, or `upstream:<thread>`) and per-thread collapse/expand state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct WorkspaceViewOpts {
     pub filter_spec: Option<String>,
     pub expand_threads: BTreeSet<String>,

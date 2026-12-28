@@ -76,8 +76,8 @@ async fn render_spools_library_page(
     let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw
-        .library_snapshot(&td.slug, state.mode)
+    let (snap, snap_escaped) = cw
+        .library_snapshot_with_escaped(&td.slug, state.mode)
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
@@ -100,7 +100,8 @@ async fn render_spools_library_page(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
-        (*snap).clone(),
+        snap.as_ref(),
+        &snap_escaped,
         None,
         chrome,
     )))

@@ -871,12 +871,16 @@ pub(crate) fn run_unified_search_command(
     json: bool,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
-    let ws = Workspace::load(&root)?;
     let lim = limit.clamp(1, 200);
     let mut local_rows: Vec<serde_json::Value> = Vec::new();
     let mut spool_rows: Vec<serde_json::Value> = Vec::new();
 
-    if spool.is_none() {
+    // When `--spool <name>` is given, load only `spools.toml` + `.evidence/_spools/` instead of
+    // parsing every thread, card, and library excerpt in the workspace.
+    let spools_state = if spool.is_some() {
+        crate::spool::load_spools_workspace_state(&root)
+    } else {
+        let ws = Workspace::load(&root)?;
         let q_low = query.trim().to_ascii_lowercase();
         for (th, td) in &ws.threads {
             for (cid, doc) in &td.claims {
@@ -912,9 +916,10 @@ pub(crate) fn run_unified_search_command(
                 }
             }
         }
-    }
+        ws.spools
+    };
 
-    let spool_hits = search_mounted_spools(&ws.spools, spool.as_deref(), &query, lim);
+    let spool_hits = search_mounted_spools(&spools_state, spool.as_deref(), &query, lim);
     for h in spool_hits {
         spool_rows.push(serde_json::json!({
             "kind": h.kind,
@@ -942,8 +947,7 @@ pub(crate) fn run_unified_search_command(
     };
     rows.truncate(lim);
 
-    let skipped_unhydrated: Vec<String> = ws
-        .spools
+    let skipped_unhydrated: Vec<String> = spools_state
         .config
         .spools
         .iter()

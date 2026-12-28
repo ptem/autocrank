@@ -394,17 +394,21 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
         r#"<div class="cm-sash" id="cm-sash" role="separator" aria-orientation="vertical" title="Drag to resize · Double-click to reset"></div>"#
     };
 
-    let macros_json = json_for_script(&thread_katex_macros(ctx.ws, &ctx.td.slug));
-    let origins_json = json_for_script(&super::shell::thread_symbol_origins_map(
-        ctx.ws,
-        &ctx.td.slug,
-    ));
-    let ac_convs_json = json_for_script(&super::shell::thread_ac_conventions(ctx.ws, &ctx.td.slug));
-    let state_script = if is_static_page {
+    let modal_data_scripts = if is_static_page {
         String::new()
     } else {
+        let macros_json = json_for_script(&thread_katex_macros(ctx.ws, &ctx.td.slug));
+        let origins_json = json_for_script(&super::shell::thread_symbol_origins_map(
+            ctx.ws,
+            &ctx.td.slug,
+        ));
+        let ac_convs_json =
+            json_for_script(&super::shell::thread_ac_conventions(ctx.ws, &ctx.td.slug));
         format!(
-            r#"<script type="application/json" data-cm-state="1">{}</script>"#,
+            r#"<script type="application/json" data-cm-macros="1">{macros_json}</script>
+  <script type="application/json" data-cm-origins="1">{origins_json}</script>
+  <script type="application/json" data-cm-ac-conventions="1">{ac_convs_json}</script>
+  <script type="application/json" data-cm-state="1">{}</script>"#,
             build_modal_state_json(ctx)
         )
     };
@@ -434,10 +438,7 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
   </div>
   <div id="cm-conflict-slot" style="display:contents"></div>
   <div id="cm-edit-foot-slot" style="display:contents"></div>
-  <script type="application/json" data-cm-macros="1">{macros_json}</script>
-  <script type="application/json" data-cm-origins="1">{origins_json}</script>
-  <script type="application/json" data-cm-ac-conventions="1">{ac_convs_json}</script>
-  {state_script}
+  {modal_data_scripts}
 </div>"##
     )
 }
