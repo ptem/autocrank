@@ -344,17 +344,33 @@ fn build_triage_s1_empty_output_retry_prompt(last_prompt: &str) -> String {
     )
 }
 
+enum TriageEvalFinalizeOutcome {
+    Parsed {
+        parsed: ParsedTriageS1,
+        invocation: DriverInvocation,
+    },
+    Cancelled,
+    Failed {
+        ledger_outcome: &'static str,
+        error: anyhow::Error,
+        invocation: DriverInvocation,
+    },
+}
+
 async fn finalize_triage_eval_invocation(
     mut inv: DriverInvocation,
     last_prompt: &str,
     opts: &TriageS1ExecOptions<'_>,
     started: Instant,
-) -> Result<(ParsedTriageS1, DriverInvocation)> {
+) -> TriageEvalFinalizeOutcome {
     match parse_triage_s1_output(&inv.text) {
-        Ok(parsed) => Ok((parsed, inv)),
+        Ok(parsed) => TriageEvalFinalizeOutcome::Parsed {
+            parsed,
+            invocation: inv,
+        },
         Err(parse_err) => {
             if is_cancelled(opts.cancel_rx.as_ref()) {
-                bail!("triage falsify cancelled");
+                return TriageEvalFinalizeOutcome::Cancelled;
             }
             let empty_prior = inv.text.trim().is_empty();
             let repair_prompt = if empty_prior {
@@ -390,31 +406,68 @@ async fn finalize_triage_eval_invocation(
             let inv2 = if let Some(budget) = opts.step_timeout {
                 let rem = budget.saturating_sub(started.elapsed());
                 if rem.is_zero() {
-                    bail!(
-                        "triage_s1 formatting retry timed out after {}s",
-                        budget.as_secs()
-                    );
+                    inv.policy_flags.push("parse_retry_timeout".into());
+                    return TriageEvalFinalizeOutcome::Failed {
+                        ledger_outcome: "timeout",
+                        error: anyhow!(
+                            "triage_s1 formatting retry timed out after {}s",
+                            budget.as_secs()
+                        ),
+                        invocation: inv,
+                    };
                 }
                 match tokio::time::timeout(rem, fut).await {
-                    Ok(res) => res?,
-                    Err(_) => bail!(
-                        "triage_s1 formatting retry timed out after {}s",
-                        budget.as_secs()
-                    ),
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => {
+                        inv.policy_flags.push("parse_retry_error".into());
+                        return TriageEvalFinalizeOutcome::Failed {
+                            ledger_outcome: "error",
+                            error: e,
+                            invocation: inv,
+                        };
+                    }
+                    Err(_) => {
+                        inv.policy_flags.push("parse_retry_timeout".into());
+                        return TriageEvalFinalizeOutcome::Failed {
+                            ledger_outcome: "timeout",
+                            error: anyhow!(
+                                "triage_s1 formatting retry timed out after {}s",
+                                budget.as_secs()
+                            ),
+                            invocation: inv,
+                        };
+                    }
                 }
             } else {
-                fut.await?
+                match fut.await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        inv.policy_flags.push("parse_retry_error".into());
+                        return TriageEvalFinalizeOutcome::Failed {
+                            ledger_outcome: "error",
+                            error: e,
+                            invocation: inv,
+                        };
+                    }
+                }
             };
             let txt2 = inv2.text.clone();
             merge_retry_invocation(&mut inv, inv2);
             match parse_triage_s1_output(&txt2) {
-                Ok(parsed) => Ok((parsed, inv)),
+                Ok(parsed) => TriageEvalFinalizeOutcome::Parsed {
+                    parsed,
+                    invocation: inv,
+                },
                 Err(e2) => {
                     inv.policy_flags.push("parse_retry_failed".into());
                     let preview: String = txt2.trim().chars().take(240).collect();
-                    bail!(
-                        "blind triage_s1 output failed validation after formatting retry ({e2}): {preview}"
-                    );
+                    TriageEvalFinalizeOutcome::Failed {
+                        ledger_outcome: "parse_error",
+                        error: anyhow!(
+                            "blind triage_s1 output failed validation after formatting retry ({e2}): {preview}"
+                        ),
+                        invocation: inv,
+                    }
                 }
             }
         }
@@ -488,8 +541,37 @@ pub async fn execute_triage_s1_pass(
                 eval_runs = runs;
                 match finalize_triage_eval_invocation(invocation, &last_prompt, opts, started).await
                 {
-                    Ok(ok) => ok,
-                    Err(e) => return Err(e),
+                    TriageEvalFinalizeOutcome::Parsed { parsed, invocation } => {
+                        (parsed, invocation)
+                    }
+                    TriageEvalFinalizeOutcome::Cancelled => {
+                        return Ok(TriageS1ExecResult::Cancelled);
+                    }
+                    TriageEvalFinalizeOutcome::Failed {
+                        ledger_outcome,
+                        error,
+                        invocation,
+                    } => {
+                        let ledger_entry = crate::ledger::build_ledger_entry(
+                            crate::ledger::LedgerEntryInput {
+                                task_type: "triage_s1",
+                                role: "referee",
+                                thread: &prepared.snapshot.thread,
+                                card: Some(&prepared.snapshot.claim),
+                                claim_hash_before: Some(&prepared.snapshot.claim_hash),
+                                claim_hash_after: Some(&prepared.snapshot.claim_hash),
+                                driver: opts.driver_name,
+                                effort: Some(opts.effort.as_str()),
+                                raw_outcome: ledger_outcome,
+                            },
+                            &invocation,
+                        );
+                        crate::ledger::record_run_ledger_best_effort(
+                            opts.ledger_root,
+                            &ledger_entry,
+                        );
+                        return Err(error);
+                    }
                 }
             }
             RefereeEvalLoopOutcome::Aborted {
@@ -835,10 +917,13 @@ printf '```autocrank-triage\\nVERDICT: F\\nCHECK_AUDIT: N/A\\nWITNESS: n = 40 gi
             raw_stdout: None,
         };
         let last_prompt = "[S:1] Conjecture statement.\nFOUND_EVAL_WITNESS=40\n";
-        let (parsed, merged) =
-            finalize_triage_eval_invocation(empty_inv, last_prompt, &opts, Instant::now())
-                .await
-                .unwrap();
+        let TriageEvalFinalizeOutcome::Parsed {
+            parsed,
+            invocation: merged,
+        } = finalize_triage_eval_invocation(empty_inv, last_prompt, &opts, Instant::now()).await
+        else {
+            panic!("expected Parsed outcome after empty-output retry");
+        };
         assert_eq!(parsed.verdict, TriageS1Verdict::F);
         assert!(
             merged
@@ -902,9 +987,20 @@ printf '```autocrank-triage\\nVERDICT: F\\nCHECK_AUDIT: N/A\\nWITNESS: n = 40 gi
             warnings: Vec::new(),
             raw_stdout: None,
         };
-        let err = finalize_triage_eval_invocation(empty_inv, "prompt", &opts, Instant::now())
-            .await
-            .unwrap_err();
+        let TriageEvalFinalizeOutcome::Failed {
+            ledger_outcome,
+            error: err,
+            invocation: failed_inv,
+        } = finalize_triage_eval_invocation(empty_inv, "prompt", &opts, Instant::now()).await
+        else {
+            panic!("expected Failed outcome on retry timeout");
+        };
+        assert_eq!(ledger_outcome, "timeout");
+        assert!(
+            failed_inv
+                .policy_flags
+                .contains(&"parse_retry_timeout".to_string())
+        );
         assert!(
             err.to_string().contains("timed out"),
             "expected timeout error, got: {err}"

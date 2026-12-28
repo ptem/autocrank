@@ -802,25 +802,80 @@ pub(crate) fn find_unsafe_static_svg(svg: &str) -> Option<String> {
     None
 }
 
-/// Locate an executable binary on `PATH` without spawning a shell subprocess.
+/// Check whether `path` is a regular executable file (checking Unix `+x` bits).
+pub fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|md| (md.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Lexically normalize `.` and `..` path components without dereferencing symlinks
+/// (preserving virtualenv symlink paths such as `<ws>/.venv/bin/python` for `argv[0]`).
+pub fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// Locate an executable binary on `PATH` (or at an absolute path) without spawning a shell.
 pub fn find_executable(bin: &str) -> Option<PathBuf> {
+    let bin_path = Path::new(bin);
+    if bin_path.is_absolute() {
+        return is_executable_file(bin_path).then(|| bin_path.to_path_buf());
+    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(bin);
-        if cand.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(md) = fs::metadata(&cand)
-                    && (md.permissions().mode() & 0o111) != 0
-                {
-                    return Some(cand);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Some(cand);
-            }
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolve an executable command: bare names are searched on `PATH`, absolute paths are verified
+/// directly, and relative paths (`./...`, `scripts/...`) are searched against `search_dirs` in
+/// order while preserving symlinks.
+pub fn resolve_executable_in_dirs(bin: &str, search_dirs: &[&Path]) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('/') && !trimmed.contains('\\') {
+        return find_executable(trimmed);
+    }
+    let bin_path = Path::new(trimmed);
+    if bin_path.is_absolute() {
+        return is_executable_file(bin_path).then(|| bin_path.to_path_buf());
+    }
+    for dir in search_dirs {
+        let cand = lexical_clean_path(&dir.join(bin_path));
+        if is_executable_file(&cand) {
+            return Some(cand);
         }
     }
     None

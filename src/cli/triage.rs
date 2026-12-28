@@ -53,6 +53,21 @@ fn format_precheck_findings_json(
         .collect()
 }
 
+fn resolve_triage_eval_config(
+    no_eval: bool,
+    eval_mode: crate::settings::RefereeEvalMode,
+    explicit_max_rounds: Option<u8>,
+) -> (bool, u8) {
+    if no_eval || eval_mode != crate::settings::RefereeEvalMode::Auto {
+        return (false, 0);
+    }
+    match explicit_max_rounds {
+        Some(0) => (false, 0),
+        Some(n) => (true, n.min(crate::settings::MAX_REFEREE_EVAL_ROUNDS)),
+        None => (true, TRIAGE_S1_DEFAULT_EVAL_ROUNDS),
+    }
+}
+
 pub(crate) async fn run_triage_command(
     cli_root: Option<PathBuf>,
     action: TriageAction,
@@ -70,6 +85,12 @@ pub(crate) async fn run_triage_command(
             json,
             allow_api_billing,
         } => {
+            if !precheck && crate::drivers::is_cook_worker_env() {
+                bail!(
+                    "refusing to run `triage falsify` inside an automated cook worker (`{}=1`): do not spawn nested referee or falsification LLMs",
+                    crate::drivers::COOK_WORKER_ENV
+                );
+            }
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
             if precheck {
@@ -80,11 +101,22 @@ pub(crate) async fn run_triage_command(
                 let ws_eval = evaluate_workspace(&ws);
                 let eval = &ws_eval.threads[&thread];
                 let rep = run_triage_s1_prechecks(&ws, td, eval, &claim);
-                for b in &rep.blockers {
-                    eprintln!("[BLOCKER:{}] {}", b.code, b.message);
-                }
-                for w in &rep.warnings {
-                    println!("[WARN:{}] {}", w.code, w.message);
+                if json {
+                    let payload = serde_json::json!({
+                        "passed": !rep.has_blockers(),
+                        "thread": thread,
+                        "claim": claim,
+                        "blockers": format_precheck_findings_json(&rep.blockers),
+                        "warnings": format_precheck_findings_json(&rep.warnings),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    for b in &rep.blockers {
+                        eprintln!("[BLOCKER:{}] {}", b.code, b.message);
+                    }
+                    for w in &rep.warnings {
+                        println!("[WARN:{}] {}", w.code, w.message);
+                    }
                 }
                 if rep.has_blockers() {
                     bail!(
@@ -92,10 +124,12 @@ pub(crate) async fn run_triage_command(
                         rep.blockers.len()
                     );
                 }
-                println!(
-                    "OK: triage pre-check passed for `{thread}/{claim}` ({} warning(s)).",
-                    rep.warnings.len()
-                );
+                if !json {
+                    println!(
+                        "OK: triage pre-check passed for `{thread}/{claim}` ({} warning(s)).",
+                        rep.warnings.len()
+                    );
+                }
                 return Ok(());
             }
 
@@ -143,16 +177,11 @@ pub(crate) async fn run_triage_command(
                 .drivers
                 .get(&driver_name)
                 .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
-            let enable_eval =
-                !no_eval && eff.referee_eval == crate::settings::RefereeEvalMode::Auto;
-            let max_eval_rounds = if enable_eval {
-                eff.referee_eval_max_rounds.clamp(
-                    TRIAGE_S1_DEFAULT_EVAL_ROUNDS,
-                    crate::settings::MAX_REFEREE_EVAL_ROUNDS,
-                )
-            } else {
-                0
-            };
+            let explicit_eval_rounds = crate::settings::load_repo_settings(&root)
+                .referee_eval_max_rounds
+                .or_else(|| crate::settings::load_global_settings().referee_eval_max_rounds);
+            let (enable_eval, max_eval_rounds) =
+                resolve_triage_eval_config(no_eval, eff.referee_eval, explicit_eval_rounds);
 
             let exec_opts = TriageS1ExecOptions {
                 ws_root: &root,
@@ -214,4 +243,39 @@ pub(crate) async fn run_triage_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_triage_eval_config;
+    use crate::referee::TRIAGE_S1_DEFAULT_EVAL_ROUNDS;
+    use crate::settings::{MAX_REFEREE_EVAL_ROUNDS, RefereeEvalMode};
+
+    #[test]
+    fn resolve_triage_eval_config_respects_zero_explicit_caps_and_default() {
+        assert_eq!(
+            resolve_triage_eval_config(false, RefereeEvalMode::Auto, Some(0)),
+            (false, 0)
+        );
+        assert_eq!(
+            resolve_triage_eval_config(false, RefereeEvalMode::Auto, Some(2)),
+            (true, 2)
+        );
+        assert_eq!(
+            resolve_triage_eval_config(false, RefereeEvalMode::Auto, Some(9)),
+            (true, MAX_REFEREE_EVAL_ROUNDS)
+        );
+        assert_eq!(
+            resolve_triage_eval_config(false, RefereeEvalMode::Auto, None),
+            (true, TRIAGE_S1_DEFAULT_EVAL_ROUNDS)
+        );
+        assert_eq!(
+            resolve_triage_eval_config(true, RefereeEvalMode::Auto, None),
+            (false, 0)
+        );
+        assert_eq!(
+            resolve_triage_eval_config(false, RefereeEvalMode::Off, Some(4)),
+            (false, 0)
+        );
+    }
 }

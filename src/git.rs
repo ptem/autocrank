@@ -79,6 +79,33 @@ pub(crate) fn resolve_git_dirs(start: &Path) -> Option<GitDirs> {
     }
 }
 
+/// When `ws_root` is inside a linked Git worktree (such as `cook`/`swarm`), resolve the
+/// corresponding workspace root in the main checkout without spawning a subprocess.
+/// Returns `None` outside Git or when already in the main checkout.
+pub(crate) fn main_worktree_workspace_root(ws_root: &Path) -> Option<PathBuf> {
+    let ws_canon = ws_root.canonicalize().ok()?;
+    let dirs = resolve_git_dirs(&ws_canon)?;
+    let git_canon = dirs.git_dir.canonicalize().ok()?;
+    let common_canon = dirs.common_dir.canonicalize().ok()?;
+    if git_canon == common_canon {
+        return None;
+    }
+    let main_repo = if common_canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        common_canon.parent()?.to_path_buf()
+    } else {
+        return None;
+    };
+    let wt_canon = dirs.worktree_root.canonicalize().ok()?;
+    let rel = ws_canon.strip_prefix(&wt_canon).ok()?;
+    let cand = if rel.as_os_str().is_empty() {
+        main_repo
+    } else {
+        main_repo.join(rel)
+    };
+    let cand_canon = cand.canonicalize().ok()?;
+    (cand_canon.is_dir() && cand_canon != ws_canon).then_some(cand_canon)
+}
+
 /// Stable machine-local repository identity for keying out-of-repo config (`~/.config/autocrank/repos/<key>`).
 /// Inside Git (including linked Cook/Swarm worktrees), keys by canonical `common_dir` plus the
 /// workspace's relative path inside the worktree so linked worktrees inherit the main checkout's

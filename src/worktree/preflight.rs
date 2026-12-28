@@ -1,11 +1,12 @@
 use super::ops::run_git_raw;
+use crate::fsutil::resolve_executable_in_dirs;
 use crate::merkle::CardKey;
 use crate::model::CheckKind;
 use crate::workspace::{Workspace, find_executable, safe_join};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +122,7 @@ pub fn inspect_targets_env_preflight(
 
     // Track (runner_key, binary) -> set of card keys requiring it
     let mut runner_cards: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut runner_card_dirs: BTreeMap<(String, String, String), Vec<PathBuf>> = BTreeMap::new();
     let mut unconfigured_runners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut missing_files: Vec<(String, String)> = Vec::new();
 
@@ -158,6 +160,12 @@ pub fn inspect_targets_env_preflight(
                         .and_then(|c| c.first())
                         .filter(|b| !b.trim().is_empty())
                     {
+                        let lean_wd =
+                            crate::lean::resolve_lean_workdir(&ws.root, &td.dir, &check_path);
+                        runner_card_dirs
+                            .entry((key.clone(), bin.clone(), card_key.clone()))
+                            .or_default()
+                            .push(lean_wd);
                         runner_cards
                             .entry((key, bin.clone()))
                             .or_default()
@@ -198,7 +206,21 @@ pub fn inspect_targets_env_preflight(
     let mut runners = Vec::new();
     let mut missing_bins_by_bin: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ((key, bin), cards_set) in runner_cards {
-        let found = Path::new(&bin).is_file() || find_executable(&bin).is_some();
+        let found = cards_set.iter().all(|ck| {
+            let mut dirs: Vec<&Path> = Vec::new();
+            if let Some(extra) = runner_card_dirs.get(&(key.clone(), bin.clone(), ck.clone())) {
+                dirs.extend(extra.iter().map(PathBuf::as_path));
+            }
+            if let Some(td_dir) = ck
+                .split_once('/')
+                .and_then(|(t, _)| ws.threads.get(t))
+                .map(|td| td.dir.as_path())
+            {
+                dirs.push(td_dir);
+            }
+            dirs.push(ws.root.as_path());
+            resolve_executable_in_dirs(&bin, &dirs).is_some()
+        });
         let cards: Vec<String> = cards_set.iter().cloned().collect();
         if !found {
             missing_bins_by_bin

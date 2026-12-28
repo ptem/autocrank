@@ -288,9 +288,11 @@ fn check_lean_text_for_bypass(
             || cleaned.contains("lean_add_decl_without_checking")
             || contains_lean_word(cleaned, "addDeclCore")
             || cleaned.contains("Kernel.Environment.addDecl")
+            || contains_lean_word(cleaned, "saveModuleData")
+            || cleaned.contains("lean_save_module_data")
         {
             return Some(format!(
-                "`{label}` contains forbidden unchecked kernel declaration call (`addDeclWithoutChecking` / `addDeclCore` / `Kernel.Environment.addDecl`)"
+                "`{label}` contains forbidden unchecked kernel/olean declaration call (`addDeclWithoutChecking` / `addDeclCore` / `Kernel.Environment.addDecl` / `saveModuleData`)"
             ));
         }
     }
@@ -742,16 +744,19 @@ pub async fn execute_bound_check_with_options(
             let (bin, args) = cmd_parts
                 .split_first()
                 .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
-            ensure_executable_available(
-                bin,
-                &format!("failed to spawn runner `{bin}` for {}", spec.path),
-            )?;
 
             let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
             let thread_dir_canon = thread
                 .dir
                 .canonicalize()
                 .unwrap_or_else(|_| thread.dir.clone());
+            let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
+                &ws_root_canon,
+                Some(&thread.slug),
+                bin,
+                &[thread_dir_canon.as_path(), ws_root_canon.as_path()],
+                &format!("failed to spawn runner `{bin}` for {}", spec.path),
+            )?;
             let check_path_canon = check_path
                 .canonicalize()
                 .unwrap_or_else(|_| check_path.clone());
@@ -787,12 +792,16 @@ pub async fn execute_bound_check_with_options(
                     Some(SandboxEnvRoot::Host(run_tmp_canon)),
                 )
             };
+            let mut ro_paths = vec![ws_root_canon.clone()];
+            if let Some(ref extra_ro) = extra_runner_ro {
+                ro_paths.push(extra_ro.clone());
+            }
             let sb_spec = SandboxSpec {
                 surface: SandboxSurface::Checks,
                 network: NetworkPolicy::Deny,
                 chdir: thread_dir_canon,
-                ws_root_canon: Some(ws_root_canon.clone()),
-                ro_paths: vec![ws_root_canon],
+                ws_root_canon: Some(ws_root_canon),
+                ro_paths,
                 rw_paths,
                 ro_file_mounts: Vec::new(),
                 mask_paths: Vec::new(),
@@ -804,7 +813,7 @@ pub async fn execute_bound_check_with_options(
                 &sb_spec,
                 &sb_cfg,
                 opts.sandbox_override,
-                bin,
+                &resolved_bin,
                 &full_args,
             )?;
             for notice in &prepared.notices {
@@ -1142,9 +1151,10 @@ def autocrankInspect (modName targetName : Name) (extraDirs : List System.FilePa
           newConsts := newConsts.push (cname, cinfo)
   let baseEnv ← autocrank_import baseImports
   let inReplayed ← autocrank_replay newConsts baseEnv targetName
+  let targetInLocal := newConsts.any (fun kv => kv.1 == targetName)
   let some cinfo := env.find? targetName
     | throw <| IO.userError s!"declaration `{{targetName}}` not found"
-  if cinfo.isUnsafe || cinfo.isPartial || !inReplayed then
+  if cinfo.isUnsafe || cinfo.isPartial || !inReplayed || !targetInLocal then
     throw <| IO.userError s!"declaration `{{targetName}}` was not certified by kernel replay (unsafe, partial, or skipped)"
   let ((fmt, axs), _) ← (do
     let fmt ← (Meta.ppExpr cinfo.type).run' {{}}
@@ -1168,29 +1178,126 @@ def autocrankAxSentinel : String := "{ax_lit}"
     )
 }
 
-fn ensure_validated_dot_lake_dir(base_dir: &Path, ws_root_canon: &Path) -> Result<PathBuf> {
-    let dot_lake = base_dir.join(".lake");
-    if let Ok(md) = std::fs::symlink_metadata(&dot_lake) {
-        if md.file_type().is_symlink() || !md.is_dir() {
-            bail!(
-                "refusing symlink or non-directory `.lake` path at {}",
-                dot_lake.display()
-            );
-        }
-    } else {
-        std::fs::create_dir_all(&dot_lake)
-            .with_context(|| format!("create `.lake` directory at {}", dot_lake.display()))?;
-    }
-    let canon = dot_lake
-        .canonicalize()
-        .with_context(|| format!("canonicalize {}", dot_lake.display()))?;
-    if !canon.starts_with(ws_root_canon) && !canon.starts_with(base_dir) {
+fn validate_lake_build_dir_str(trimmed: &str, source_path: &Path) -> Result<PathBuf> {
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         bail!(
-            "refusing `.lake` path escaping workspace: {}",
-            canon.display()
+            "refusing Lake `buildDir = \"{trimmed}\"` in {} escaping package root",
+            source_path.display()
         );
     }
+    let cleaned = crate::fsutil::lexical_clean_path(rel);
+    if !cleaned.starts_with(Path::new(".lake"))
+        || cleaned == Path::new(".lake")
+        || cleaned.starts_with(Path::new(".lake/packages"))
+        || cleaned.starts_with(Path::new(".lake/config"))
+    {
+        bail!(
+            "refusing Lake `buildDir = \"{trimmed}\"` in {} (must be a subdirectory under `.lake/` other than `.lake/packages` or `.lake/config`)",
+            source_path.display()
+        );
+    }
+    Ok(cleaned)
+}
+
+fn parse_lakefile_build_dir(pkg_dir: &Path) -> Result<PathBuf> {
+    let default_rel = PathBuf::from(".lake/build");
+    let lf_toml = pkg_dir.join("lakefile.toml");
+    if let Ok(raw) = std::fs::read_to_string(&lf_toml)
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        && let Some(bd) = val.get("buildDir").and_then(|v| v.as_str())
+    {
+        let trimmed = bd.trim();
+        if !trimmed.is_empty() {
+            return validate_lake_build_dir_str(trimmed, &lf_toml);
+        }
+    }
+    let lf_lean = pkg_dir.join("lakefile.lean");
+    if let Ok(raw) = std::fs::read_to_string(&lf_lean) {
+        let cleaned = strip_lean_comments(&raw);
+        for line in cleaned.lines() {
+            if let Some(idx) = line.find("buildDir")
+                && contains_lean_word(line, "buildDir")
+            {
+                let after = line[idx + "buildDir".len()..].trim_start();
+                let Some(rhs) = after.strip_prefix(":=").map(str::trim_start) else {
+                    continue;
+                };
+                if let Some(rest) = rhs.strip_prefix('"')
+                    && let Some(end) = rest.find('"')
+                {
+                    let val = rest[..end].trim();
+                    if !val.is_empty() {
+                        return validate_lake_build_dir_str(val, &lf_lean);
+                    }
+                }
+                bail!(
+                    "unsupported non-literal Lake `buildDir` in {} (use a string literal under `.lake/`, e.g. `buildDir := \".lake/build\"`)",
+                    lf_lean.display()
+                );
+            }
+        }
+    }
+    Ok(default_rel)
+}
+
+fn ensure_validated_lake_subdir(
+    pkg_dir: &Path,
+    rel_subdir: &Path,
+    ws_root_canon: &Path,
+) -> Result<PathBuf> {
+    let mut cur = pkg_dir.to_path_buf();
+    for comp in rel_subdir.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            bail!(
+                "refusing non-normal path component in Lake subdir `{}`",
+                rel_subdir.display()
+            );
+        };
+        cur.push(seg);
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                bail!(
+                    "refusing symlink or non-directory Lake path at {}",
+                    cur.display()
+                );
+            }
+        } else {
+            std::fs::create_dir(&cur)
+                .with_context(|| format!("create Lake directory at {}", cur.display()))?;
+        }
+    }
+    let canon = cur
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", cur.display()))?;
+    if !canon.starts_with(ws_root_canon) && !canon.starts_with(pkg_dir) {
+        bail!("refusing Lake path escaping workspace: {}", canon.display());
+    }
     Ok(canon)
+}
+
+fn ensure_validated_lake_rw_dirs_for_pkg(
+    pkg_dir: &Path,
+    ws_root_canon: &Path,
+) -> Result<Vec<PathBuf>> {
+    let build_rel = parse_lakefile_build_dir(pkg_dir)?;
+    let mut out = vec![ensure_validated_lake_subdir(
+        pkg_dir,
+        &build_rel,
+        ws_root_canon,
+    )?];
+    if pkg_dir.join("lakefile.lean").is_file() {
+        let cfg_dir =
+            ensure_validated_lake_subdir(pkg_dir, Path::new(".lake/config"), ws_root_canon)?;
+        if !out.contains(&cfg_dir) {
+            out.push(cfg_dir);
+        }
+    }
+    Ok(out)
 }
 
 fn extract_lakefile_local_dep_paths(pkg_dir: &Path) -> Vec<String> {
@@ -1259,23 +1366,25 @@ fn collect_validated_lake_rw_dirs(
     ws_root_canon: &Path,
     workdir_canon: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let mut dirs = vec![ensure_validated_dot_lake_dir(workdir_canon, ws_root_canon)?];
+    let mut dirs = ensure_validated_lake_rw_dirs_for_pkg(workdir_canon, ws_root_canon)?;
     for dep_canon in collect_local_lake_project_dirs(ws_root_canon, workdir_canon)
         .into_iter()
         .skip(1)
     {
-        if let Ok(dep_lake) = ensure_validated_dot_lake_dir(&dep_canon, ws_root_canon)
-            && !dirs.contains(&dep_lake)
-        {
-            dirs.push(dep_lake);
+        if let Ok(dep_dirs) = ensure_validated_lake_rw_dirs_for_pkg(&dep_canon, ws_root_canon) {
+            for d in dep_dirs {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
         }
     }
     Ok(dirs)
 }
 
 /// Collect canonical `.olean` output roots belonging to workspace-authored Lean packages
-/// (`<pkg>/.lake/build/lib/lean` plus any standalone `.olean` temp dir), explicitly excluding
-/// third-party Lake dependencies under `.lake/packages/**` (such as Mathlib or Batteries).
+/// (every validated `<pkg>/<buildDir>`, defaulting to `<pkg>/.lake/build`, plus any standalone
+/// `.olean` temp dir), explicitly excluding third-party Lake dependencies under `.lake/packages/**`.
 fn collect_local_olean_prefixes(
     ws_root_canon: &Path,
     workdir_canon: &Path,
@@ -1286,8 +1395,10 @@ fn collect_local_olean_prefixes(
         out.push(sd.canonicalize().unwrap_or_else(|_| sd.to_path_buf()));
     }
     for pkg_root in collect_local_lake_project_dirs(ws_root_canon, workdir_canon) {
-        let lib_lean = pkg_root.join(".lake/build/lib/lean");
-        let resolved = lib_lean.canonicalize().unwrap_or(lib_lean);
+        let build_rel =
+            parse_lakefile_build_dir(&pkg_root).unwrap_or_else(|_| PathBuf::from(".lake/build"));
+        let build_dir = pkg_root.join(build_rel);
+        let resolved = build_dir.canonicalize().unwrap_or(build_dir);
         if !out.contains(&resolved) {
             out.push(resolved);
         }
@@ -1396,6 +1507,7 @@ struct LeanCompileInput<'a> {
     bin: &'a str,
     args: &'a [String],
     lake_prefix: Option<(&'a str, Vec<&'a str>)>,
+    extra_ro: &'a [PathBuf],
     sandbox_override: SandboxOverride,
     cook_worker: bool,
     rem: Duration,
@@ -1425,7 +1537,7 @@ async fn compile_lean_target_olean(
             ws_root: input.ws_root,
             ws_root_canon: input.ws_root_canon,
             workdir_canon: input.workdir_canon,
-            extra_ro: &[],
+            extra_ro: input.extra_ro,
             extra_rw: &lake_rw,
             sandbox_override: input.sandbox_override,
             cook_worker: input.cook_worker,
@@ -1509,15 +1621,11 @@ async fn compile_lean_target_olean(
         ws_root: input.ws_root,
         ws_root_canon: input.ws_root_canon,
         workdir_canon: input.workdir_canon,
-        extra_ro: &[],
+        extra_ro: input.extra_ro,
         extra_rw: &compile_rw,
         sandbox_override: input.sandbox_override,
         cook_worker: input.cook_worker,
     };
-    ensure_executable_available(
-        input.bin,
-        &format!("failed to spawn Lean runner `{}`", input.bin),
-    )?;
     let (prepared_compile, _compile_tmp) =
         prepare_lean_sandboxed_cmd(&step_ctx, input.bin, &compile_args)?;
     let (c_status, c_stdout, c_stderr) = match run_command_bounded(
@@ -1570,6 +1678,7 @@ struct LeanFreshCheckerInput<'a> {
     workdir_canon: &'a Path,
     spec: &'a CheckSpec,
     lake_prefix: Option<(&'a str, Vec<&'a str>)>,
+    extra_ro: &'a [PathBuf],
     sandbox_override: SandboxOverride,
     cook_worker: bool,
     rem: Duration,
@@ -1621,7 +1730,7 @@ async fn run_lean_fresh_checker(input: LeanFreshCheckerInput<'_>) -> Result<Lean
         ws_root: input.ws_root,
         ws_root_canon: input.ws_root_canon,
         workdir_canon: input.workdir_canon,
-        extra_ro: &[],
+        extra_ro: input.extra_ro,
         extra_rw: &[],
         sandbox_override: input.sandbox_override,
         cook_worker: input.cook_worker,
@@ -1748,8 +1857,24 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         .ok_or_else(|| anyhow!("empty Lean runner command"))?;
 
     let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+    let thread_dir_canon = thread
+        .dir
+        .canonicalize()
+        .unwrap_or_else(|_| thread.dir.clone());
     let workdir = resolve_lean_workdir(&ws.root, &thread.dir, check_path);
     let workdir_canon = workdir.canonicalize().unwrap_or_else(|_| workdir.clone());
+    let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
+        &ws_root_canon,
+        Some(&thread.slug),
+        bin,
+        &[
+            workdir_canon.as_path(),
+            thread_dir_canon.as_path(),
+            ws_root_canon.as_path(),
+        ],
+        &format!("failed to spawn Lean runner `{bin}`"),
+    )?;
+    let runner_extra_ro: Vec<PathBuf> = extra_runner_ro.into_iter().collect();
     let check_path_canon = check_path
         .canonicalize()
         .unwrap_or_else(|_| check_path.to_path_buf());
@@ -1773,13 +1898,14 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         )));
     }
 
-    let lake_prefix = split_lake_command_prefix(&cmd_parts);
+    let lake_prefix =
+        split_lake_command_prefix(&cmd_parts).map(|(_, pref)| (resolved_bin.as_str(), pref));
     let has_lakefile = workdir_canon.join("lakefile.toml").is_file()
         || workdir_canon.join("lakefile.lean").is_file();
     if has_lakefile
         && lake_prefix.is_some()
         && !workdir_canon.join("lake-manifest.json").is_file()
-        && lean_sandbox_will_isolate(&ws.root, sandbox_override, bin, args)
+        && lean_sandbox_will_isolate(&ws.root, sandbox_override, &resolved_bin, args)
     {
         return Ok(lean_preflight_rejection(format!(
             "[autocrank] formal_proof check `{}` cannot run sandboxed `lake` in `{}` without `lake-manifest.json` (Lake writes a new manifest into the project root, which is mounted read-only). Run `lake update` in `{}` once to generate `lake-manifest.json`, or retry with `--sandbox off`.",
@@ -1801,9 +1927,10 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         check_path_canon: &check_path_canon,
         spec,
         cmd_parts: &cmd_parts,
-        bin,
+        bin: &resolved_bin,
         args,
         lake_prefix: lake_prefix.clone(),
+        extra_ro: &runner_extra_ro,
         sandbox_override,
         cook_worker,
         rem: remaining(),
@@ -1830,7 +1957,8 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
     );
     let mut inspect_args = args.to_vec();
     inspect_args.push("--stdin".into());
-    let inspect_extra_ro: Vec<PathBuf> = compiled.extra_search_dir.iter().cloned().collect();
+    let mut inspect_extra_ro: Vec<PathBuf> = compiled.extra_search_dir.iter().cloned().collect();
+    inspect_extra_ro.extend(runner_extra_ro.iter().cloned());
     let inspect_step = LeanSandboxStepCtx {
         ws_root: &ws.root,
         ws_root_canon: &ws_root_canon,
@@ -1841,7 +1969,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         cook_worker,
     };
     let (prepared_inspect, _inspect_tmp) =
-        prepare_lean_sandboxed_cmd(&inspect_step, bin, &inspect_args)?;
+        prepare_lean_sandboxed_cmd(&inspect_step, &resolved_bin, &inspect_args)?;
     let (status, raw_stdout, raw_stderr) = match run_command_bounded(
         prepared_inspect.command,
         Some(inspector_script.into_bytes()),
@@ -1924,6 +2052,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
             workdir_canon: &workdir_canon,
             spec,
             lake_prefix,
+            extra_ro: &runner_extra_ro,
             sandbox_override,
             cook_worker,
             rem: remaining(),
@@ -2078,16 +2207,65 @@ pub(crate) fn resolve_pdf_compiler_cmd(
     }
 }
 
-fn ensure_executable_available(bin: &str, prefix: &str) -> Result<()> {
-    if crate::fsutil::find_executable(bin).is_some() {
-        return Ok(());
+fn resolve_runner_for_workspace(
+    ws_root_canon: &Path,
+    thread_slug: Option<&str>,
+    bin: &str,
+    primary_dirs: &[&Path],
+    prefix: &str,
+) -> Result<(String, Option<PathBuf>)> {
+    if !bin.contains('/') && !bin.contains('\\') {
+        let resolved = resolve_runner_executable(bin, primary_dirs, prefix)?;
+        return Ok((resolved, None));
     }
-    if bin.contains('/') || bin.contains('\\') {
-        bail!("{prefix}: executable `{bin}` does not exist or is not executable");
+    if let Some(resolved) = crate::fsutil::resolve_executable_in_dirs(bin, primary_dirs) {
+        let needs_file_ro = !resolved.starts_with(ws_root_canon)
+            && resolved
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink());
+        return Ok((
+            resolved.to_string_lossy().into_owned(),
+            needs_file_ro.then_some(resolved),
+        ));
     }
-    bail!(
-        "{prefix}: `{bin}` was not found on PATH (install it, enter `nix develop` / `direnv exec .`, or run `autocrank doctor`)"
-    );
+    if !Path::new(bin).is_absolute()
+        && let Some(main_ws) = crate::workspace::main_worktree_workspace_root(ws_root_canon)
+    {
+        let mut fallback_owned: Vec<PathBuf> = Vec::new();
+        if let Some(ts) = thread_slug {
+            let main_td = main_ws.join("threads").join(ts);
+            if main_td.is_dir() {
+                fallback_owned.push(main_td);
+            }
+        }
+        fallback_owned.push(main_ws);
+        let fallback_refs: Vec<&Path> = fallback_owned.iter().map(PathBuf::as_path).collect();
+        if let Some(resolved) = crate::fsutil::resolve_executable_in_dirs(bin, &fallback_refs) {
+            let needs_file_ro = resolved
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink());
+            return Ok((
+                resolved.to_string_lossy().into_owned(),
+                needs_file_ro.then_some(resolved),
+            ));
+        }
+    }
+    bail!("{prefix}: executable `{bin}` does not exist or is not executable");
+}
+
+fn resolve_runner_executable(bin: &str, search_dirs: &[&Path], prefix: &str) -> Result<String> {
+    if !bin.contains('/') && !bin.contains('\\') {
+        if crate::fsutil::find_executable(bin).is_some() {
+            return Ok(bin.to_string());
+        }
+        bail!(
+            "{prefix}: `{bin}` was not found on PATH (install it, enter `nix develop` / `direnv exec .`, or run `autocrank doctor`)"
+        );
+    }
+    if let Some(resolved) = crate::fsutil::resolve_executable_in_dirs(bin, search_dirs) {
+        return Ok(resolved.to_string_lossy().into_owned());
+    }
+    bail!("{prefix}: executable `{bin}` does not exist or is not executable");
 }
 
 fn format_spawn_error(bin: &str, prefix: &str, err: anyhow::Error) -> anyhow::Error {
@@ -2384,6 +2562,32 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
             Some(SandboxEnvRoot::Host(run_tmp_canon)),
         )
     };
+    let mut search_dirs: Vec<&Path> = vec![source_canon.as_path()];
+    if chdir_canon != source_canon {
+        search_dirs.push(chdir_canon.as_path());
+    }
+    if let Some(ref ws_canon) = ws_root_canon {
+        search_dirs.push(ws_canon.as_path());
+    }
+    let (resolved_bin, extra_runner_ro) = if let Some(ref ws_canon) = ws_root_canon {
+        resolve_runner_for_workspace(
+            ws_canon,
+            None,
+            bin,
+            &search_dirs,
+            &format!("failed to spawn `{bin}`"),
+        )?
+    } else {
+        (
+            resolve_runner_executable(bin, &search_dirs, &format!("failed to spawn `{bin}`"))?,
+            None,
+        )
+    };
+    if let Some(extra_ro) = extra_runner_ro
+        && !ro_paths.contains(&extra_ro)
+    {
+        ro_paths.push(extra_ro);
+    }
     let sb_spec = SandboxSpec {
         surface: SandboxSurface::PdfCompilers,
         network: NetworkPolicy::Deny,
@@ -2397,9 +2601,13 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
         env_profile: RunnerEnvProfile::PdfCompiler,
         env_root,
     };
-    ensure_executable_available(bin, &format!("failed to spawn `{bin}`"))?;
-    let mut prepared =
-        prepare_sandboxed_command(&sb_spec, &sb_cfg, sandbox_ctx.override_mode, bin, full_args)?;
+    let mut prepared = prepare_sandboxed_command(
+        &sb_spec,
+        &sb_cfg,
+        sandbox_ctx.override_mode,
+        &resolved_bin,
+        full_args,
+    )?;
     for notice in &prepared.notices {
         eprintln!("[autocrank] {notice}");
     }
@@ -2944,6 +3152,18 @@ where
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     crate::settings::verify_or_require_runner_trust(&ws.root, &ext, &resolved.runner_cmd, false)?;
+    let thread_dir_canon = td.dir.canonicalize().unwrap_or_else(|_| td.dir.clone());
+    let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
+        &ws_root_canon,
+        Some(&td.slug),
+        bin,
+        &[
+            notes_canon.as_path(),
+            thread_dir_canon.as_path(),
+            ws_root_canon.as_path(),
+        ],
+        &format!("failed to spawn Lab runner `{bin}`"),
+    )?;
 
     let mut sb_cfg = load_effective_sandbox_config(Some(&ws.root));
     if opts.allow_unsandboxed && sb_cfg.on_unavailable != SandboxUnavailablePolicy::WarnAndRun {
@@ -2952,12 +3172,16 @@ where
 
     let mut full_args: Vec<String> = args.to_vec();
     full_args.push(resolved.script_canon.to_string_lossy().into_owned());
+    let mut ro_paths = vec![ws_root_canon.clone()];
+    if let Some(extra_ro) = extra_runner_ro {
+        ro_paths.push(extra_ro);
+    }
     let spec = SandboxSpec {
         surface: SandboxSurface::LabScripts,
         network: NetworkPolicy::Deny,
         chdir: notes_canon,
-        ws_root_canon: Some(ws_root_canon.clone()),
-        ro_paths: vec![ws_root_canon],
+        ws_root_canon: Some(ws_root_canon),
+        ro_paths,
         rw_paths: vec![figures_canon, run_tmp_canon.clone()],
         ro_file_mounts: Vec::new(),
         mask_paths: Vec::new(),
@@ -2965,8 +3189,13 @@ where
         env_profile: RunnerEnvProfile::LabScript,
         env_root: Some(SandboxEnvRoot::Host(run_tmp_canon)),
     };
-    let prepared =
-        prepare_sandboxed_command(&spec, &sb_cfg, SandboxOverride::Default, bin, &full_args)?;
+    let prepared = prepare_sandboxed_command(
+        &spec,
+        &sb_cfg,
+        SandboxOverride::Default,
+        &resolved_bin,
+        &full_args,
+    )?;
     let backend = prepared.backend;
     let sandboxed = backend != SandboxBackend::None;
     let allow_network = prepared.allow_network;
@@ -5448,11 +5677,14 @@ Formalized in Lean.
         .unwrap();
         let prefixes = collect_local_olean_prefixes(&pkg_root, &main_pkg, None);
         assert!(
-            prefixes.iter().all(|p| p.ends_with(".lake/build/lib/lean")),
-            "local olean prefixes must never match `.lake/packages/**`: {prefixes:?}"
+            prefixes
+                .iter()
+                .all(|p| p.ends_with(".lake/build")
+                    && !p.to_string_lossy().contains(".lake/packages")),
+            "local olean prefixes must point to `.lake/build` and never match `.lake/packages/**`: {prefixes:?}"
         );
         assert!(
-            prefixes.contains(&base_pkg.join(".lake/build/lib/lean")),
+            prefixes.contains(&base_pkg.join(".lake/build")),
             "transitive 2-hop workspace path dependency must be included in local olean prefixes: {prefixes:?}"
         );
 
@@ -5749,14 +5981,14 @@ Formalized in Lean.
         }
     }
 
-    #[test]
-    fn ensure_executable_available_distinguishes_bare_and_path_qualified_bins() {
-        let bare = ensure_executable_available("autocrank-nonexistent-runner-xyz", "spawn")
+    #[tokio::test]
+    async fn resolve_runner_executable_handles_bare_relative_symlink_and_sandbox_exec() {
+        let bare = resolve_runner_executable("autocrank-nonexistent-runner-xyz", &[], "spawn")
             .unwrap_err()
             .to_string();
         assert!(bare.contains("was not found on PATH"), "got: {bare}");
 
-        let rel = ensure_executable_available("./autocrank-nonexistent-runner-xyz", "spawn")
+        let rel = resolve_runner_executable("./autocrank-nonexistent-runner-xyz", &[], "spawn")
             .unwrap_err()
             .to_string();
         assert!(!rel.contains("was not found on PATH"), "got: {rel}");
@@ -5764,5 +5996,238 @@ Formalized in Lean.
             rel.contains("does not exist or is not executable"),
             "got: {rel}"
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let thread_dir = ws.join("threads/t1");
+        let checks_dir = thread_dir.join("checks");
+        let venv_bin = ws.join(".venv/bin");
+        std::fs::create_dir_all(&checks_dir).unwrap();
+        std::fs::create_dir_all(&venv_bin).unwrap();
+
+        let thread_runner = checks_dir.join("myrun.sh");
+        std::fs::write(&thread_runner, "#!/bin/sh\necho rel-runner-ok\n").unwrap();
+        let nonexec_runner = checks_dir.join("noexec.sh");
+        std::fs::write(&nonexec_runner, "#!/bin/sh\necho nope\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&thread_runner, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&nonexec_runner, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let sh_path = crate::fsutil::find_executable("sh").unwrap();
+            std::os::unix::fs::symlink(&sh_path, venv_bin.join("sh-venv")).unwrap();
+        }
+
+        // Thread-local relative runner resolves against thread_dir first.
+        let resolved_thread = resolve_runner_executable(
+            "./checks/myrun.sh",
+            &[thread_dir.as_path(), ws.as_path()],
+            "spawn",
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(&resolved_thread), thread_runner);
+
+        // Workspace-root relative venv runner resolves against ws_root and preserves symlink argv[0].
+        #[cfg(unix)]
+        {
+            let resolved_venv = resolve_runner_executable(
+                "./.venv/bin/sh-venv",
+                &[thread_dir.as_path(), ws.as_path()],
+                "spawn",
+            )
+            .unwrap();
+            assert_eq!(PathBuf::from(&resolved_venv), venv_bin.join("sh-venv"));
+
+            // Non-executable file fails closed before spawning.
+            let nonexec_err = resolve_runner_executable(
+                "./checks/noexec.sh",
+                &[thread_dir.as_path(), ws.as_path()],
+                "spawn",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                nonexec_err.contains("does not exist or is not executable"),
+                "got: {nonexec_err}"
+            );
+
+            // Actually execute the resolved relative runner inside the sandbox.
+            let run_tmp = tempfile::tempdir().unwrap();
+            let run_tmp_canon = run_tmp.path().canonicalize().unwrap();
+            let sb_cfg = load_effective_sandbox_config(Some(&ws));
+            let sb_spec = SandboxSpec {
+                surface: SandboxSurface::Checks,
+                network: NetworkPolicy::Deny,
+                chdir: thread_dir.clone(),
+                ws_root_canon: Some(ws.clone()),
+                ro_paths: vec![ws.clone()],
+                rw_paths: vec![run_tmp_canon.clone()],
+                ro_file_mounts: Vec::new(),
+                mask_paths: Vec::new(),
+                work_tmpfs: None,
+                env_profile: RunnerEnvProfile::CheckScript,
+                env_root: Some(SandboxEnvRoot::Host(run_tmp_canon)),
+            };
+            let prepared = prepare_sandboxed_command(
+                &sb_spec,
+                &sb_cfg,
+                SandboxOverride::Default,
+                &resolved_thread,
+                &[],
+            )
+            .unwrap();
+            let RunOutcome::Completed { status, stdout, .. } =
+                run_command_bounded(prepared.command, None, Some(Duration::from_secs(10)), None)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected completed relative runner execution");
+            };
+            assert!(status.success(), "relative runner exited {status:?}");
+            assert_eq!(String::from_utf8_lossy(&stdout).trim(), "rel-runner-ok");
+        }
+    }
+
+    #[test]
+    fn lean_bypass_blocks_save_module_data_and_lake_rw_excludes_packages() {
+        assert!(
+            check_lean_text_for_bypass(
+                "Forge.lean",
+                "import Lean\n#eval Lean.saveModuleData path modName data",
+                true,
+            )
+            .is_some(),
+            "saveModuleData must be blocked"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let pkg = ws.join("formal");
+        std::fs::create_dir_all(pkg.join(".lake/packages/dep/.lake/build/lib/lean")).unwrap();
+
+        // Default lakefile.toml mounts ONLY .lake/build RW (never .lake or .lake/packages).
+        std::fs::write(pkg.join("lakefile.toml"), "name = \"p\"\n").unwrap();
+        let rw = collect_validated_lake_rw_dirs(&ws, &pkg).unwrap();
+        assert_eq!(rw, vec![pkg.join(".lake/build")]);
+        let prefixes = collect_local_olean_prefixes(&ws, &pkg, None);
+        assert_eq!(prefixes, vec![pkg.join(".lake/build")]);
+
+        // Custom buildDir is mounted RW AND included in local_olean_prefixes for kernel replay.
+        std::fs::write(
+            pkg.join("lakefile.toml"),
+            "name = \"p\"\nbuildDir = \".lake/out\"\n",
+        )
+        .unwrap();
+        let rw_custom = collect_validated_lake_rw_dirs(&ws, &pkg).unwrap();
+        assert_eq!(rw_custom, vec![pkg.join(".lake/out")]);
+        let prefixes_custom = collect_local_olean_prefixes(&ws, &pkg, None);
+        assert_eq!(prefixes_custom, vec![pkg.join(".lake/out")]);
+
+        // buildDir outside `.lake/<subdir>` (e.g. `.git`, `.evidence`, `cards`), or overlapping
+        // `.lake`, `.lake/packages`, `.lake/config`, or escaping package root is rejected.
+        for bad_bd in [
+            ".git",
+            ".evidence",
+            "cards",
+            ".lake",
+            ".lake/packages/dep",
+            ".lake/config",
+            "../escape",
+        ] {
+            std::fs::write(
+                pkg.join("lakefile.toml"),
+                format!("name = \"p\"\nbuildDir = \"{bad_bd}\"\n"),
+            )
+            .unwrap();
+            assert!(
+                collect_validated_lake_rw_dirs(&ws, &pkg).is_err(),
+                "buildDir = `{bad_bd}` must be rejected"
+            );
+        }
+
+        // lakefile.lean custom buildDir supports literal `.lake/<subdir>` and rejects unsafe/non-literal values.
+        std::fs::remove_file(pkg.join("lakefile.toml")).unwrap();
+        std::fs::write(
+            pkg.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage p where\n  buildDir := \".lake/custom\"\n",
+        )
+        .unwrap();
+        let rw_lean = collect_validated_lake_rw_dirs(&ws, &pkg).unwrap();
+        assert!(rw_lean.contains(&pkg.join(".lake/custom")));
+        assert!(rw_lean.contains(&pkg.join(".lake/config")));
+        assert_eq!(
+            collect_local_olean_prefixes(&ws, &pkg, None),
+            vec![pkg.join(".lake/custom")]
+        );
+        std::fs::write(
+            pkg.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage p where\n  buildDir := \".git\"\n",
+        )
+        .unwrap();
+        assert!(collect_validated_lake_rw_dirs(&ws, &pkg).is_err());
+        std::fs::write(
+            pkg.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage p where\n  buildDir := someDynamicExpr\n",
+        )
+        .unwrap();
+        assert!(collect_validated_lake_rw_dirs(&ws, &pkg).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_runner_for_workspace_falls_back_to_main_checkout_from_linked_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main_repo = root.join("main");
+        let wt_repo = root.join("wt");
+        std::fs::create_dir_all(main_repo.join(".git/worktrees/wt1")).unwrap();
+        std::fs::create_dir_all(main_repo.join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(main_repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(wt_repo.join("threads/t1")).unwrap();
+
+        std::fs::write(main_repo.join(".git/worktrees/wt1/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_repo.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_repo.join(".git/worktrees/wt1").display()
+            ),
+        )
+        .unwrap();
+
+        let sh_path = crate::fsutil::find_executable("sh").unwrap();
+        std::os::unix::fs::symlink(&sh_path, main_repo.join(".venv/bin/sh-venv")).unwrap();
+        let script = main_repo.join("scripts/myrun.sh");
+        std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wt_td = wt_repo.join("threads/t1");
+        let (venv_bin, venv_extra_ro) = resolve_runner_for_workspace(
+            &wt_repo,
+            Some("t1"),
+            "./.venv/bin/sh-venv",
+            &[wt_td.as_path(), wt_repo.as_path()],
+            "spawn",
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(venv_bin), main_repo.join(".venv/bin/sh-venv"));
+        assert!(
+            venv_extra_ro.is_none(),
+            "symlink venv binary relies on toolchain prefix bind, not file ro-bind"
+        );
+
+        let (script_bin, script_extra_ro) = resolve_runner_for_workspace(
+            &wt_repo,
+            Some("t1"),
+            "./scripts/myrun.sh",
+            &[wt_td.as_path(), wt_repo.as_path()],
+            "spawn",
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(&script_bin), script);
+        assert_eq!(script_extra_ro, Some(script));
     }
 }

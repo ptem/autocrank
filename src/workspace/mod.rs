@@ -11,6 +11,7 @@ pub(crate) use crate::fsutil::{
 pub use crate::fsutil::{
     atomic_write_bytes, find_executable, is_valid_slug, safe_join, slugify, unique_slug_in,
 };
+pub(crate) use crate::git::main_worktree_workspace_root;
 pub use card_doc::*;
 pub use card_edit::*;
 pub use extract::*;
