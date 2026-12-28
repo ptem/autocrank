@@ -1,6 +1,6 @@
 use crate::library::{
     SearchOptions, SearchTier, hydrate_local_pdfs_from_paths, hydrate_remote_sources_filtered,
-    load_library, search_library_with_options,
+    load_library, resolve_local_pdf_blob, search_library_with_options,
 };
 use crate::model::{ExcerptDoc, ExcerptStatus};
 use crate::workspace_ops::{
@@ -252,9 +252,68 @@ pub(crate) struct SourceSearchArgs {
     pub json: bool,
 }
 
+fn count_unindexed_local_pdfs(
+    root: &Path,
+    lib: &crate::library::LibraryData,
+    sources: &[String],
+    has_pdftotext: bool,
+) -> usize {
+    let lib_dir = root.join("library");
+    let mut count = 0usize;
+    for (slug, src) in &lib.index.sources {
+        if !sources.is_empty() && !sources.iter().any(|s| s == slug) {
+            continue;
+        }
+        if src.skip_text_index {
+            continue;
+        }
+        // When `pdftotext` is already installed, do not nag on `scanned_pdf` sources (image-only
+        // scans have no text layer to index); only nag on unindexed `local_pdf`/`unrefereed` blobs.
+        if has_pdftotext && src.provenance == crate::model::SourceProvenance::ScannedPdf {
+            continue;
+        }
+        let has_tex = src
+            .tex_dir
+            .as_ref()
+            .is_some_and(|d| lib_dir.join(d).is_dir());
+        if has_tex || src.transcript.is_some() {
+            continue;
+        }
+        if resolve_local_pdf_blob(root, slug, src).is_err() {
+            continue;
+        }
+        let default_tc = format!("cache/{slug}.pages.txt");
+        let tc_rel = src.text_cache.as_deref().unwrap_or(&default_tc);
+        let cache_dir = lib_dir.join("cache");
+        let has_cache = cache_dir.is_dir()
+            && crate::library::validate_library_subpath(tc_rel, "cache")
+                .and_then(|sub| crate::fsutil::safe_join_strict_child(&cache_dir, &sub))
+                .is_ok_and(|p| p.is_file());
+        if !has_cache {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn print_unindexed_pdf_notice(unindexed_pdfs: usize, has_pdftotext: bool) {
+    if unindexed_pdfs == 0 {
+        return;
+    }
+    if has_pdftotext {
+        println!(
+            "Note: {unindexed_pdfs} local PDF source(s) have no text cache; run `autocrank source fetch --rescan` to index PDF body text."
+        );
+    } else {
+        println!(
+            "Note: {unindexed_pdfs} local PDF source(s) have no text cache (pdftotext not found on PATH); install poppler-utils and run `autocrank source fetch --rescan` to index PDF body text."
+        );
+    }
+}
+
 pub(super) fn run_source_search(root: &Path, args: SourceSearchArgs) -> Result<()> {
+    let lib = load_library(root);
     if !args.sources.is_empty() {
-        let lib = load_library(root);
         for sf in &args.sources {
             if !lib.index.sources.contains_key(sf) {
                 bail!("unknown source `{sf}`");
@@ -273,7 +332,7 @@ pub(super) fn run_source_search(root: &Path, args: SourceSearchArgs) -> Result<(
         root,
         &args.query,
         &SearchOptions {
-            sources: args.sources,
+            sources: args.sources.clone(),
             tier,
             per_source: args.per_source,
             offset: args.offset,
@@ -284,8 +343,15 @@ pub(super) fn run_source_search(root: &Path, args: SourceSearchArgs) -> Result<(
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
+    let has_pdftotext = crate::fsutil::find_executable("pdftotext").is_some();
+    let unindexed_pdfs = if matches!(tier, None | Some(SearchTier::PdfCache | SearchTier::Body)) {
+        count_unindexed_local_pdfs(root, &lib, &args.sources, has_pdftotext)
+    } else {
+        0
+    };
     if report.total_matches == 0 {
         println!("No matches for `{}`.", args.query);
+        print_unindexed_pdf_notice(unindexed_pdfs, has_pdftotext);
         return Ok(());
     }
     for h in &report.hits {
@@ -301,6 +367,7 @@ pub(super) fn run_source_search(root: &Path, args: SourceSearchArgs) -> Result<(
             println!("\n{summary}.");
         }
     }
+    print_unindexed_pdf_notice(unindexed_pdfs, has_pdftotext);
     Ok(())
 }
 
@@ -317,7 +384,7 @@ pub(crate) struct SourceFetchArgs {
     /// Restrict remote hydration: arxiv | url | missing
     #[arg(long)]
     pub only: Option<String>,
-    /// Re-run artifact security scans on already-hydrated local PDFs
+    /// Re-run artifact security scans and build missing local PDF text caches on hydrated PDFs
     #[arg(long)]
     pub rescan: bool,
     /// Emit machine-readable JSON report
@@ -352,6 +419,7 @@ pub(super) async fn run_source_fetch(root: &Path, args: SourceFetchArgs) -> Resu
             serde_json::to_string_pretty(&serde_json::json!({
                 "attached_local": attached_local,
                 "hydrated": rep.hydrated,
+                "indexed_pdfs": rep.indexed_pdfs,
                 "warnings": rep.warnings,
                 "failed_count": rep.failed_count,
                 "missing_local_pdfs": rep.missing_local_pdfs,
@@ -364,6 +432,9 @@ pub(super) async fn run_source_fetch(root: &Path, args: SourceFetchArgs) -> Resu
     }
     for (slug, origin) in &rep.hydrated {
         println!("Fetched `{slug}` ({origin})");
+    }
+    for slug in &rep.indexed_pdfs {
+        println!("Indexed local PDF text cache for `{slug}`");
     }
     for w in &rep.warnings {
         eprintln!("[warn] {w}");

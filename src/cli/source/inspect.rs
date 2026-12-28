@@ -396,7 +396,7 @@ struct ExcerptShowJson {
     audited_by_cards: Vec<String>,
 }
 
-fn read_source_digest(root: &Path, src: &LibrarySource) -> Option<String> {
+fn read_source_digest(root: &Path, slug: &str, src: &LibrarySource) -> Option<String> {
     let lib_dir = root.join("library");
     if let Some(ref tr) = src.transcript {
         let p = lib_dir.join(tr);
@@ -405,12 +405,16 @@ fn read_source_digest(root: &Path, src: &LibrarySource) -> Option<String> {
             return Some(trimmed);
         }
     }
-    if let Some(ref tc) = src.text_cache {
-        let p = lib_dir.join(tc);
-        if let Ok(text) = fs::read_to_string(p) {
-            let trimmed: String = text.chars().take(1200).collect();
-            return Some(trimmed);
-        }
+    let default_tc = format!("cache/{slug}.pages.txt");
+    let tc = src.text_cache.as_deref().unwrap_or(&default_tc);
+    let cache_dir = lib_dir.join("cache");
+    if cache_dir.is_dir()
+        && let Ok(tc_sub) = crate::library::validate_library_subpath(tc, "cache")
+        && let Ok(p) = crate::fsutil::safe_join_strict_child(&cache_dir, &tc_sub)
+        && let Ok(text) = fs::read_to_string(p)
+    {
+        let trimmed: String = text.chars().take(1200).collect();
+        return Some(trimmed);
     }
     None
 }
@@ -551,7 +555,7 @@ pub(super) fn run_source_show(root: &Path, args: SourceShowArgs) -> Result<()> {
         None
     };
     let digest = if args.digest {
-        read_source_digest(root, src)
+        read_source_digest(root, source_id, src)
     } else {
         None
     };

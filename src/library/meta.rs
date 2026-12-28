@@ -40,6 +40,7 @@ pub fn parse_citation_meta_fallback(sid: &str, citation: &str) -> ParsedSourceMe
         pdf_blob: None,
         tex_dir: None,
         text_cache: None,
+        skip_text_index: false,
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),

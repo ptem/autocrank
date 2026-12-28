@@ -163,6 +163,10 @@ pub struct LibrarySource {
     /// Relative path inside `library/` (e.g. `cache/2412.04241.pages.txt`), git-ignored.
     #[serde(default)]
     pub text_cache: Option<String>,
+    /// True when the user explicitly passed `--scanned` to suppress `pdftotext` extraction
+    /// (for scans or handwritten PDFs with noisy OCR layers). Excluded from Merkle hashes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_text_index: bool,
     /// Optional git-tracked transcript inside `library/` (e.g. `transcripts/lec1.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,

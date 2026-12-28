@@ -425,11 +425,16 @@ pub async fn scan_source_artifacts(
         }
     }
 
-    scan_non_pdf_artifacts(&lib_dir, src, &mut out);
+    scan_non_pdf_artifacts(&lib_dir, slug, src, &mut out);
     out.into_flags()
 }
 
-fn scan_non_pdf_artifacts(lib_dir: &Path, src: &LibrarySource, out: &mut ScanCollector) {
+fn scan_non_pdf_artifacts(
+    lib_dir: &Path,
+    slug: &str,
+    src: &LibrarySource,
+    out: &mut ScanCollector,
+) {
     // Unpacked arXiv `.tex` files (lexicographically sorted, strictly confined under library).
     if let Some(ref td_rel) = src.tex_dir
         && let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(td_rel)
@@ -439,9 +444,10 @@ fn scan_non_pdf_artifacts(lib_dir: &Path, src: &LibrarySource, out: &mut ScanCol
         scan_tex_dir_artifacts(&td_abs, out);
     }
 
-    // Local page-indexed text cache (strictly confined under library/cache).
-    if let Some(ref tc_rel) = src.text_cache
-        && let Ok(tc_sub) = validate_library_subpath(tc_rel, "cache")
+    // Local page-indexed text cache (auto-discovered under library/cache even when not recorded in index.toml).
+    let default_tc = format!("cache/{slug}.pages.txt");
+    let tc_rel = src.text_cache.as_deref().unwrap_or(&default_tc);
+    if let Ok(tc_sub) = validate_library_subpath(tc_rel, "cache")
         && let Ok(tc_abs) = safe_join_strict_child(&lib_dir.join("cache"), &tc_sub)
         && let Some(raw) = read_bounded_file(&tc_abs, MAX_TEXT_CACHE_SCAN_BYTES)
     {
@@ -486,7 +492,7 @@ pub(super) fn scan_source_artifacts_sync_preserving_pdf(
             scan_pdf_raw_bytes(&bytes, &mut out);
         }
     }
-    scan_non_pdf_artifacts(&lib_dir, src, &mut out);
+    scan_non_pdf_artifacts(&lib_dir, slug, src, &mut out);
     out.into_flags()
 }
 

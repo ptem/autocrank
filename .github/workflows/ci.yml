@@ -140,6 +140,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install poppler-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Run unit and E2E tests (under symlinked temp root)
         shell: bash
         run: |
@@ -166,6 +168,8 @@ jobs:
         with:
           shared-key: ci-visual-bin
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install poppler-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Build binary
         run: cargo build --locked
       - name: Test install.sh against local mock archive
@@ -203,6 +207,8 @@ jobs:
         with:
           shared-key: ci-visual-bin
           save-if: "false"
+      - name: Install poppler-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Build binary
         run: cargo build --locked
       - name: Run headless Chromium interactive QA

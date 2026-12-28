@@ -797,8 +797,47 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         "hash-matched hydration without pdftotext must keep library/index.toml verbatim"
     );
 
-    // 2. Attaching a PDF to an `external_ref` without `--scanned` when `pdftotext` is absent
-    //    must fail closed BEFORE touching `library/blobs/<id>.pdf`.
+    // 2. Adding and attaching PDFs without `pdftotext` must succeed with a clear warning, store
+    //    conservatively as `scanned_pdf`, and surface an unindexed-PDF note during `source search`.
+    let pdf_b = pdf_dir.path().join("paper-b.pdf");
+    let pdf_b_bytes = {
+        let stream = b"BT /F1 12 Tf 72 720 Td (Theorem 9. Spectral Expansion on Cayley Graphs.) Tj 0 -16 Td (Let G be a finite group with symmetric generating set S of degree d.) Tj 0 -16 Td (Then every non-trivial eigenvalue of the normalized adjacency operator is bounded away from 1.) Tj 0 -16 Td (This extra sentence ensures pdftotext extracts well over the born-digital character threshold.) Tj ET\n";
+        let objs: Vec<Vec<u8>> = vec![
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n".to_vec(),
+            [
+                format!("4 0 obj << /Length {} >> stream\n", stream.len()).into_bytes(),
+                stream.to_vec(),
+                b"endstream endobj\n".to_vec(),
+            ]
+            .concat(),
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".to_vec(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for obj in &objs {
+            offsets.push(out.len());
+            out.extend_from_slice(obj);
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    };
+    fs::write(&pdf_b, &pdf_b_bytes).unwrap();
+
     assert!(
         run_ac(
             root,
@@ -816,27 +855,151 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         .status
         .success()
     );
-    let sentinel_blob = b"%PDF-1.4\n% existing blob sentinel\n%%EOF\n";
-    fs::create_dir_all(root.join("library/blobs")).unwrap();
-    fs::write(root.join("library/blobs/ext-book.pdf"), sentinel_blob).unwrap();
 
-    let attach_fail = ac_cmd(root)
+    let attach_ok = ac_cmd(root)
         .env("PATH", "")
-        .args(["source", "attach", "ext-book", pdf_a.to_str().unwrap()])
+        .args(["source", "attach", "ext-book", pdf_b.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
-        !attach_fail.status.success(),
-        "attach on external_ref without pdftotext or --scanned must fail"
+        attach_ok.status.success(),
+        "attach on external_ref without pdftotext must succeed with warning:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&attach_ok.stdout),
+        String::from_utf8_lossy(&attach_ok.stderr)
     );
-    let stderr = String::from_utf8_lossy(&attach_fail.stderr);
+    let stderr = String::from_utf8_lossy(&attach_ok.stderr);
     assert!(
-        stderr.contains("pdftotext is required"),
-        "expected missing-pdftotext error, got:\n{stderr}"
+        stderr.contains("pdftotext not found"),
+        "expected missing-pdftotext warning, got:\n{stderr}"
     );
-    assert_eq!(
-        fs::read(root.join("library/blobs/ext-book.pdf")).unwrap(),
-        sentinel_blob,
-        "failed attach must not delete or overwrite an existing blob"
+    let idx_after_attach = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    assert!(
+        idx_after_attach.contains("provenance = \"scanned_pdf\""),
+        "unprobed attach without pdftotext must store conservatively as scanned_pdf:\n{idx_after_attach}"
     );
+    assert!(
+        !root.join("library/cache/ext-book.pages.txt").exists(),
+        "no text cache should exist when pdftotext was absent"
+    );
+
+    // Searching body text without pdftotext on PATH surfaces the one-line unindexed PDF notice.
+    let search_unindexed = ac_cmd(root)
+        .env("PATH", "")
+        .args(["source", "search", "Cayley", "--source", "ext-book"])
+        .output()
+        .unwrap();
+    assert!(search_unindexed.status.success());
+    let search_out = String::from_utf8_lossy(&search_unindexed.stdout);
+    assert!(
+        search_out.contains("have no text cache") && search_out.contains("source fetch --rescan"),
+        "expected unindexed PDF notice in source search output without pdftotext, got:\n{search_out}"
+    );
+
+    // 3. Explicitly `--scanned` PDFs must NEVER regenerate an OCR text cache on `--rescan` and
+    //    must NOT trigger the unindexed PDF notice in `source search`.
+    let pdf_scan = pdf_dir.path().join("noisy-ocr-scan.pdf");
+    let mut pdf_scan_bytes = pdf_b_bytes.clone();
+    pdf_scan_bytes.extend_from_slice(b"% distinct sha for --scanned test\n");
+    fs::write(&pdf_scan, &pdf_scan_bytes).unwrap();
+    let add_scan = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            pdf_scan.to_str().unwrap(),
+            "--id",
+            "explicit-scan",
+            "--scanned",
+            "--citation",
+            "Noisy OCR Scan",
+        ],
+    );
+    assert!(
+        add_scan.status.success(),
+        "source add --scanned failed:\n{}",
+        String::from_utf8_lossy(&add_scan.stderr)
+    );
+    let search_scan = ac_cmd(root)
+        .env("PATH", "")
+        .args(["source", "search", "Cayley", "--source", "explicit-scan"])
+        .output()
+        .unwrap();
+    assert!(search_scan.status.success());
+    assert!(
+        !String::from_utf8_lossy(&search_scan.stdout).contains("have no text cache"),
+        "explicit --scanned source must not trigger unindexed PDF notice"
+    );
+
+    // 4. When `pdftotext` IS on PATH:
+    //    - `source fetch --rescan` builds the local text cache for `ext-book` without mutating
+    //      tracked `library/index.toml`, while leaving `explicit-scan` unindexed.
+    //    - `source edit --rename` relocates the unrecorded `library/cache/<slug>.pages.txt`, and
+    //      `source remove` deletes it so a new source reusing the old slug cannot inherit it.
+    if std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok()
+    {
+        let idx_before_rescan = fs::read_to_string(root.join("library/index.toml")).unwrap();
+        let rescan_out = run_ac(root, &["source", "fetch", "--rescan"]);
+        assert!(
+            rescan_out.status.success(),
+            "source fetch --rescan failed:\n{}",
+            String::from_utf8_lossy(&rescan_out.stderr)
+        );
+        assert!(
+            root.join("library/cache/ext-book.pages.txt").is_file(),
+            "source fetch --rescan must populate git-ignored local text cache"
+        );
+        assert!(
+            !root.join("library/cache/explicit-scan.pages.txt").exists(),
+            "source fetch --rescan must NOT resurrect OCR text cache on explicit --scanned source"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("library/index.toml")).unwrap(),
+            idx_before_rescan,
+            "source fetch --rescan must not dirty tracked library/index.toml when indexing cache"
+        );
+        let search_indexed = run_ac(
+            root,
+            &["source", "search", "Cayley", "--source", "ext-book"],
+        );
+        assert!(search_indexed.status.success());
+        let search_indexed_out = String::from_utf8_lossy(&search_indexed.stdout);
+        assert!(
+            search_indexed_out.contains("[pdf-cache] ext-book"),
+            "expected pdf-cache hit after --rescan, got:\n{search_indexed_out}"
+        );
+        assert!(
+            !search_indexed_out.contains("have no text cache"),
+            "unindexed notice should disappear once local cache exists:\n{search_indexed_out}"
+        );
+
+        // Rename relocates the decoupled cache file cleanly; remove deletes it cleanly.
+        assert!(
+            run_ac(
+                root,
+                &["source", "edit", "ext-book", "--rename", "ext-renamed"]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            !root.join("library/cache/ext-book.pages.txt").exists(),
+            "old unrecorded text cache must be moved on rename"
+        );
+        assert!(
+            root.join("library/cache/ext-renamed.pages.txt").is_file(),
+            "renamed source must keep its local text cache"
+        );
+        assert!(
+            run_ac(root, &["source", "remove", "ext-renamed", "--force"])
+                .status
+                .success()
+        );
+        assert!(
+            !root.join("library/cache/ext-renamed.pages.txt").exists(),
+            "removing a source must delete its unrecorded local text cache"
+        );
+    }
 }

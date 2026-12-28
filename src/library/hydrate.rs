@@ -67,13 +67,7 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
     }
     if has_pdf && !has_tex {
-        let _ = sync_pdf_text_cache(
-            &lib_dir,
-            slug,
-            &pdf_path,
-            src.provenance == SourceProvenance::ScannedPdf,
-        )
-        .await;
+        let _ = sync_pdf_text_cache(&lib_dir, slug, &pdf_path, src.skip_text_index).await;
     }
     let flags = scan_source_artifacts(root, slug, src, None).await;
     for f in flags {
@@ -132,13 +126,7 @@ pub async fn hydrate_url_pdf(
     }
 
     atomic_write_bytes(&dest, &bytes)?;
-    let _ = sync_pdf_text_cache(
-        &lib_dir,
-        slug,
-        &dest,
-        src.provenance == SourceProvenance::ScannedPdf,
-    )
-    .await;
+    let _ = sync_pdf_text_cache(&lib_dir, slug, &dest, src.skip_text_index).await;
 
     let flags = scan_source_artifacts(root, slug, src, Some(&bytes)).await;
     for f in flags {
@@ -174,11 +162,10 @@ pub async fn hydrate_local_pdfs_from_paths(
             continue;
         }
         if let Some(ref want_sha) = src.sha256 {
-            let keep_scanned = src.provenance == SourceProvenance::ScannedPdf;
             wanted
                 .entry(want_sha.clone())
                 .or_default()
-                .push((slug.clone(), keep_scanned));
+                .push((slug.clone(), src.skip_text_index));
         }
     }
     if wanted.is_empty() {
@@ -196,8 +183,8 @@ pub async fn hydrate_local_pdfs_from_paths(
         };
         let sha = sha256_bytes(&bytes);
         if let Some(targets) = wanted.remove(&sha) {
-            for (slug, keep_scanned) in targets {
-                matched.insert(slug, (p.clone(), keep_scanned));
+            for (slug, skip_index) in targets {
+                matched.insert(slug, (p.clone(), skip_index));
             }
             if wanted.is_empty() {
                 break;
@@ -206,8 +193,11 @@ pub async fn hydrate_local_pdfs_from_paths(
     }
 
     let mut hydrated = Vec::new();
-    for (slug, (found_path, keep_scanned)) in matched {
-        attach_local_pdf(root, &slug, &found_path, use_symlink, false, keep_scanned).await?;
+    for (slug, (found_path, skip_index)) in matched {
+        // `attach_local_pdf` preserves tracked provenance verbatim on hash-matched hydration while
+        // still populating the git-ignored local `library/cache/<slug>.pages.txt` unless `--scanned`
+        // (`skip_text_index`) was explicitly requested.
+        attach_local_pdf(root, &slug, &found_path, use_symlink, false, skip_index).await?;
         hydrated.push((slug, found_path));
     }
     Ok(hydrated)
@@ -225,6 +215,8 @@ pub struct HydrateRemoteReport {
     pub failed_count: usize,
     /// `(slug, citation, sha256)` for sources that require a local PDF with no remote origin.
     pub missing_local_pdfs: Vec<(String, String, Option<String>)>,
+    /// Slugs whose git-ignored local `library/cache/<slug>.pages.txt` was freshly built during `--rescan`.
+    pub indexed_pdfs: Vec<String>,
 }
 
 /// Fetch any missing remote arXiv / URL PDF blobs (or missing arXiv `tex_dir` caches) across
@@ -437,6 +429,9 @@ pub async fn hydrate_remote_sources_filtered(
     rescan: bool,
 ) -> HydrateRemoteReport {
     let lib = load_library(root);
+    let lib_dir = root.join("library");
+    let has_pdftotext = rescan && crate::fsutil::find_executable("pdftotext").is_some();
+    let mut warned_missing_pdftotext = false;
     let mut rep = HydrateRemoteReport::default();
     for (slug, src) in &lib.index.sources {
         if !slugs.is_empty() && !slugs.iter().any(|s| s == slug) {
@@ -490,33 +485,89 @@ pub async fn hydrate_remote_sources_filtered(
             }
         }
         if rescan {
-            let detected = scan_source_artifacts(root, slug, src, None).await;
-            // Additive-only union: never wipe committed `scan_flags` when local artifacts or
-            // `pdftohtml` are absent (clearing scan flags is human-only via `source edit --clear-flags`).
-            let mut merged = src.scan_flags.clone();
-            for flag in detected {
-                if !merged.contains(&flag) {
-                    merged.push(flag);
-                }
-            }
-            if merged != src.scan_flags
-                && let Err(e) = super::mutate_library_index(root, |idx| {
-                    if let Some(saved) = idx.sources.get_mut(slug) {
-                        for flag in &merged {
-                            if !saved.scan_flags.contains(flag) {
-                                saved.scan_flags.push(flag.clone());
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-            {
-                rep.warnings
-                    .push(format!("could not save scan flags for `{slug}`: {e}"));
-            }
+            rescan_hydrated_source(
+                root,
+                &lib_dir,
+                slug,
+                src,
+                has_pdftotext,
+                &mut warned_missing_pdftotext,
+                &mut rep,
+            )
+            .await;
         }
     }
     rep
+}
+
+async fn rescan_hydrated_source(
+    root: &Path,
+    lib_dir: &Path,
+    slug: &str,
+    src: &LibrarySource,
+    has_pdftotext: bool,
+    warned_missing_pdftotext: &mut bool,
+    rep: &mut HydrateRemoteReport,
+) {
+    let has_tex = src
+        .tex_dir
+        .as_ref()
+        .is_some_and(|d| lib_dir.join(d).is_dir());
+    let default_tc = format!("cache/{slug}.pages.txt");
+    let tc_rel = src.text_cache.as_deref().unwrap_or(&default_tc);
+    let cache_dir = lib_dir.join("cache");
+    let cache_missing = if !cache_dir.exists() {
+        validate_library_subpath(tc_rel, "cache").is_ok()
+    } else {
+        validate_library_subpath(tc_rel, "cache")
+            .and_then(|sub| crate::fsutil::safe_join_strict_child(&cache_dir, &sub))
+            .map(|p| !p.is_file())
+            .unwrap_or(false)
+    };
+    if !has_tex
+        && !src.skip_text_index
+        && cache_missing
+        && let Ok(pdf_path) = resolve_local_pdf_blob(root, slug, src)
+    {
+        if has_pdftotext {
+            if sync_pdf_text_cache(lib_dir, slug, &pdf_path, false)
+                .await
+                .is_some()
+            {
+                rep.indexed_pdfs.push(slug.to_string());
+            }
+        } else if !*warned_missing_pdftotext {
+            rep.warnings.push(
+                "pdftotext not found on PATH; skipped local PDF text indexing (install poppler-utils or enter nix develop)".to_string(),
+            );
+            *warned_missing_pdftotext = true;
+        }
+    }
+
+    let detected = scan_source_artifacts(root, slug, src, None).await;
+    // Additive-only union: never wipe committed `scan_flags` when local artifacts or
+    // `pdftohtml` are absent (clearing scan flags is human-only via `source edit --clear-flags`).
+    let mut merged = src.scan_flags.clone();
+    for flag in detected {
+        if !merged.contains(&flag) {
+            merged.push(flag);
+        }
+    }
+    if merged != src.scan_flags
+        && let Err(e) = super::mutate_library_index(root, |idx| {
+            if let Some(saved) = idx.sources.get_mut(slug) {
+                for flag in &merged {
+                    if !saved.scan_flags.contains(flag) {
+                        saved.scan_flags.push(flag.clone());
+                    }
+                }
+            }
+            Ok(())
+        })
+    {
+        rep.warnings
+            .push(format!("could not save scan flags for `{slug}`: {e}"));
+    }
 }
 
 /// Cached probe for `pdftoppm` on `PATH` so the UI knows whether server-rendered page PNGs are available.

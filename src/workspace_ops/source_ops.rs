@@ -368,6 +368,15 @@ fn relocate_source_artifact_files(
             fs::rename(&old_p, &new_p)?;
         }
         src.text_cache = Some(format!("cache/{new_id}.pages.txt"));
+    } else if src.text_cache.is_none()
+        && let Ok(old_p) =
+            safe_join_strict_child_anchored(root, "library/cache", &format!("{old_id}.pages.txt"))
+        && let Ok(new_p) =
+            safe_join_strict_child_anchored(root, "library/cache", &format!("{new_id}.pages.txt"))
+        && fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && new_p.symlink_metadata().is_err()
+    {
+        let _ = fs::rename(&old_p, &new_p);
     }
     if src.transcript.as_deref() == Some(&format!("transcripts/{old_id}.md")) {
         let old_p =
@@ -429,6 +438,14 @@ fn cleanup_redundant_source_files(
         && keep_dst.and_then(|d| d.text_cache.as_deref()) != Some(tc_rel.as_str())
         && let Ok(sub) = validate_library_subpath(tc_rel, "cache")
         && let Ok(p) = safe_join_strict_child_anchored(root, "library/cache", &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let _ = fs::remove_file(&p);
+    }
+    let default_tc = format!("cache/{src_id}.pages.txt");
+    if keep_dst.and_then(|d| d.text_cache.as_deref()) != Some(default_tc.as_str())
+        && let Ok(p) =
+            safe_join_strict_child_anchored(root, "library/cache", &format!("{src_id}.pages.txt"))
         && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     {
         let _ = fs::remove_file(&p);
@@ -628,6 +645,9 @@ fn apply_merged_source_fields(
     }
     if dst.pdf_blob.is_none() {
         dst.pdf_blob = inherited.pdf_blob.clone();
+        if inherited.skip_text_index {
+            dst.skip_text_index = true;
+        }
     }
     if dst.tex_dir.is_none() {
         dst.tex_dir = inherited.tex_dir.clone();
@@ -731,6 +751,7 @@ pub fn merge_sources(
             .is_none()
             .then(|| src_entry.text_cache.clone())
             .flatten(),
+        skip_text_index: dst_entry.pdf_blob.is_none() && src_entry.skip_text_index,
         transcript: dst_missing_transcript
             .then(|| src_entry.transcript.clone())
             .flatten(),
