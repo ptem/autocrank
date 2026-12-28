@@ -737,8 +737,14 @@ fn render_thread_overview_context(
         };
         let flags = if st.taints.is_empty() {
             String::new()
-        } else {
+        } else if st.taints.len() <= 6 {
             format!(" | FLAGS: {}", st.taints.join("; "))
+        } else {
+            format!(
+                " | FLAGS: {} (+{} more)",
+                st.taints[..6].join("; "),
+                st.taints.len() - 6
+            )
         };
         out.push_str(&format!(
             "- {kind_tag}`{id}` [{} | {}] {}{lock_tag}{flags}\n",

@@ -1984,6 +1984,11 @@ fn propagate_upstream_taints(
             });
             continue;
         }
+        let dep_is_pending = !up_clean_role
+            && matches!(
+                up.state,
+                EpistemicState::Untested | EpistemicState::NeedsReferee | EpistemicState::Stale
+            );
         if claim.frontmatter.lifecycle == Lifecycle::Active
             && let Some(dep_doc) = ctx.ws.card(dep_t, dep_c)
             && dep_doc.frontmatter.lifecycle != Lifecycle::Active
@@ -1997,10 +2002,7 @@ fn propagate_upstream_taints(
                 excerpt_ref: None,
             });
         } else if !up_clean_role {
-            let kind = if matches!(
-                up.state,
-                EpistemicState::Untested | EpistemicState::NeedsReferee | EpistemicState::Stale
-            ) {
+            let kind = if dep_is_pending {
                 TaintKind::UpstreamPending
             } else {
                 TaintKind::UpstreamStatus
@@ -2023,7 +2025,25 @@ fn propagate_upstream_taints(
                 excerpt_ref: None,
             });
         }
+        const MAX_INHERITED_UPSTREAM_PENDING: usize = 5;
+        let mut inherited_pending_count = 0usize;
+        let mut has_further_pending = false;
         for ut in &up.taint_entries {
+            if ut.kind == TaintKind::UpstreamPending {
+                // Avoid quadratic O(N^2) transitive `UpstreamPending` expansion on deep chains of
+                // untested/unrefereed cards: if the direct dependency itself is already pending,
+                // summarize deeper pending ancestors into a single marker; through clean wrappers
+                // (Definition/Example/RefereedPass), forward up to MAX_INHERITED_UPSTREAM_PENDING
+                // nearest pending ancestors and summarize any overflow.
+                if dep_is_pending
+                    || ut.message == "upstream (further ancestors pending)"
+                    || inherited_pending_count >= MAX_INHERITED_UPSTREAM_PENDING
+                {
+                    has_further_pending = true;
+                    continue;
+                }
+                inherited_pending_count += 1;
+            }
             let msg_cow: std::borrow::Cow<'_, str> = if dep_t != key.thread
                 && matches!(
                     ut.kind,
@@ -2051,6 +2071,16 @@ fn propagate_upstream_taints(
                 direct: false,
                 origin: ut.origin.clone().or_else(|| Some(dk.to_string())),
                 excerpt_ref: ut.excerpt_ref.clone(),
+            });
+        }
+        if has_further_pending {
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::UpstreamPending,
+                message: "upstream (further ancestors pending)".to_string(),
+                direct: false,
+                origin: Some(dk.to_string()),
+                excerpt_ref: None,
             });
         }
     }
@@ -6065,5 +6095,73 @@ future_card = "c-extra"
         let glyph = crate::graph::card_status_glyph(st_dead);
         assert_eq!(glyph.tone, "err");
         assert_eq!(glyph.header_code, "ERR");
+    }
+
+    #[test]
+    fn transitive_upstream_pending_taints_stay_linear_on_deep_chains() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "chain-taint", "t1", VerificationMode::Informal).unwrap();
+        for i in 0..120 {
+            let deps = if i == 0 {
+                String::new()
+            } else {
+                format!("\"c{}\"", i - 1)
+            };
+            fs::write(
+                root.join(format!("threads/t1/cards/c{i}.md")),
+                format!(
+                    "+++\ntitle = \"Claim {i}\"\nkind = \"claim\"\ndeps = [{deps}]\n+++\n\n## Statement\nS{i}.\n"
+                ),
+            )
+            .unwrap();
+        }
+        // Also verify a clean Definition wrapper still forwards its nearest pending dep.
+        fs::write(
+            root.join("threads/t1/cards/def-wrap.md"),
+            "+++\ntitle = \"Wrap\"\nkind = \"definition\"\ndeps = [\"c0\"]\n+++\n\n## Definition\nD.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/after-wrap.md"),
+            "+++\ntitle = \"After Wrap\"\nkind = \"claim\"\ndeps = [\"def-wrap\"]\n+++\n\n## Statement\nS.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ev = evaluate_workspace(&ws);
+        let st_last = ev.card("t1", "c119").unwrap();
+        assert!(
+            st_last.taint_entries.len() <= 2,
+            "deep chain tail must stay O(1) UpstreamPending entries, got {:?}",
+            st_last.taints
+        );
+        assert!(
+            st_last.taints.iter().any(|t| t.contains("c118")),
+            "direct pending dep must be preserved: {:?}",
+            st_last.taints
+        );
+        assert!(
+            st_last
+                .taints
+                .iter()
+                .any(|t| t == "upstream (further ancestors pending)"),
+            "deeper pending ancestors must be summarized: {:?}",
+            st_last.taints
+        );
+        assert!(
+            st_last
+                .taint_entries
+                .iter()
+                .all(TaintEntry::is_upstream_pending_only),
+            "summary taint must preserve UpstreamPending kind"
+        );
+
+        let st_after_wrap = ev.card("t1", "after-wrap").unwrap();
+        assert!(
+            st_after_wrap.taints.iter().any(|t| t.contains("c0")),
+            "clean Definition wrapper must still surface nearest pending dep c0: {:?}",
+            st_after_wrap.taints
+        );
     }
 }

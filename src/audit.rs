@@ -211,6 +211,12 @@ pub struct StatementRevisionItem {
     pub transitions: Vec<String>,
 }
 
+pub const DEFAULT_AUDIT_AFFECTED_CAP: usize = 50;
+
+fn is_false_flag(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExcerptAuditRow {
     pub source_id: String,
@@ -220,6 +226,8 @@ pub struct ExcerptAuditRow {
     pub provenance_tag: String,
     pub dependent_count: usize,
     pub affected_cards: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub affected_cards_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +237,8 @@ pub struct BareSourceAuditRow {
     pub citation: String,
     pub dependent_count: usize,
     pub affected_cards: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub affected_cards_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1553,6 +1563,7 @@ fn collect_source_dependents(
     ws: &Workspace,
     in_scope_active: &BTreeSet<CardKey>,
     prereq_cards: &BTreeSet<CardKey>,
+    affected_cap: Option<usize>,
 ) -> (Vec<ExcerptAuditRow>, Vec<BareSourceAuditRow>) {
     let rev_adj = build_reverse_adjacency(ws);
     let mut excerpt_seeds: BTreeMap<(String, String), BTreeSet<CardKey>> = BTreeMap::new();
@@ -1605,13 +1616,18 @@ fn collect_source_dependents(
     for ((sid, slug), seeds) in excerpt_seeds {
         let mut affected = collect_dependent_cards(&rev_adj, seeds.iter().cloned());
         affected.extend(seeds);
-        let in_scope_affected: Vec<String> = affected
+        let mut in_scope_affected: Vec<String> = affected
             .into_iter()
             .filter(|k| in_scope_active.contains(k))
             .map(|k| k.to_string())
             .collect();
         if in_scope_affected.is_empty() {
             continue;
+        }
+        let dependent_count = in_scope_affected.len();
+        let affected_cards_truncated = affected_cap.is_some_and(|cap| dependent_count > cap);
+        if let Some(cap) = affected_cap {
+            in_scope_affected.truncate(cap);
         }
         let (title, status, provenance_tag) = describe_excerpt_audit_status(ws, &sid, &slug);
         excerpts.push(ExcerptAuditRow {
@@ -1620,8 +1636,9 @@ fn collect_source_dependents(
             title,
             status,
             provenance_tag,
-            dependent_count: in_scope_affected.len(),
+            dependent_count,
             affected_cards: in_scope_affected,
+            affected_cards_truncated,
         });
     }
     let excerpt_rank = |status: &str| -> u8 {
@@ -1648,7 +1665,7 @@ fn collect_source_dependents(
     for (sid, (provenance, citation, seeds)) in bare_source_seeds {
         let mut affected = collect_dependent_cards(&rev_adj, seeds.iter().cloned());
         affected.extend(seeds);
-        let in_scope_affected: Vec<String> = affected
+        let mut in_scope_affected: Vec<String> = affected
             .into_iter()
             .filter(|k| in_scope_active.contains(k))
             .map(|k| k.to_string())
@@ -1656,12 +1673,18 @@ fn collect_source_dependents(
         if in_scope_affected.is_empty() {
             continue;
         }
+        let dependent_count = in_scope_affected.len();
+        let affected_cards_truncated = affected_cap.is_some_and(|cap| dependent_count > cap);
+        if let Some(cap) = affected_cap {
+            in_scope_affected.truncate(cap);
+        }
         bare_sources.push(BareSourceAuditRow {
             source_id: sid,
             provenance,
             citation,
-            dependent_count: in_scope_affected.len(),
+            dependent_count,
             affected_cards: in_scope_affected,
+            affected_cards_truncated,
         });
     }
     bare_sources.sort_by(|a, b| {
@@ -1735,13 +1758,30 @@ impl CachedAuditBundle {
 
 /// Build the complete deterministic hand-off audit report for either the whole workspace or a
 /// single validated thread slug.
+#[cfg(test)]
 pub fn build_audit_report(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
     drivers: &DriversFile,
     thread_filter: Option<&str>,
 ) -> Result<AuditReport> {
-    let bundle = build_audit_bundle(ws, eval, drivers, thread_filter)?;
+    build_audit_report_with_affected_cap(
+        ws,
+        eval,
+        drivers,
+        thread_filter,
+        Some(DEFAULT_AUDIT_AFFECTED_CAP),
+    )
+}
+
+pub fn build_audit_report_with_affected_cap(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    thread_filter: Option<&str>,
+    affected_cap: Option<usize>,
+) -> Result<AuditReport> {
+    let bundle = build_audit_bundle_with_cap(ws, eval, drivers, thread_filter, affected_cap)?;
     Ok(std::sync::Arc::unwrap_or_clone(bundle.report))
 }
 
@@ -1750,6 +1790,22 @@ pub(crate) fn build_audit_bundle(
     eval: &WorkspaceEvaluation,
     drivers: &DriversFile,
     thread_filter: Option<&str>,
+) -> Result<CachedAuditBundle> {
+    build_audit_bundle_with_cap(
+        ws,
+        eval,
+        drivers,
+        thread_filter,
+        Some(DEFAULT_AUDIT_AFFECTED_CAP),
+    )
+}
+
+fn build_audit_bundle_with_cap(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    thread_filter: Option<&str>,
+    affected_cap: Option<usize>,
 ) -> Result<CachedAuditBundle> {
     if let Some(tf) = thread_filter
         && !ws.threads.contains_key(tf)
@@ -1824,7 +1880,8 @@ pub(crate) fn build_audit_bundle(
     } = collect_claim_audit_summaries(ws, eval, drivers, &in_scope_active);
 
     // 5. Transitive excerpt & bare-source dependent counts.
-    let (excerpts, bare_sources) = collect_source_dependents(ws, &in_scope_active, &prereq_cards);
+    let (excerpts, bare_sources) =
+        collect_source_dependents(ws, &in_scope_active, &prereq_cards, affected_cap);
 
     let strict_failed = !integrity_errors.is_empty() || !open_blockers.is_empty();
 
@@ -1995,7 +2052,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                     .take(5)
                     .map(|c| format!("`{c}`"))
                     .collect();
-                let extra = ex.affected_cards.len().saturating_sub(cards_preview.len());
+                let extra = ex.dependent_count.saturating_sub(cards_preview.len());
                 let suffix = if extra > 0 {
                     format!(" (+{extra})")
                 } else {
@@ -2016,13 +2073,25 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         if !report.bare_sources.is_empty() {
             out.push_str("\n### Unpinned bare sources\n");
             for bs in &report.bare_sources {
+                let preview: Vec<&str> = bs
+                    .affected_cards
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect();
+                let extra = bs.dependent_count.saturating_sub(preview.len());
+                let suffix = if extra > 0 {
+                    format!(" (+{extra})")
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "- `{}` [{}] ({}): affects {} card(s): `{}`\n",
+                    "- `{}` [{}] ({}): affects {} card(s): `{}`{suffix}\n",
                     bs.source_id,
                     bs.provenance,
                     bs.citation,
                     bs.dependent_count,
-                    bs.affected_cards.join("`, `")
+                    preview.join("`, `")
                 ));
             }
         }
@@ -3271,5 +3340,61 @@ mod tests {
             rep1.math_merkle_root, rep2.math_merkle_root,
             "changing CheckSpec.module must change math_merkle_root"
         );
+    }
+
+    #[test]
+    fn audit_affected_cards_respects_default_cap_and_all_affected_override() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "aud-cap", "t1", VerificationMode::Informal).unwrap();
+        fs::create_dir_all(root.join("library/excerpts/s1")).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.s1]\ncitation = \"S1\"\nprovenance = \"external_ref\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/s1/thm.md"),
+            "+++\ntitle = \"Thm\"\nlocator = \"Thm 1\"\nstatus = \"draft\"\n+++\n\nStatement.\n",
+        )
+        .unwrap();
+        for i in 0..60 {
+            let deps = if i == 0 {
+                String::new()
+            } else {
+                format!("\"c{}\"", i - 1)
+            };
+            let srcs = if i == 0 { "\"s1#thm\"" } else { "" };
+            fs::write(
+                root.join(format!("threads/t1/cards/c{i}.md")),
+                format!(
+                    "+++\ntitle = \"Claim {i}\"\nkind = \"claim\"\ndeps = [{deps}]\nsources = [{srcs}]\n+++\n\n## Statement\nS{i}.\n"
+                ),
+            )
+            .unwrap();
+        }
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let drivers = DriversFile::default();
+
+        let capped = build_audit_report(&ws, &eval, &drivers, Some("t1")).unwrap();
+        assert_eq!(capped.excerpts.len(), 1);
+        assert_eq!(capped.excerpts[0].dependent_count, 60);
+        assert_eq!(
+            capped.excerpts[0].affected_cards.len(),
+            DEFAULT_AUDIT_AFFECTED_CAP
+        );
+        assert!(capped.excerpts[0].affected_cards_truncated);
+        let md = render_audit_markdown(&capped);
+        assert!(
+            md.contains("(+55)"),
+            "markdown preview must compute (+extra) from dependent_count (60 - 5 = 55):\n{md}"
+        );
+
+        let full =
+            build_audit_report_with_affected_cap(&ws, &eval, &drivers, Some("t1"), None).unwrap();
+        assert_eq!(full.excerpts[0].dependent_count, 60);
+        assert_eq!(full.excerpts[0].affected_cards.len(), 60);
+        assert!(!full.excerpts[0].affected_cards_truncated);
     }
 }

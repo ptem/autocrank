@@ -17,7 +17,7 @@ use crate::workspace::Workspace;
 use crate::workspace_ops::render_thread_context;
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -445,6 +445,14 @@ pub(crate) fn run_check_command(
     Ok(())
 }
 
+fn format_flags_compact(taints: &[String], max_shown: usize) -> String {
+    if taints.len() <= max_shown {
+        return taints.join("; ");
+    }
+    let head = taints[..max_shown].join("; ");
+    format!("{head} (+{} more)", taints.len() - max_shown)
+}
+
 pub(crate) fn run_status_command(
     cli_root: Option<PathBuf>,
     thread: Option<String>,
@@ -455,17 +463,23 @@ pub(crate) fn run_status_command(
     validate_thread_filter(&ws, thread.as_deref())?;
     let ws_eval = evaluate_workspace(&ws);
     if json {
-        let mut out = serde_json::Map::new();
+        let mut out: std::collections::BTreeMap<
+            &str,
+            &std::collections::BTreeMap<String, crate::model::DerivedClaimState>,
+        > = std::collections::BTreeMap::new();
         for slug in ws.threads.keys() {
             if let Some(ref tf) = thread
                 && tf != slug
             {
                 continue;
             }
-            let eval = &ws_eval.threads[slug];
-            out.insert(slug.clone(), serde_json::to_value(&eval.states)?);
+            out.insert(slug.as_str(), &ws_eval.threads[slug].states);
         }
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        let stdout = std::io::stdout();
+        let mut writer = std::io::BufWriter::new(stdout.lock());
+        serde_json::to_writer_pretty(&mut writer, &out)?;
+        writeln!(&mut writer)?;
+        writer.flush()?;
         return Ok(());
     }
     for (slug, td) in &ws.threads {
@@ -509,7 +523,7 @@ pub(crate) fn run_status_command(
                 extras.push("CHECK MODIFIED".to_string());
             }
             if !st.taints.is_empty() {
-                extras.push(format!("FLAGS: {}", st.taints.join("; ")));
+                extras.push(format!("FLAGS: {}", format_flags_compact(&st.taints, 6)));
             }
             let tail = if extras.is_empty() {
                 "clean".to_string()
@@ -957,16 +971,27 @@ pub(crate) fn run_audit_command(
     thread_flag: Option<String>,
     json: bool,
     strict: bool,
+    all_affected: bool,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&ws.root)?;
     let thread_filter = thread.or(thread_flag);
-    let report =
-        crate::audit::build_audit_report(&ws, &ws_eval, &drivers, thread_filter.as_deref())?;
+    let cap = (!all_affected).then_some(crate::audit::DEFAULT_AUDIT_AFFECTED_CAP);
+    let report = crate::audit::build_audit_report_with_affected_cap(
+        &ws,
+        &ws_eval,
+        &drivers,
+        thread_filter.as_deref(),
+        cap,
+    )?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let stdout = std::io::stdout();
+        let mut writer = std::io::BufWriter::new(stdout.lock());
+        serde_json::to_writer_pretty(&mut writer, &report)?;
+        writeln!(&mut writer)?;
+        writer.flush()?;
     } else {
         print!("{}", crate::audit::render_audit_markdown(&report));
     }

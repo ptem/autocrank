@@ -313,6 +313,9 @@ enum Commands {
         /// Exit non-zero if any structural integrity error or open blocker exists
         #[arg(long)]
         strict: bool,
+        /// Include every affected card in excerpt and bare-source rows (disables default 50-entry JSON cap)
+        #[arg(long)]
+        all_affected: bool,
     },
     /// Run a bounded unattended cook loop on an isolated git worktree, or diff/merge a cook branch
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
@@ -1215,8 +1218,9 @@ async fn dispatch_runtime_command(cli_root: Option<PathBuf>, cmd: Commands) -> R
             thread_flag,
             json,
             strict,
+            all_affected,
         } => {
-            cli::ops::run_audit_command(cli_root, thread, thread_flag, json, strict)?;
+            cli::ops::run_audit_command(cli_root, thread, thread_flag, json, strict, all_affected)?;
         }
         _ => unreachable!("handled in main"),
     }
