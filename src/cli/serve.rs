@@ -111,36 +111,92 @@ fn current_unix_uid() -> Option<u32> {
         })
 }
 
-pub(crate) fn server_registry_dir() -> PathBuf {
+fn server_registry_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os(ENV_STATE_DIR)
         && !explicit.is_empty()
     {
-        return PathBuf::from(explicit).join("servers");
+        return vec![PathBuf::from(explicit).join("servers")];
     }
+    let mut cands = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("autocrank").join("servers");
+        cands.push(PathBuf::from(xdg).join("autocrank").join("servers"));
     }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("autocrank")
-            .join("servers");
+        cands.push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("autocrank")
+                .join("servers"),
+        );
     }
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         && !runtime.is_empty()
     {
-        return PathBuf::from(runtime).join("autocrank").join("servers");
+        cands.push(PathBuf::from(runtime).join("autocrank").join("servers"));
     }
     #[cfg(unix)]
     if let Some(uid) = current_unix_uid() {
-        return std::env::temp_dir().join(format!("autocrank-servers-{uid}"));
+        cands.push(std::env::temp_dir().join(format!("autocrank-servers-{uid}")));
+    } else {
+        cands.push(std::env::temp_dir().join("autocrank-servers"));
     }
-    std::env::temp_dir().join("autocrank-servers")
+    #[cfg(not(unix))]
+    cands.push(std::env::temp_dir().join("autocrank-servers"));
+    cands
+}
+
+fn dir_has_server_entries(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|ent| ent.path().extension().and_then(|e| e.to_str()) == Some("json"))
+}
+
+pub(crate) fn server_registry_dir() -> PathBuf {
+    let cands = server_registry_candidates();
+    if let Some(found) = cands.iter().find(|d| {
+        fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && dir_has_server_entries(d)
+    }) {
+        return found.clone();
+    }
+    if let Some(found) = cands
+        .iter()
+        .find(|d| fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()))
+    {
+        return found.clone();
+    }
+    cands
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| std::env::temp_dir().join("autocrank-servers"))
+}
+
+fn ensure_writable_private_dir(dir: &Path) -> Result<()> {
+    ensure_private_dir(dir)?;
+    tempfile::Builder::new()
+        .prefix(".autocrank-probe-")
+        .tempfile_in(dir)
+        .with_context(|| format!("verify writable state dir {}", dir.display()))?;
+    Ok(())
+}
+
+fn resolve_writable_server_registry_dir() -> Result<PathBuf> {
+    let cands = server_registry_candidates();
+    let mut last_err = None;
+    for cand in cands {
+        match ensure_writable_private_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("no writable server registry directory available")))
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -868,8 +924,8 @@ async fn run_serve_restart(
 }
 
 pub(crate) async fn run_serve_command(cli_root: Option<PathBuf>, args: ServeCliArgs) -> Result<()> {
-    let state_dir = server_registry_dir();
     if let Some(action) = args.action {
+        let state_dir = server_registry_dir();
         return match action {
             ServeAction::Status { json } => run_serve_status(&state_dir, json),
             ServeAction::Stop { port, all } => {
@@ -887,6 +943,7 @@ pub(crate) async fn run_serve_command(cli_root: Option<PathBuf>, args: ServeCliA
         AccessMode::LocalEdit
     };
     validate_serve_bind_policy(&args.host, mode)?;
+    let state_dir = resolve_writable_server_registry_dir()?;
 
     if args.background {
         let entry = spawn_background_server(BackgroundSpawnSpec {
@@ -903,7 +960,6 @@ pub(crate) async fn run_serve_command(cli_root: Option<PathBuf>, args: ServeCliA
         return Ok(());
     }
 
-    ensure_private_dir(&state_dir)?;
     let listener = bind_with_replace_wait(&state_dir, &args.host, args.port, args.replace).await?;
     let actual_port = listener.local_addr()?.port();
     let is_bg = std::env::var_os(ENV_SERVE_BG).is_some_and(|v| v == "1");

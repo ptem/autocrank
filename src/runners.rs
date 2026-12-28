@@ -6248,6 +6248,9 @@ Formalized in Lean.
         );
 
         if rt.python.is_some() {
+            let live_listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind host loopback listener for sandbox network isolation check");
+            let live_port = live_listener.local_addr().unwrap().port();
             let py_code = format!(
                 concat!(
                     "import os, socket\n",
@@ -6265,12 +6268,14 @@ Formalized in Lean.
                     "try:\n",
                     "    s = socket.socket()\n",
                     "    s.settimeout(0.5)\n",
-                    "    s.connect(('127.0.0.1', 1))\n",
+                    "    s.connect(('127.0.0.1', {}))\n",
+                    "    s.close()\n",
                     "except OSError:\n",
                     "    net_blocked = True\n",
                     "print('NET_BLOCKED', net_blocked)\n",
                 ),
-                canary_canon.to_string_lossy()
+                canary_canon.to_string_lossy(),
+                live_port
             );
             let RefereeEvalExecOutcome::Completed(out) = run_referee_eval_snippet(
                 root,
@@ -6286,6 +6291,7 @@ Formalized in Lean.
             else {
                 panic!("expected Completed python eval");
             };
+            drop(live_listener);
             assert_eq!(
                 out.record.exit_code,
                 Some(0),

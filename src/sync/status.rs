@@ -463,11 +463,19 @@ pub async fn probe_upstream(root: &Path) -> UpstreamProbe {
 
 /// Inspect current Git + Sync status (strictly read-only; zero network I/O).
 pub async fn get_sync_status(root: &Path) -> SyncStatus {
-    let is_git = run_git_raw(root, &["rev-parse", "--is-inside-work-tree"], None)
-        .await
-        .is_ok_and(|o| o.success() && o.stdout.trim() == "true");
+    let git_probe = run_git_raw(root, &["rev-parse", "--is-inside-work-tree"], None).await;
+    let git_missing = match &git_probe {
+        Err(e) => e.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound)
+        }),
+        Ok(_) => false,
+    };
+    let is_git = git_probe.is_ok_and(|o| o.success() && o.stdout.trim() == "true");
     if !is_git {
         return SyncStatus {
+            git_missing,
             is_git_repo: false,
             branch: None,
             default_branch: None,
@@ -629,6 +637,7 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
     let last_fetch_unix = read_fetch_head_unix(root);
 
     SyncStatus {
+        git_missing: false,
         is_git_repo: true,
         branch,
         default_branch,

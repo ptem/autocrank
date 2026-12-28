@@ -116,8 +116,10 @@ pub async fn sync_page_handler(
         crate::settings::resolve_effective_settings(&project, &global, &repo)
     };
     let auto_check_secs = fallback_eff.sync_auto_check_secs;
+    let offline_env =
+        std::env::var_os("AUTOCRANK_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0");
     let now = Utc::now().timestamp();
-    let auto_check_needed = if auto_check_secs == 0 {
+    let auto_check_needed = if auto_check_secs == 0 || state.mode.is_read_only() || offline_env {
         false
     } else {
         let cooldown = auto_check_secs as i64;

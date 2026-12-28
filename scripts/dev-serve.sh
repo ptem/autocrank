@@ -140,11 +140,11 @@ fi
 if [[ "$need_qa_shell" -eq 1 ]] && [[ -f "$ROOT/flake.nix" ]]; then
   if [[ -z "${AUTOCRANK_DEV_SERVE_IN_DIRENV:-}" ]] && command -v direnv >/dev/null 2>&1 && [[ -d "$ROOT/.direnv" ]]; then
     echo "==> Entering cached direnv shell for python3/poppler-utils/watchexec/cargo..."
-    exec env AUTOCRANK_DEV_SERVE_IN_DIRENV=1 direnv exec "$ROOT" "$ROOT/scripts/dev-serve.sh" "${ORIG_ARGS[@]}"
+    exec env AUTOCRANK_DEV_SERVE_IN_DIRENV=1 direnv exec "$ROOT" "$ROOT/scripts/dev-serve.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
   fi
   if command -v nix >/dev/null 2>&1; then
     echo "==> Entering nix develop $ROOT#qa for python3/poppler-utils/watchexec/cargo..."
-    exec env AUTOCRANK_DEV_SERVE_IN_NIX=1 nix develop "$ROOT#qa" --command "$ROOT/scripts/dev-serve.sh" "${ORIG_ARGS[@]}"
+    exec env AUTOCRANK_DEV_SERVE_IN_NIX=1 nix develop "$ROOT#qa" --command "$ROOT/scripts/dev-serve.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
   fi
 fi
 
@@ -158,7 +158,7 @@ binary_is_stale() {
     return 0
   fi
   local newer
-  newer="$(find "$ROOT/src" -type f -newer "$BIN" -print -quit)"
+  newer="$({ find "$ROOT/src" -type f -newer "$BIN" 2>/dev/null || true; } | head -n 1)"
   if [[ -n "$newer" ]]; then
     return 0
   fi
@@ -250,10 +250,10 @@ ensure_binary
 
 if [[ "$RESEED" -eq 1 ]]; then
   seed_args=()
-  for spec in "${MOUNT_SPOOLS[@]}"; do
+  for spec in ${MOUNT_SPOOLS[@]+"${MOUNT_SPOOLS[@]}"}; do
     seed_args+=(--mount-spool "$spec")
   done
-  AUTOCRANK_BIN="$BIN" "$ROOT/scripts/seed-demo.sh" "${seed_args[@]}" "$WORKSPACE"
+  AUTOCRANK_BIN="$BIN" "$ROOT/scripts/seed-demo.sh" ${seed_args[@]+"${seed_args[@]}"} "$WORKSPACE"
   WORKSPACE="$(cd "$WORKSPACE" && pwd)"
 elif [[ "${#MOUNT_SPOOLS[@]}" -gt 0 ]]; then
   for spec in "${MOUNT_SPOOLS[@]}"; do

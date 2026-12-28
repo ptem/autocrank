@@ -396,6 +396,9 @@ pub async fn render_pdf_pages(
         }
     };
     let pdf_path_canon = pdf_path.canonicalize().unwrap_or_else(|_| pdf_path.clone());
+    if crate::fsutil::find_executable("pdftoppm").is_none() {
+        bail!("missing `pdftoppm` on PATH (install `poppler-utils` or enter `nix develop`)");
+    }
     let sb_cfg = load_effective_sandbox_config(Some(root));
 
     // Render strictly inside an isolated ephemeral tempdir inside the PdfParsers sandbox so

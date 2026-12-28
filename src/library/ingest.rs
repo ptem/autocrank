@@ -185,6 +185,9 @@ pub(crate) async fn bounded_gunzip_in_ws(
         return Ok(None);
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if crate::fsutil::find_executable("gunzip").is_none() {
+        bail!("missing required `gunzip` executable on PATH");
+    }
     let sb_cfg = crate::sandbox::load_effective_sandbox_config(ws_root);
     let sb_spec = crate::sandbox::SandboxSpec {
         surface: crate::sandbox::SandboxSurface::PdfParsers,

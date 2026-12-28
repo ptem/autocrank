@@ -156,6 +156,8 @@ pub enum SyncNavIndicator {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncStatus {
+    #[serde(default)]
+    pub git_missing: bool,
     pub is_git_repo: bool,
     pub branch: Option<String>,
     pub default_branch: Option<String>,

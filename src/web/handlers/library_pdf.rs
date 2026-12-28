@@ -234,6 +234,13 @@ pub async fn library_pdf_page_handler(
                 env_profile: crate::sandbox::RunnerEnvProfile::PdfParser,
                 env_root: None,
             };
+            if crate::fsutil::find_executable("pdftoppm").is_none() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PDF renderer unavailable: `pdftoppm` not found on PATH (install poppler-utils)",
+                )
+                    .into_response());
+            }
             let prepared = crate::sandbox::prepare_sandboxed_command(
                 &sb_spec,
                 &sb_cfg,

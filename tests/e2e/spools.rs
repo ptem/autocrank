@@ -321,8 +321,8 @@ fn spool_pack_add_link_referee_tamper_and_adopt_end_to_end() {
     // `status --json` runs cleanly and reports `adopted` caveat (`trust = "adopted"`).
     let check_json = assert_ok(&run_ac(consumer, &["status", "--json"]), "status json");
     assert!(
-        check_json.contains("adopted") || check_json.contains("Unverified"),
-        "expected adopted caveat in status json:\n{check_json}"
+        check_json.contains("adopted spool: @algebra/base-change-for-smooth-morphisms"),
+        "expected adopted spool caveat in status json:\n{check_json}"
     );
 
     // Blind referee prompt renders the cited spool statement, vendored DEF stub, and convention conflict.

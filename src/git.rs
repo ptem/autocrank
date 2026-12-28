@@ -590,6 +590,8 @@ pub(crate) async fn run_git_raw(
     }
     cmd.current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .kill_on_drop(timeout_secs.is_some());
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");

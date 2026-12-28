@@ -61,7 +61,9 @@ fn render_sync_bar(
     let probe_failed = last_probe.map(|p| !p.ok).unwrap_or(false);
 
     // Status dot and quiet single-line telemetry in `.sync-bar` (zero pills!)
-    let dot_cls = if !status.is_git_repo {
+    let dot_cls = if status.git_missing {
+        "err"
+    } else if !status.is_git_repo {
         "muted"
     } else if status.in_merge_conflict || (status.has_origin && probe_failed) {
         "err"
@@ -74,7 +76,10 @@ fn render_sync_bar(
     };
 
     let mut meta_parts: Vec<String> = Vec::new();
-    if !status.is_git_repo {
+    if status.git_missing {
+        meta_parts
+            .push(r#"<span class="sync-txt-err">Git executable not found on PATH</span>"#.into());
+    } else if !status.is_git_repo {
         meta_parts.push("Not a Git repository".into());
     } else {
         meta_parts.push(format!("<code>{br}</code>"));
@@ -468,7 +473,13 @@ pub fn render_sync_page(
         suppress_duplicate_pause_report,
     );
 
-    let main_body = if !status.is_git_repo {
+    let main_body = if status.git_missing {
+        r#"<div class="sync-empty-full">
+  <h2 style="margin:0 0 6px;font-size:15px">Git not installed</h2>
+  <p class="small muted" style="margin:0 0 12px;max-width:58ch">The <code>git</code> executable was not found on <code>PATH</code>. Install Git and restart <code>autocrank serve</code> to use Sync.</p>
+</div>"#
+            .to_string()
+    } else if !status.is_git_repo {
         r#"<div class="sync-empty-full">
   <h2 style="margin:0 0 6px;font-size:15px">Git not initialized</h2>
   <p class="small muted" style="margin:0 0 12px;max-width:58ch">Initialize a Git repository and link a remote once to sync with collaborators.</p>

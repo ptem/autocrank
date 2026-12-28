@@ -367,12 +367,16 @@ def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
     srv_env = os.environ.copy()
     srv_env["HOME"] = str(qa_home)
     srv_env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+    srv_env["XDG_STATE_HOME"] = str(tmp_dir / "xdg-state")
+    srv_env["XDG_CACHE_HOME"] = str(tmp_dir / "xdg-cache")
     srv_env["XDG_DATA_HOME"] = str(hermetic_xdg_data_dir())
     srv_env["PATH"] = f"{shim_dir}{os.pathsep}{qa_bin}"
     for k in (
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
-        "CLAUDECODE", "CODEX_CI", "AUTOCRANK_SHIM_SCENARIO", "AUTOCRANK_SHIM_LOG",
-        "AUTOCRANK_SPOOL_DIR",
+        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_CI",
+        "ANTIGRAVITY_AGENT", "AGY_ACCOUNT",
+        "AUTOCRANK_CONFIG_DIR", "AUTOCRANK_STATE_DIR", "AUTOCRANK_OFFLINE",
+        "AUTOCRANK_SHIM_SCENARIO", "AUTOCRANK_SHIM_LOG", "AUTOCRANK_SPOOL_DIR",
     ):
         srv_env.pop(k, None)
     return srv_env
@@ -386,22 +390,37 @@ def start_isolated_server(
     *,
     dev_assets: bool = True,
 ) -> tuple[subprocess.Popen[str], str]:
+    tmp_dir.mkdir(parents=True, exist_ok=True)
     srv_env = build_isolated_env(repo_root, tmp_dir)
     if dev_assets:
         assets_dir = repo_root / "assets"
         if assets_dir.is_dir():
             srv_env["AUTOCRANK_DEV_ASSETS"] = str(assets_dir)
-    proc = subprocess.Popen(
-        [str(ac_bin), "--root", str(ws_dir), "serve", "--host", "127.0.0.1", "--port", "0"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=srv_env,
+    stdout_log = tmp_dir / "serve.stdout.log"
+    stderr_log = tmp_dir / "serve.stderr.log"
+    # Write stdout/stderr to files rather than unread PIPEs so >64 KB of server output never blocks.
+    with stdout_log.open("w", encoding="utf-8") as out_fh, stderr_log.open(
+        "w", encoding="utf-8"
+    ) as err_fh:
+        proc = subprocess.Popen(
+            [str(ac_bin), "--root", str(ws_dir), "serve", "--host", "127.0.0.1", "--port", "0"],
+            stdout=out_fh,
+            stderr=err_fh,
+            text=True,
+            env=srv_env,
+        )
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if stdout_log.exists():
+            text = stdout_log.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"http://127\.0\.0\.1:\d+", text)
+            if m:
+                return proc, m.group(0)
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    out_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
+    err_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
+    raise RuntimeError(
+        f"Failed to parse autocrank serve URL from stdout: {out_text!r}\nstderr: {err_text}"
     )
-    assert proc.stdout is not None
-    line = proc.stdout.readline()
-    m = re.search(r"http://127\.0\.0\.1:\d+", line)
-    if not m:
-        err = proc.stderr.read() if proc.stderr else ""
-        raise RuntimeError(f"Failed to parse autocrank serve URL from: {line!r}\n{err}")
-    return proc, m.group(0)

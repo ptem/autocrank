@@ -91,7 +91,7 @@ if [[ -n "$WORKFLOWS_RAW" ]]; then
         ;;
     esac
     seen=0
-    for existing in "${WORKFLOWS[@]}"; do
+    for existing in ${WORKFLOWS[@]+"${WORKFLOWS[@]}"}; do
       if [[ "$existing" == "$wf_file" ]]; then
         seen=1
         break
@@ -122,7 +122,60 @@ fi
 
 TO_DISPATCH=()
 WATCH_WORKFLOWS=()
-declare -A RUN_IDS=()
+
+# Portable Bash 3.2 per-workflow state (avoids Bash 4+ `declare -A`).
+RUN_ID_ci=""
+RUN_ID_release=""
+RUN_ID_nix_check=""
+PREV_RUN_ID_ci="0"
+PREV_RUN_ID_release="0"
+PREV_RUN_ID_nix_check="0"
+WATCH_PID_ci=""
+WATCH_PID_release=""
+WATCH_PID_nix_check=""
+
+get_run_id() {
+  case "$1" in
+    ci.yml) printf '%s' "$RUN_ID_ci" ;;
+    release.yml) printf '%s' "$RUN_ID_release" ;;
+    nix-check.yml) printf '%s' "$RUN_ID_nix_check" ;;
+  esac
+}
+set_run_id() {
+  case "$1" in
+    ci.yml) RUN_ID_ci="$2" ;;
+    release.yml) RUN_ID_release="$2" ;;
+    nix-check.yml) RUN_ID_nix_check="$2" ;;
+  esac
+}
+get_prev_run_id() {
+  case "$1" in
+    ci.yml) printf '%s' "$PREV_RUN_ID_ci" ;;
+    release.yml) printf '%s' "$PREV_RUN_ID_release" ;;
+    nix-check.yml) printf '%s' "$PREV_RUN_ID_nix_check" ;;
+  esac
+}
+set_prev_run_id() {
+  case "$1" in
+    ci.yml) PREV_RUN_ID_ci="$2" ;;
+    release.yml) PREV_RUN_ID_release="$2" ;;
+    nix-check.yml) PREV_RUN_ID_nix_check="$2" ;;
+  esac
+}
+get_watch_pid() {
+  case "$1" in
+    ci.yml) printf '%s' "$WATCH_PID_ci" ;;
+    release.yml) printf '%s' "$WATCH_PID_release" ;;
+    nix-check.yml) printf '%s' "$WATCH_PID_nix_check" ;;
+  esac
+}
+set_watch_pid() {
+  case "$1" in
+    ci.yml) WATCH_PID_ci="$2" ;;
+    release.yml) WATCH_PID_release="$2" ;;
+    nix-check.yml) WATCH_PID_nix_check="$2" ;;
+  esac
+}
 
 if [[ "$DRY_RUN" -eq 0 && "$FORCE" -eq 0 && -n "$REMOTE_SHA" ]]; then
   for wf in "${WORKFLOWS[@]}"; do
@@ -157,7 +210,7 @@ if [[ "$DRY_RUN" -eq 0 && "$FORCE" -eq 0 && -n "$REMOTE_SHA" ]]; then
       active:*)
         active_id="${existing_state#active:}"
         echo "==> Reusing in-flight ${wf} run ${active_id} for ${REMOTE_SHA:0:8}"
-        RUN_IDS["$wf"]="$active_id"
+        set_run_id "$wf" "$active_id"
         WATCH_WORKFLOWS+=("$wf")
         continue
         ;;
@@ -170,9 +223,8 @@ else
   WATCH_WORKFLOWS=("${WORKFLOWS[@]}")
 fi
 
-declare -A PREV_RUN_IDS=()
 if [[ "$DRY_RUN" -eq 0 && "$WATCH" -eq 1 ]]; then
-  for wf in "${TO_DISPATCH[@]}"; do
+  for wf in ${TO_DISPATCH[@]+"${TO_DISPATCH[@]}"}; do
     prev_id="$(
       cd "$ROOT" && gh run list \
         --workflow "$wf" \
@@ -182,7 +234,7 @@ if [[ "$DRY_RUN" -eq 0 && "$WATCH" -eq 1 ]]; then
         --json databaseId \
         --jq '.[0].databaseId // 0'
     )"
-    PREV_RUN_IDS["$wf"]="${prev_id:-0}"
+    set_prev_run_id "$wf" "${prev_id:-0}"
   done
 fi
 
@@ -209,7 +261,7 @@ run_dispatch() {
   fi
 }
 
-for wf in "${TO_DISPATCH[@]}"; do
+for wf in ${TO_DISPATCH[@]+"${TO_DISPATCH[@]}"}; do
   run_dispatch "$wf"
 done
 
@@ -238,12 +290,12 @@ if [[ "${#TO_DISPATCH[@]}" -gt 0 ]]; then
   echo "==> Waiting for newly dispatched runs on '${REF}'..."
   for _ in $(seq 1 20); do
     pending=0
-    for wf in "${TO_DISPATCH[@]}"; do
-      if [[ -n "${RUN_IDS[$wf]:-}" ]]; then
+    for wf in ${TO_DISPATCH[@]+"${TO_DISPATCH[@]}"}; do
+      if [[ -n "$(get_run_id "$wf")" ]]; then
         continue
       fi
       pending=1
-      prev_id="${PREV_RUN_IDS[$wf]:-0}"
+      prev_id="$(get_prev_run_id "$wf")"
       run_id="$(
         cd "$ROOT" && gh run list \
           --workflow "$wf" \
@@ -254,7 +306,7 @@ if [[ "${#TO_DISPATCH[@]}" -gt 0 ]]; then
           --jq "[.[] | select(.databaseId > ${prev_id})] | sort_by(.databaseId) | last | .databaseId // empty"
       )"
       if [[ -n "$run_id" ]]; then
-        RUN_IDS["$wf"]="$run_id"
+        set_run_id "$wf" "$run_id"
         echo "    found ${wf}: run ${run_id}"
       fi
     done
@@ -269,9 +321,8 @@ WATCH_TMP="$(mktemp -d)"
 trap 'rm -rf "$WATCH_TMP"' EXIT
 
 FAILURES=0
-declare -A WATCH_PIDS=()
-for wf in "${WATCH_WORKFLOWS[@]}"; do
-  rid="${RUN_IDS[$wf]:-}"
+for wf in ${WATCH_WORKFLOWS[@]+"${WATCH_WORKFLOWS[@]}"}; do
+  rid="$(get_run_id "$wf")"
   if [[ -z "$rid" ]]; then
     echo "FAIL: timed out finding dispatched run for ${wf}." >&2
     FAILURES=1
@@ -288,11 +339,11 @@ for wf in "${WATCH_WORKFLOWS[@]}"; do
       exit 1
     fi
   ) &
-  WATCH_PIDS["$wf"]=$!
+  set_watch_pid "$wf" "$!"
 done
 
-for wf in "${WATCH_WORKFLOWS[@]}"; do
-  pid="${WATCH_PIDS[$wf]:-}"
+for wf in ${WATCH_WORKFLOWS[@]+"${WATCH_WORKFLOWS[@]}"}; do
+  pid="$(get_watch_pid "$wf")"
   if [[ -n "$pid" ]]; then
     if ! wait "$pid"; then
       FAILURES=1

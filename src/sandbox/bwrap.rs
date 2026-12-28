@@ -410,7 +410,6 @@ pub(crate) fn collect_compiler_cache_dirs(mask_paths: &[PathBuf]) -> super::env:
 /// Discover validated canonical read-only Lean/elan toolchain directories (`ELAN_HOME` / `$HOME/.elan`
 /// and `LAKE_CACHE_DIR` / `$XDG_CACHE_HOME/lake` / `$HOME/.cache/lake`) strictly for
 /// `RunnerEnvProfile::LeanFormal`, never exposing them to `RefereeEval` or `PdfParsers`.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn collect_lean_toolchain_dirs(mask_paths: &[PathBuf]) -> super::env::CompilerCacheDirs {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())

@@ -14,59 +14,66 @@ pub(crate) struct SyncCliArgs {
     pub no_fetch_sources: bool,
 }
 
+fn print_sync_status(st: &sync::SyncStatus) -> Result<()> {
+    if st.git_missing {
+        bail!("`git` executable not found on PATH. Install Git to use `autocrank sync`.");
+    }
+    if !st.is_git_repo {
+        println!("Not a Git repository.");
+        return Ok(());
+    }
+    println!(
+        "Branch: {} (default: {}, origin: {})",
+        st.branch.as_deref().unwrap_or("(detached)"),
+        st.default_branch.as_deref().unwrap_or("unknown"),
+        st.origin_display.as_deref().unwrap_or("missing")
+    );
+    if st.has_remote_branch {
+        println!(
+            "Upstream (cached): {} ahead, {} behind",
+            st.ahead_count, st.behind_count
+        );
+    }
+    if !st.overlap_paths.is_empty() {
+        println!(
+            "Potential conflict overlap: {}",
+            st.overlap_paths.join(", ")
+        );
+    }
+    if st.in_merge_conflict {
+        println!("Sync status: PAUSED ({} conflict(s))", st.conflicts.len());
+        for c in &st.conflicts {
+            println!("  [CONFLICT] {}: {}", c.path, c.reason);
+        }
+        println!(
+            "Resolve via `autocrank sync --resolve <path> --keep mine|theirs` (or edit/ask your agent), then run `autocrank sync` (or `autocrank sync --abort`)."
+        );
+    } else {
+        println!(
+            "Local workspace changes ready to sync: {}",
+            st.dirty_paths.len()
+        );
+        for p in st.dirty_paths.iter().take(15) {
+            println!("  ~ {p}");
+        }
+        if st.dirty_paths.len() > 15 {
+            println!("  ... (+{} more)", st.dirty_paths.len() - 15);
+        }
+    }
+    if !st.skipped_paths.is_empty() {
+        println!("Skipped (not auto-staged): {}", st.skipped_paths.len());
+        for (p, why) in st.skipped_paths.iter().take(10) {
+            println!("  - {p} ({why})");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_sync_command(cli_root: Option<PathBuf>, args: SyncCliArgs) -> Result<()> {
     let root = resolve_root(cli_root)?;
     if args.status {
         let st = sync::get_sync_status(&root).await;
-        if !st.is_git_repo {
-            println!("Not a Git repository.");
-            return Ok(());
-        }
-        println!(
-            "Branch: {} (default: {}, origin: {})",
-            st.branch.as_deref().unwrap_or("(detached)"),
-            st.default_branch.as_deref().unwrap_or("unknown"),
-            st.origin_display.as_deref().unwrap_or("missing")
-        );
-        if st.has_remote_branch {
-            println!(
-                "Upstream (cached): {} ahead, {} behind",
-                st.ahead_count, st.behind_count
-            );
-        }
-        if !st.overlap_paths.is_empty() {
-            println!(
-                "Potential conflict overlap: {}",
-                st.overlap_paths.join(", ")
-            );
-        }
-        if st.in_merge_conflict {
-            println!("Sync status: PAUSED ({} conflict(s))", st.conflicts.len());
-            for c in &st.conflicts {
-                println!("  [CONFLICT] {}: {}", c.path, c.reason);
-            }
-            println!(
-                "Resolve via `autocrank sync --resolve <path> --keep mine|theirs` (or edit/ask your agent), then run `autocrank sync` (or `autocrank sync --abort`)."
-            );
-        } else {
-            println!(
-                "Local workspace changes ready to sync: {}",
-                st.dirty_paths.len()
-            );
-            for p in st.dirty_paths.iter().take(15) {
-                println!("  ~ {p}");
-            }
-            if st.dirty_paths.len() > 15 {
-                println!("  ... (+{} more)", st.dirty_paths.len() - 15);
-            }
-        }
-        if !st.skipped_paths.is_empty() {
-            println!("Skipped (not auto-staged): {}", st.skipped_paths.len());
-            for (p, why) in st.skipped_paths.iter().take(10) {
-                println!("  - {p} ({why})");
-            }
-        }
-        return Ok(());
+        return print_sync_status(&st);
     }
     if args.abort {
         let msg = sync::abort_sync(&root).await?;

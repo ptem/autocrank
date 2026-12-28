@@ -12,10 +12,7 @@ use std::path::{Path, PathBuf};
 /// Dedicated per-user global paper formatting file (`~/.config/autocrank/manuscript.toml`),
 /// isolated from UI `settings.toml` so saving appearance/driver settings never clobbers paper defaults.
 pub fn user_manuscript_format_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|d| d.join("autocrank").join("manuscript.toml"))
+    crate::fsutil::autocrank_config_root().map(|d| d.join("manuscript.toml"))
 }
 
 pub fn load_global_manuscript_format_from_path(path: &Path) -> Result<ManuscriptFormatConfig> {
@@ -28,14 +25,19 @@ pub fn load_global_manuscript_format_from_path(path: &Path) -> Result<Manuscript
 }
 
 pub fn load_global_manuscript_format() -> ManuscriptFormatConfig {
-    if cfg!(test) {
-        return ManuscriptFormatConfig::default();
-    }
     let Some(path) = user_manuscript_format_path() else {
         return ManuscriptFormatConfig::default();
     };
-    load_global_manuscript_format_from_path(&path)
-        .unwrap_or_else(|_| ManuscriptFormatConfig::default())
+    match load_global_manuscript_format_from_path(&path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!(
+                "[autocrank] warning: ignoring malformed global manuscript format ({}): {err:#}",
+                path.display()
+            );
+            ManuscriptFormatConfig::default()
+        }
+    }
 }
 
 pub fn save_global_manuscript_format_to_path(
@@ -55,7 +57,9 @@ pub fn save_global_manuscript_format_to_path(
 
 pub fn save_global_manuscript_format(cfg: &ManuscriptFormatConfig) -> Result<PathBuf> {
     let Some(path) = user_manuscript_format_path() else {
-        bail!("cannot resolve global config directory (HOME / XDG_CONFIG_HOME unset)");
+        bail!(
+            "cannot resolve global config directory (AUTOCRANK_CONFIG_DIR / XDG_CONFIG_HOME / HOME unset)"
+        );
     };
     save_global_manuscript_format_to_path(&path, cfg)?;
     Ok(path)

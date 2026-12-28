@@ -944,6 +944,7 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
     let ws = Workspace::load(root).unwrap();
     let td = &ws.threads["t1"];
     let hostile_status = crate::sync::SyncStatus {
+        git_missing: false,
         is_git_repo: true,
         has_origin: false,
         branch: Some("feat'><img src=x onerror=alert(1)>".into()),

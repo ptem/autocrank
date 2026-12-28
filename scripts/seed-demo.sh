@@ -47,7 +47,7 @@ binary_is_stale() {
   [[ ! -x "$bin" ]] && return 0
   [[ "$ROOT/Cargo.toml" -nt "$bin" || "$ROOT/Cargo.lock" -nt "$bin" ]] && return 0
   local newer
-  newer="$(find "$ROOT/src" -type f -newer "$bin" -print -quit)"
+  newer="$({ find "$ROOT/src" -type f -newer "$bin" 2>/dev/null || true; } | head -n 1)"
   [[ -n "$newer" ]]
 }
 
@@ -70,12 +70,12 @@ fi
 # Re-exec into the cached direnv or Nix QA shell BEFORE building or seeding so host cargo/rustc
 # never drifts from flake.nix's toolchain and required tools are on PATH.
 if [[ -z "${IN_NIX_SHELL:-}" && -z "${AUTOCRANK_SEED_IN_DIRENV:-}" ]] && command -v direnv >/dev/null 2>&1 && [[ -d "$ROOT/.direnv" ]]; then
-  exec env AUTOCRANK_SEED_IN_DIRENV=1 direnv exec "$ROOT" "$ROOT/scripts/seed-demo.sh" "${ORIG_ARGS[@]}"
+  exec env AUTOCRANK_SEED_IN_DIRENV=1 direnv exec "$ROOT" "$ROOT/scripts/seed-demo.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 fi
 if ! command -v python3 >/dev/null 2>&1 || { [[ "$NEED_CARGO" -eq 1 ]] && ! command -v cargo >/dev/null 2>&1; }; then
   if command -v nix >/dev/null 2>&1 && [[ -z "${AUTOCRANK_SEED_IN_NIX:-}" ]]; then
     export AUTOCRANK_SEED_IN_NIX=1
-    exec nix develop "$ROOT#qa" --command "$ROOT/scripts/seed-demo.sh" "${ORIG_ARGS[@]}"
+    exec nix develop "$ROOT#qa" --command "$ROOT/scripts/seed-demo.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
   fi
 fi
 
