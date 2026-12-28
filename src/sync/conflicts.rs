@@ -21,6 +21,22 @@ pub async fn read_conflict_versions(
         bail!("refusing to read `.git/` path `{rel_path}`");
     }
     let full = safe_join(root, rel_path)?;
+    let current = fs::read(&full).ok().map(format_conflict_bytes_for_display);
+    let is_evidence =
+        classify_structured_path_in_repo(root, rel_path).is_some_and(is_evidence_structured_kind);
+    if is_evidence && crate::git::is_git_merge_in_progress(root) {
+        let saved = load_sync_state(root);
+        let unmerged = unmerged_paths_with_stages(root).await.unwrap_or_default();
+        if let Some(ren) =
+            resolve_renamed_evidence_sides(root, rel_path, saved.as_ref(), &unmerged).await
+        {
+            return Ok((
+                ren.ours_bytes.map(format_conflict_bytes_for_display),
+                ren.theirs_bytes.map(format_conflict_bytes_for_display),
+                current,
+            ));
+        }
+    }
     let ours = match git_show_bytes_opt(root, &format!(":2:{rel_path}")).await {
         Some(bytes) => Some(format_conflict_bytes_for_display(bytes)),
         // Stage-0 semantic conflicts (e.g. TOML/JSON merged by git before semantic merge rejected them)
@@ -35,8 +51,148 @@ pub async fn read_conflict_versions(
             .await
             .map(format_conflict_bytes_for_display),
     };
-    let current = fs::read(&full).ok().map(format_conflict_bytes_for_display);
     Ok((ours, theirs, current))
+}
+
+fn old_card_exists_for_ev(root: &Path, ev_rel: &str) -> bool {
+    let Some(rest) = ev_rel.strip_prefix(".evidence/") else {
+        return false;
+    };
+    let Some((thread, file)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some(slug) = file.strip_suffix(".json") else {
+        return false;
+    };
+    root.join("threads")
+        .join(thread)
+        .join("cards")
+        .join(format!("{slug}.md"))
+        .exists()
+}
+
+struct RenamedEvidenceSides {
+    ours_bytes: Option<Vec<u8>>,
+    theirs_bytes: Option<Vec<u8>>,
+    rm_old_ev: Option<String>,
+}
+
+async fn resolve_renamed_evidence_sides(
+    root: &Path,
+    rel_path: &str,
+    saved: Option<&SyncState>,
+    unmerged: &BTreeMap<String, (bool, bool, bool)>,
+) -> Option<RenamedEvidenceSides> {
+    if let Some(st) = saved
+        && st.conflicts.iter().any(|c| {
+            c.path == rel_path
+                && (c.reason.contains("collided with an unrelated receipt")
+                    || c.reason
+                        .contains("overlaps another move on the opposite branch"))
+        })
+    {
+        return None;
+    }
+    let out = run_git_raw(root, &["merge-base", "--all", "HEAD", "MERGE_HEAD"], None)
+        .await
+        .ok()?;
+    if !out.success() {
+        return None;
+    }
+    let bases: Vec<&str> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if bases.len() != 1 {
+        return None;
+    }
+    let renames = super::evidence::detect_card_ev_renames(root, Some(bases[0]), "MERGE_HEAD").await;
+    // If `rel_path` has an `AA` (stage 2 & 3, no stage 1) conflict and is NOT an outgoing card in a
+    // chain/swap, it is a rename/add collision whose index stages already hold the two sides.
+    if let Some(&(has_base, has_ours, has_theirs)) = unmerged.get(rel_path)
+        && !has_base
+        && has_ours
+        && has_theirs
+        && !renames.contains_key(rel_path)
+    {
+        return None;
+    }
+    let all_new: BTreeSet<&str> = renames
+        .values()
+        .flat_map(|v| v.iter().map(|c| c.new_ev.as_str()))
+        .collect();
+    let ours_new: BTreeSet<&str> = renames
+        .values()
+        .flat_map(|v| {
+            v.iter()
+                .filter(|c| c.ours_renamed)
+                .map(|c| c.new_ev.as_str())
+        })
+        .collect();
+    let theirs_new: BTreeSet<&str> = renames
+        .values()
+        .flat_map(|v| {
+            v.iter()
+                .filter(|c| !c.ours_renamed)
+                .map(|c| c.new_ev.as_str())
+        })
+        .collect();
+
+    let matching: Vec<(&String, &Vec<super::evidence::CardEvRename>)> = renames
+        .iter()
+        .filter(|(_, cands)| cands.iter().any(|c| c.new_ev == rel_path))
+        .collect();
+    if matching.len() != 1 {
+        return None;
+    }
+    let (old_ev, cands) = matching[0];
+    let uniq_targets: BTreeSet<&str> = cands.iter().map(|c| c.new_ev.as_str()).collect();
+    if uniq_targets.len() != 1 {
+        return None;
+    }
+    let both_renamed =
+        cands.iter().any(|c| c.ours_renamed) && cands.iter().any(|c| !c.ours_renamed);
+    let rm_old_ev = (!all_new.contains(old_ev.as_str()) && !old_card_exists_for_ev(root, old_ev))
+        .then(|| old_ev.clone());
+    if both_renamed {
+        let ours_bytes = git_show_bytes_opt(root, &format!("HEAD:{rel_path}")).await;
+        let theirs_bytes = git_show_bytes_opt(root, &format!("MERGE_HEAD:{rel_path}")).await;
+        return Some(RenamedEvidenceSides {
+            ours_bytes,
+            theirs_bytes,
+            rm_old_ev,
+        });
+    }
+    let ren = cands.first()?;
+    let cross_side_incoming = if ren.ours_renamed {
+        theirs_new.contains(old_ev.as_str())
+    } else {
+        ours_new.contains(old_ev.as_str())
+    };
+    let cross_side_outgoing = renames
+        .get(rel_path)
+        .is_some_and(|dst_cands| dst_cands.iter().any(|c| c.ours_renamed != ren.ours_renamed));
+    if cross_side_incoming || cross_side_outgoing {
+        return None;
+    }
+    let (ours_bytes, theirs_bytes) = if ren.ours_renamed {
+        (
+            git_show_bytes_opt(root, &format!("HEAD:{rel_path}")).await,
+            git_show_bytes_opt(root, &format!("MERGE_HEAD:{old_ev}")).await,
+        )
+    } else {
+        (
+            git_show_bytes_opt(root, &format!("HEAD:{old_ev}")).await,
+            git_show_bytes_opt(root, &format!("MERGE_HEAD:{rel_path}")).await,
+        )
+    };
+    Some(RenamedEvidenceSides {
+        ours_bytes,
+        theirs_bytes,
+        rm_old_ev,
+    })
 }
 
 /// Resolve one conflicted path by keeping either our side or their side (handles `AA`/`DU`/`UD`
@@ -74,16 +230,34 @@ pub async fn resolve_sync_conflict(
         ConflictSide::Mine => (2, "HEAD"),
         ConflictSide::Theirs => (3, "MERGE_HEAD"),
     };
-    let content_opt = match git_show_bytes_opt(root, &format!(":{stage}:{rel_path}")).await {
-        Some(bytes) => Some(bytes),
-        // Deferred structured conflicts (e.g. `both_changed` evidence files merged to stage 0
-        // by git before semantic/parse checks rejected them) lack `:2:`/`:3:` index entries.
-        None => git_show_bytes_opt(root, &format!("{fallback_ref}:{rel_path}")).await,
+    let is_evidence =
+        classify_structured_path_in_repo(root, rel_path).is_some_and(is_evidence_structured_kind);
+    let (content_opt, rm_old_ev) = if is_evidence
+        && let Some(ren) =
+            resolve_renamed_evidence_sides(root, rel_path, saved.as_ref(), &unmerged).await
+    {
+        let bytes = match side {
+            ConflictSide::Mine => ren.ours_bytes,
+            ConflictSide::Theirs => ren.theirs_bytes,
+        };
+        (bytes, ren.rm_old_ev)
+    } else {
+        let bytes = match git_show_bytes_opt(root, &format!(":{stage}:{rel_path}")).await {
+            Some(bytes) => Some(bytes),
+            // Deferred structured conflicts (e.g. `both_changed` evidence files merged to stage 0
+            // by git before semantic/parse checks rejected them) lack `:2:`/`:3:` index entries.
+            None => git_show_bytes_opt(root, &format!("{fallback_ref}:{rel_path}")).await,
+        };
+        (bytes, None)
     };
     let action = match content_opt {
         Some(bytes) => {
             atomic_write_bytes(&full, &bytes)?;
             run_git_ok(root, &["add", "--", rel_path], None).await?;
+            if let Some(old_ev) = rm_old_ev.as_deref() {
+                let _ = fs::remove_file(root.join(old_ev));
+                run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", old_ev], None).await?;
+            }
             match side {
                 ConflictSide::Mine => format!("Kept your version of `{rel_path}`"),
                 ConflictSide::Theirs => format!("Kept collaborator version of `{rel_path}`"),
@@ -104,8 +278,6 @@ pub async fn resolve_sync_conflict(
             }
         }
     };
-    let is_evidence =
-        classify_structured_path_in_repo(root, rel_path).is_some_and(is_evidence_structured_kind);
     if let Some(mut st) = saved {
         st.conflicts.retain(|c| c.path != rel_path);
         st.paused_hashes.remove(rel_path);

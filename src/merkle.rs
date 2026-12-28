@@ -326,6 +326,11 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
         let mut t_diags = ws.parse_errors.clone();
         t_diags.extend(td.parse_errors.iter().cloned());
         t_diags.extend(ws.library.parse_errors.iter().cloned());
+        for mount in &ws.spools.corrupt_pins {
+            t_diags.push(format!(
+                "corrupt spool pin file `.evidence/_spools/{mount}.json`"
+            ));
+        }
         global_diags.extend(td.parse_errors.iter().cloned());
 
         for c_id in td.claims.keys() {
@@ -1662,9 +1667,10 @@ fn validate_card_references(
     match lock_break {
         LockBreakKind::None => {}
         LockBreakKind::StatementChanged => {
-            acc.diagnostics.push(
-                "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
-            );
+            acc.diagnostics.push(format!(
+                "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock {} {}`)",
+                key.thread, key.card
+            ));
             acc.push_taint(TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::StatementLockBroken,
@@ -1675,9 +1681,10 @@ fn validate_card_references(
             });
         }
         LockBreakKind::InterfaceChanged => {
-            acc.diagnostics.push(
-                "statement lock broken: linked convention or upstream definition changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
-            );
+            acc.diagnostics.push(format!(
+                "statement lock broken: linked convention or upstream definition changed while locked (revert edit or run `autocrank lock-statement --unlock {} {}`)",
+                key.thread, key.card
+            ));
             acc.push_taint(TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::StatementLockBroken,

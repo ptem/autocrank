@@ -544,7 +544,7 @@ fn load_remote_interface_workspace(
     let mut corrupt_pins = BTreeSet::new();
     for mount in spools_cfg.spools.keys() {
         let rel = format!(".evidence/_spools/{mount}.json");
-        if let Some(raw) = reader.read_workspace_blob(git_ref, &rel) {
+        if let Some(raw) = reader.read_repo_blob(git_ref, &rel) {
             match serde_json::from_slice::<crate::model::SpoolPinsFile>(raw) {
                 Ok(pf) => {
                     spool_pins.insert(mount.clone(), pf);
@@ -869,7 +869,7 @@ async fn merge_target_ref(
     }
     if mb_bases.len() > 1 {
         bail!(
-            "criss-cross merge history with `{target_ref}` ({} merge bases); merge manually with `git merge {target_ref}` and resume with `autocrank sync`",
+            "criss-cross merge history with `{target_ref}` ({} merge bases); finish this merge manually with Git",
             mb_bases.len()
         );
     }
@@ -989,11 +989,13 @@ async fn merge_target_ref(
 
     // Phase 3: Now every card, convention, source, and script on disk is cleanly resolved!
     // Evaluate post-merge Merkle hashes and resolve `.evidence/` + `_manuscripts/` receipts.
+    let empty_resolved = BTreeSet::new();
     resolve_deferred_evidence(
         root,
         Some(&merge_base),
         "MERGE_HEAD",
         &deferred_evidence,
+        &empty_resolved,
         auto_resolved,
         &mut remaining_conflicts,
     )
@@ -1543,7 +1545,18 @@ async fn resume_sync_merge(
         let card_renames = detect_card_ev_renames(root, mb.as_deref(), "MERGE_HEAD").await;
         for p in ours_set.union(&theirs_set) {
             let is_both = ours_set.contains(p) && theirs_set.contains(p);
-            if (!is_both && !card_renames.contains_key(*p)) || resolved_evidence.contains(*p) {
+            let ren_resolved = card_renames.get(*p).is_some_and(|cands| {
+                let targets: BTreeSet<&str> = cands.iter().map(|c| c.new_ev.as_str()).collect();
+                targets.len() == 1
+                    && targets
+                        .iter()
+                        .next()
+                        .is_some_and(|ne| resolved_evidence.contains(*ne))
+            });
+            if (!is_both && !card_renames.contains_key(*p))
+                || resolved_evidence.contains(*p)
+                || ren_resolved
+            {
                 continue;
             }
             if let Some(kind) = classify_structured_path_in_repo(root, p)
@@ -1564,6 +1577,7 @@ async fn resume_sync_merge(
             mb.as_deref(),
             "MERGE_HEAD",
             &deferred_evidence,
+            &resolved_evidence,
             &mut auto_resolved,
             &mut ev_conflicts,
         )
@@ -1588,7 +1602,29 @@ async fn resume_sync_merge(
     let wt_resume = scan_working_tree(root).await?;
     ensure_no_local_staged_blocked_during_merge(root, &wt_resume).await?;
 
+    let default_branch = match saved
+        .as_ref()
+        .map(|s| s.default_branch.clone())
+        .filter(|s| !s.is_empty())
+    {
+        Some(db) => db,
+        None => detect_default_branch(root, &branch).await,
+    };
+    let remaining_targets = if has_origin {
+        saved
+            .as_ref()
+            .map(|s| s.remaining_targets.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut remote_broken = broken_locks_in_ref(root, "MERGE_HEAD").await;
+    if !remaining_targets.is_empty() {
+        extend_remote_broken(
+            &mut remote_broken,
+            collect_remote_broken_locks(root, &default_branch, &remaining_targets).await,
+        );
+    }
     let allow_override =
         opts.allow_broken_lock || saved.as_ref().is_some_and(|s| s.allow_broken_lock);
     let (hard_errs, override_cards) = check_structural_gate(root, &remote_broken, allow_override);
@@ -1614,32 +1650,10 @@ async fn resume_sync_merge(
     clear_sync_state(root);
     drop(ev_guard);
 
-    let default_branch = match saved
-        .as_ref()
-        .map(|s| s.default_branch.clone())
-        .filter(|s| !s.is_empty())
-    {
-        Some(db) => db,
-        None => detect_default_branch(root, &branch).await,
-    };
     let effective_pull_default =
         opts.pull_default_into_branch || saved.as_ref().is_some_and(|s| s.pull_default_into_branch);
     let effective_pull_only =
         !has_origin || opts.pull_only || saved.as_ref().is_some_and(|s| s.pull_only);
-    let remaining_targets = if has_origin {
-        saved
-            .as_ref()
-            .map(|s| s.remaining_targets.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    if !remaining_targets.is_empty() {
-        extend_remote_broken(
-            &mut remote_broken,
-            collect_remote_broken_locks(root, &default_branch, &remaining_targets).await,
-        );
-    }
 
     let effective_opts = SyncOptions {
         allow_broken_lock: opts.allow_broken_lock,

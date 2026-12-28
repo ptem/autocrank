@@ -2144,3 +2144,1276 @@ fn check_stageable_path_allows_root_formal_and_git_handles_non_ascii_paths() {
         );
     });
 }
+
+fn write_test_card_md(root: &Path, thread: &str, slug: &str, title: &str, stmt: &str, proof: &str) {
+    let dir = root.join("threads").join(thread).join("cards");
+    fs::create_dir_all(&dir).unwrap();
+    let content = format!(
+        "+++\ntitle = \"{title}\"\nkind = \"claim\"\nlifecycle = \"active\"\ndeps = []\nconventions = []\nsources = []\nchecks = []\n+++\n\n## Statement\n{stmt}\n\n## Proof\n{proof}\n"
+    );
+    fs::write(dir.join(format!("{slug}.md")), content).unwrap();
+}
+
+fn record_test_referee(
+    root: &Path,
+    thread: &str,
+    slug: &str,
+    verdict: RefereeVerdict,
+    reviewer: &str,
+    notes: &str,
+) {
+    let ws = Workspace::load(root).unwrap();
+    let claim_hash = crate::merkle::evaluate_workspace(&ws)
+        .threads
+        .get(thread)
+        .and_then(|t| t.states.get(slug))
+        .map(|s| s.merkle_hash.clone())
+        .unwrap_or_default();
+    let rec = RefereeRecord {
+        verdict,
+        claim_hash,
+        reviewer: reviewer.into(),
+        driver: None,
+        model: None,
+        model_family: None,
+        effort: None,
+        notes: notes.into(),
+        recorded_at: Utc::now(),
+        check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
+        eval_runs: Vec::new(),
+    };
+    let mut ev = ws.load_evidence(thread, slug);
+    ev.append_referee_history(&rec, None, None);
+    ev.referee = Some(rec);
+    ws.save_evidence(thread, slug, &ev).unwrap();
+}
+
+fn move_test_card_git(root: &Path, from_thread: &str, to_thread: &str, slug: &str) {
+    let old_card = format!("threads/{from_thread}/cards/{slug}.md");
+    let new_card = format!("threads/{to_thread}/cards/{slug}.md");
+    fs::create_dir_all(root.join("threads").join(to_thread).join("cards")).unwrap();
+    fs::rename(root.join(&old_card), root.join(&new_card)).unwrap();
+    let old_ev = format!(".evidence/{from_thread}/{slug}.json");
+    let new_ev = format!(".evidence/{to_thread}/{slug}.json");
+    if root.join(&old_ev).is_file() {
+        fs::create_dir_all(root.join(".evidence").join(to_thread)).unwrap();
+        fs::rename(root.join(&old_ev), root.join(&new_ev)).unwrap();
+    }
+}
+
+#[test]
+fn sync_card_move_preserves_fail_verdicts_across_renames_chains_and_swaps() {
+    const STMT_A: &str =
+        "For every integer $n \\ge 1$, the identity $n + 0 = n$ holds in $\\mathbb{Z}$.";
+    const PROOF_A: &str =
+        "By the additive identity axiom of $\\mathbb{Z}$, $n + 0 = n$ for all $n \\ge 1$.";
+    const STMT_B: &str =
+        "For every prime $p \\ge 2$, $p$ has exactly two positive divisors in $\\mathbb{N}$.";
+    const PROOF_B: &str = "Immediate from the definition of primality over positive integers.";
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 1. Single move (Alice PASS vs Bob FAIL) preserves FAIL without resurrecting old path.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Alpha", STMT_A, PROOF_A);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init",
+                "ok",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "add alpha"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            record_test_referee(
+                &alice,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-alice",
+                "ok",
+            );
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob",
+                "counterex",
+            );
+
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            let ws_b = Workspace::load(&bob).unwrap();
+            let ev = ws_b.load_evidence("dst", "alpha");
+            assert_eq!(ev.referee.as_ref().unwrap().verdict, RefereeVerdict::Fail);
+            assert!(!bob.join(".evidence/main/alpha.json").exists());
+        }
+
+        // 2. Chained move (dst->third, main->dst) keeps each card's own Bob FAIL verdict.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "third",
+                "Third",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Card A", STMT_A, PROOF_A);
+            write_test_card_md(&alice, "dst", "alpha", "Card B", STMT_B, PROOF_B);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-A",
+                "ok",
+            );
+            record_test_referee(
+                &alice,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-B",
+                "ok",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init A and B"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-A",
+                "fail A",
+            );
+            record_test_referee(
+                &bob,
+                "dst",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-B",
+                "fail B",
+            );
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            move_test_card_git(&alice, "dst", "third", "alpha");
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            let ws_a = Workspace::load(&alice).unwrap();
+            let ev_dst = ws_a.load_evidence("dst", "alpha");
+            let ev_third = ws_a.load_evidence("third", "alpha");
+            assert_eq!(ev_dst.referee.as_ref().unwrap().reviewer, "ref-bob-A");
+            assert_eq!(
+                ev_dst.referee.as_ref().unwrap().verdict,
+                RefereeVerdict::Fail
+            );
+            assert_eq!(ev_third.referee.as_ref().unwrap().reviewer, "ref-bob-B");
+            assert_eq!(
+                ev_third.referee.as_ref().unwrap().verdict,
+                RefereeVerdict::Fail
+            );
+        }
+
+        // 3. Swap (main<->dst) routes Bob's FAIL on main/alpha strictly to dst/alpha.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "tmp",
+                "Tmp",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Card A", STMT_A, PROOF_A);
+            write_test_card_md(&alice, "dst", "alpha", "Card B", STMT_B, PROOF_B);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-A",
+                "ok",
+            );
+            record_test_referee(
+                &alice,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-B",
+                "ok",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init swap"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-A",
+                "fail A",
+            );
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            move_test_card_git(&alice, "main", "tmp", "alpha");
+            move_test_card_git(&alice, "dst", "main", "alpha");
+            move_test_card_git(&alice, "tmp", "dst", "alpha");
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            let ws_a = Workspace::load(&alice).unwrap();
+            let ev_main = ws_a.load_evidence("main", "alpha");
+            let ev_dst = ws_a.load_evidence("dst", "alpha");
+            assert_eq!(ev_main.referee.as_ref().unwrap().reviewer, "ref-init-B");
+            assert_eq!(
+                ev_main.referee.as_ref().unwrap().verdict,
+                RefereeVerdict::Pass
+            );
+            assert_eq!(ev_dst.referee.as_ref().unwrap().reviewer, "ref-bob-A");
+            assert_eq!(
+                ev_dst.referee.as_ref().unwrap().verdict,
+                RefereeVerdict::Fail
+            );
+        }
+    });
+}
+
+#[test]
+fn sync_card_move_handles_rename_add_collision_and_both_renamed_fail() {
+    const STMT_A: &str =
+        "For every integer $n \\ge 1$, the identity $n + 0 = n$ holds in $\\mathbb{Z}$.";
+    const PROOF_A: &str =
+        "By the additive identity axiom of $\\mathbb{Z}$, $n + 0 = n$ for all $n \\ge 1$.";
+    const STMT_B: &str =
+        "For every prime $p \\ge 2$, $p$ has exactly two positive divisors in $\\mathbb{N}$.";
+    const PROOF_B: &str = "Immediate from the definition of primality over positive integers.";
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 4. Rename/add collision pauses without deleting old_ev.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Card A", STMT_A, PROOF_A);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-base",
+                "ok",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init A"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-A",
+                "fail A",
+            );
+            write_test_card_md(&bob, "dst", "alpha", "Brand New B", STMT_B, PROOF_B);
+            record_test_referee(
+                &bob,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-bob-B",
+                "ok B",
+            );
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            let res = run_sync(&alice, &opts).await.unwrap();
+            assert!(matches!(res, SyncOutcome::Conflicts { .. }), "got {res:?}");
+            resolve_sync_conflict(&alice, "threads/dst/cards/alpha.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            let res2 = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(
+                    res2,
+                    SyncOutcome::Conflicts { ref conflicts, .. }
+                        if conflicts.iter().any(|c| {
+                            c.path == ".evidence/dst/alpha.json"
+                                && c.reason.contains("collided with an unrelated receipt")
+                        })
+                ),
+                "rename/add collision must pause on .evidence/dst/alpha.json without auto-merging, got {res2:?}"
+            );
+            abort_sync(&alice).await.unwrap();
+        }
+
+        // 5. Both-renamed with diff.renames=false + merge.renames=true retains dst/alpha.json and FAIL.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            git_sync_test_cmd(&alice, &["config", "diff.renames", "false"]).await;
+            git_sync_test_cmd(&alice, &["config", "merge.renames", "true"]).await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Alpha", STMT_A, PROOF_A);
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "main", "alpha", false).unwrap();
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "base"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            move_test_card_git(&bob, "main", "dst", "alpha");
+            record_test_referee(
+                &bob,
+                "dst",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob",
+                "fatal",
+            );
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            let ev = Workspace::load(&alice)
+                .unwrap()
+                .load_evidence("dst", "alpha");
+            assert_eq!(ev.referee.as_ref().unwrap().verdict, RefereeVerdict::Fail);
+        }
+    });
+}
+
+#[test]
+fn sync_renamed_evidence_semantic_conflict_resolve_keep_mine_and_theirs() {
+    const STMT: &str =
+        "For every integer $n \\ge 1$, the identity $n + 0 = n$ holds in $\\mathbb{Z}$.";
+    const PROOF: &str =
+        "By the additive identity axiom of $\\mathbb{Z}$, $n + 0 = n$ for all $n \\ge 1$.";
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        for side in [ConflictSide::Theirs, ConflictSide::Mine] {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Alpha", STMT, PROOF);
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init alpha"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            // Bob records a legacy v1 lock (no locked_interface_hash) plus FAIL on main/alpha.
+            let ws_b = Workspace::load(&bob).unwrap();
+            lock_card_statement(&ws_b, "main", "alpha", false).unwrap();
+            let ev_path_b = bob.join(".evidence/main/alpha.json");
+            let mut val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&ev_path_b).unwrap()).unwrap();
+            val.as_object_mut().unwrap().remove("locked_interface_hash");
+            fs::write(&ev_path_b, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob",
+                "FAIL",
+            );
+            git_sync_test_cmd(&bob, &["add", "-A"]).await;
+            git_sync_test_cmd(&bob, &["commit", "-m", "bob v1 lock + fail"]).await;
+            git_sync_test_cmd(&bob, &["push"]).await;
+
+            // Alice moves main/alpha -> dst/alpha and records a v2 lock on dst/alpha.
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "dst", "alpha", false).unwrap();
+
+            let paused = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(paused, SyncOutcome::Conflicts { .. }),
+                "expected semantic lock conflict for side={side:?}, got {paused:?}"
+            );
+            resolve_sync_conflict(&alice, ".evidence/dst/alpha.json", side)
+                .await
+                .unwrap();
+            assert!(
+                alice.join(".evidence/dst/alpha.json").is_file(),
+                "resolving renamed evidence with {side:?} must materialize dst/alpha.json"
+            );
+            assert!(
+                !alice.join(".evidence/main/alpha.json").exists(),
+                "resolving renamed evidence with {side:?} must remove old main/alpha.json"
+            );
+            let resumed = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(resumed, SyncOutcome::Synced { pushed: true, .. }),
+                "resume after {side:?} must finish cleanly without looping, got {resumed:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn sync_broken_lock_fingerprint_spool_refs_and_merged_main_resume_gate() {
+    const STMT: &str =
+        "For every integer $n \\ge 1$, the identity $n + 0 = n$ holds in $\\mathbb{Z}$.";
+    const PROOF: &str =
+        "By the additive identity axiom of $\\mathbb{Z}$, $n + 0 = n$ for all $n \\ge 1$.";
+    let base_opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+    let override_opts = SyncOptions {
+        allow_broken_lock: true,
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 1. Fingerprint match: once Alice overrides lock on origin/main, Bob cannot silently
+        //    mutate the locked statement to a brand-new hash without --allow-broken-lock.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            write_test_card_md(&alice, "main", "c1", "Locked", STMT, PROOF);
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "main", "c1", false).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &base_opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            let p_a = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &p_a,
+                fs::read_to_string(&p_a).unwrap().replace("$n + 0 = n$", "$n + 0 \\ge n$"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &override_opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(matches!(
+                run_sync(&bob, &base_opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+
+            let p_b = bob.join("threads/main/cards/c1.md");
+            fs::write(
+                &p_b,
+                fs::read_to_string(&p_b).unwrap().replace("$n + 0 \\ge n$", "$n \\in \\mathbb{Z}$"),
+            )
+            .unwrap();
+            let err = run_sync(&bob, &base_opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("main/c1") && err.to_ascii_lowercase().contains("lock"),
+                "brand-new mutation to already-broken remote lock must be rejected, got: {err}"
+            );
+        }
+
+        // 2. Spool-pinned v2 lock: remote repo blobs (not working tree) govern spool pins in sync.
+        {
+            let (tmp, bare, alice, bob) = setup_pair_clones().await;
+            let carol = tmp.path().join("carol");
+            let dummy_sha = "0".repeat(64);
+            fs::write(
+                alice.join("spools.toml"),
+                format!("[spools.mydefs]\npack_name = \"mydefs\"\nkind = \"cards\"\nversion = \"0.1.0\"\nfile_sha256 = \"{dummy_sha}\"\ncontent_hash = \"{dummy_sha}\"\ntrust = \"trusted\"\n"),
+            )
+            .unwrap();
+            fs::create_dir_all(alice.join(".evidence/_spools")).unwrap();
+            fs::write(
+                alice.join(".evidence/_spools/mydefs.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "pack_name": "mydefs",
+                    "spool_file_sha256": dummy_sha,
+                    "pins": {
+                        "group-def": {
+                            "kind": "definition",
+                            "interface_hash": "hash-group-def-v1",
+                            "state": "verified",
+                            "title": "Group Def"
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "spcard", "Spool Card", STMT, PROOF);
+            let sp_path = alice.join("threads/main/cards/spcard.md");
+            fs::write(
+                &sp_path,
+                fs::read_to_string(&sp_path)
+                    .unwrap()
+                    .replace("deps = []", "deps = [\"@mydefs/group-def\"]"),
+            )
+            .unwrap();
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "main", "spcard", false).unwrap();
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init spool locked"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+            git_sync_test_cmd(
+                tmp.path(),
+                &["clone", bare.to_str().unwrap(), carol.to_str().unwrap()],
+            )
+            .await;
+            git_sync_test_cmd(&carol, &["config", "user.name", "Carol"]).await;
+            git_sync_test_cmd(&carol, &["config", "user.email", "carol@example.com"]).await;
+
+            // Dropping the pinned spool dep breaks the v2 interface lock and must fail sync.
+            let bob_sp = bob.join("threads/main/cards/spcard.md");
+            fs::write(
+                &bob_sp,
+                fs::read_to_string(&bob_sp)
+                    .unwrap()
+                    .replace("deps = [\"@mydefs/group-def\"]", "deps = []"),
+            )
+            .unwrap();
+            let err = run_sync(&bob, &base_opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("main/spcard") && err.to_ascii_lowercase().contains("lock"),
+                "dropping spool dep on locked card must fail sync without override, got: {err}"
+            );
+
+            // Once Alice overrides once, Carol editing an unrelated card must not deadlock.
+            fs::write(
+                &sp_path,
+                fs::read_to_string(&sp_path).unwrap().replace("$n + 0 = n$", "$n + 0 = n + 0$"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &override_opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            create_card(&carol, "main", "other", "Other", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(&carol, &base_opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+        }
+
+        // 3. Resuming a feature-branch conflict after origin/main was already merged accepts
+        //    remaining_targets remote broken locks cleanly.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            write_test_card_md(&alice, "main", "locked", "Locked", STMT, PROOF);
+            write_test_card_md(&alice, "main", "shared", "Shared", STMT, PROOF);
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "main", "locked", false).unwrap();
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&alice, &["checkout", "-b", "feat"]).await;
+            git_sync_test_cmd(&alice, &["push", "-u", "origin", "feat"]).await;
+
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+            let bob_locked = bob.join("threads/main/cards/locked.md");
+            fs::write(
+                &bob_locked,
+                fs::read_to_string(&bob_locked)
+                    .unwrap()
+                    .replace(STMT, &format!("Broken on main: {STMT}")),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&bob, &override_opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            git_sync_test_cmd(&bob, &["checkout", "feat"]).await;
+            let bob_shared = bob.join("threads/main/cards/shared.md");
+            fs::write(
+                &bob_shared,
+                fs::read_to_string(&bob_shared)
+                    .unwrap()
+                    .replace(STMT, &format!("Bob feat: {STMT}")),
+            )
+            .unwrap();
+            git_sync_test_cmd(&bob, &["add", "-A"]).await;
+            git_sync_test_cmd(&bob, &["commit", "-m", "bob feat"]).await;
+            git_sync_test_cmd(&bob, &["push", "origin", "feat"]).await;
+
+            git_sync_test_cmd(&alice, &["fetch", "origin"]).await;
+            git_sync_test_cmd(&alice, &["merge", "--no-edit", "origin/main"]).await;
+            let a_shared = alice.join("threads/main/cards/shared.md");
+            fs::write(
+                &a_shared,
+                fs::read_to_string(&a_shared)
+                    .unwrap()
+                    .replace(STMT, &format!("Alice feat: {STMT}")),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &base_opts).await.unwrap(),
+                SyncOutcome::Conflicts { .. }
+            ));
+            resolve_sync_conflict(&alice, "threads/main/cards/shared.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            let resumed = run_sync(&alice, &base_opts).await.unwrap();
+            assert!(
+                matches!(resumed, SyncOutcome::Synced { pushed: true, .. }),
+                "resume with remaining_targets broken lock must succeed, got {resumed:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn sync_criss_cross_merge_fails_closed_on_multiple_merge_bases() {
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+        fs::write(
+            alice.join("conventions.toml"),
+            "[symbols.x]\nsymbol = '$X$'\ndefinition = 'X1'\n",
+        )
+        .unwrap();
+        git_sync_test_cmd(&alice, &["add", "conventions.toml"]).await;
+        git_sync_test_cmd(&alice, &["commit", "-m", "A1"]).await;
+        git_sync_test_cmd(&alice, &["push", "origin", "HEAD:refs/heads/tmp-a1"]).await;
+
+        fs::write(
+            bob.join("conventions.toml"),
+            "[symbols.y]\nsymbol = '$Y$'\ndefinition = 'Y1'\n",
+        )
+        .unwrap();
+        git_sync_test_cmd(&bob, &["add", "conventions.toml"]).await;
+        git_sync_test_cmd(&bob, &["commit", "-m", "B1"]).await;
+        git_sync_test_cmd(&bob, &["push", "origin", "HEAD:refs/heads/tmp-b1"]).await;
+
+        git_sync_test_cmd(&alice, &["fetch", "origin"]).await;
+        let _ = run_git_ok(&alice, &["merge", "--no-commit", "origin/tmp-b1"], None).await;
+        fs::write(
+            alice.join("conventions.toml"),
+            "[symbols.x]\nsymbol = '$X$'\ndefinition = 'X1'\n",
+        )
+        .unwrap();
+        git_sync_test_cmd(&alice, &["add", "conventions.toml"]).await;
+        git_sync_test_cmd(&alice, &["commit", "-m", "A2"]).await;
+
+        git_sync_test_cmd(&bob, &["fetch", "origin"]).await;
+        let _ = run_git_ok(&bob, &["merge", "--no-commit", "origin/tmp-a1"], None).await;
+        fs::write(
+            bob.join("conventions.toml"),
+            "[symbols.y]\nsymbol = '$Y$'\ndefinition = 'Y1'\n",
+        )
+        .unwrap();
+        git_sync_test_cmd(&bob, &["add", "conventions.toml"]).await;
+        git_sync_test_cmd(&bob, &["commit", "-m", "B2"]).await;
+
+        assert!(matches!(
+            run_sync(&alice, &opts).await.unwrap(),
+            SyncOutcome::Synced { pushed: true, .. }
+        ));
+        let err = run_sync(&bob, &opts).await.unwrap_err().to_string();
+        assert!(
+            err.contains("multiple merge bases") || err.contains("criss-cross"),
+            "criss-cross history must fail closed, got: {err}"
+        );
+    });
+}
+
+#[test]
+fn sync_structural_gates_block_dangling_exports_bad_paper_toml_zero_thread_index_and_corrupt_spool_pins()
+ {
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 1. Dangling thread.toml export
+        {
+            let (_tmp, _bare, alice, _bob) = setup_pair_clones().await;
+            let tt = alice.join("threads/main/thread.toml");
+            let tt_raw = fs::read_to_string(&tt).unwrap();
+            let updated_tt = if tt_raw.contains("exports = []") {
+                tt_raw.replace("exports = []", "exports = [\"missing-card\"]")
+            } else {
+                format!("exports = [\"missing-card\"]\n{tt_raw}")
+            };
+            fs::write(&tt, updated_tt).unwrap();
+            let err = run_sync(&alice, &opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("missing-card"),
+                "expected dangling export block, got: {err}"
+            );
+        }
+
+        // 2. Duplicate [format] table in manuscripts/p1/paper.toml
+        {
+            let (_tmp, _bare, alice, _bob) = setup_pair_clones().await;
+            fs::create_dir_all(alice.join("manuscripts/p1")).unwrap();
+            fs::write(
+                alice.join("manuscripts/p1/paper.toml"),
+                "title = \"P1\"\n[format]\nfont_size = \"11pt\"\n[format]\nfont_size = \"12pt\"\n",
+            )
+            .unwrap();
+            let err = run_sync(&alice, &opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("paper.toml"),
+                "expected paper.toml block, got: {err}"
+            );
+        }
+
+        // 3. Malformed library/index.toml in a 0-thread workspace
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let bare = tmp.path().join("origin.git");
+            let alice = tmp.path().join("alice");
+            fs::create_dir_all(&bare).unwrap();
+            git_sync_test_cmd(&bare, &["init", "--bare", "-b", "main"]).await;
+            init_workspace(&alice, "zero", "main", VerificationMode::Informal).unwrap();
+            fs::remove_dir_all(alice.join("threads")).unwrap();
+            fs::create_dir_all(alice.join("library")).unwrap();
+            fs::write(
+                alice.join("library/index.toml"),
+                "[sources.broken\ncitation = 'bad'\n",
+            )
+            .unwrap();
+            git_sync_test_cmd(&alice, &["init", "-b", "main"]).await;
+            git_sync_test_cmd(&alice, &["config", "user.name", "Alice"]).await;
+            git_sync_test_cmd(&alice, &["config", "user.email", "alice@example.com"]).await;
+            git_sync_test_cmd(&alice, &["remote", "add", "origin", bare.to_str().unwrap()]).await;
+            let err = run_sync(&alice, &opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("library/index.toml"),
+                "expected index.toml block, got: {err}"
+            );
+        }
+
+        // 4. Corrupt uncited .evidence/_spools/packa.json blocked by sync AND thread evaluation
+        {
+            let (_tmp, _bare, alice, _bob) = setup_pair_clones().await;
+            fs::create_dir_all(alice.join(".evidence/_spools")).unwrap();
+            fs::write(
+                alice.join(".evidence/_spools/packa.json"),
+                "{not valid json",
+            )
+            .unwrap();
+            let ws = Workspace::load(&alice).unwrap();
+            let eval = crate::merkle::evaluate_workspace(&ws);
+            assert!(
+                eval.threads["main"]
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("packa.json")),
+                "thread diagnostics must surface corrupt spool pin file, got {:?}",
+                eval.threads["main"].diagnostics
+            );
+            let err = run_sync(&alice, &opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("packa.json"),
+                "expected corrupt spool pin block, got: {err}"
+            );
+        }
+    });
+}
+
+#[test]
+fn sync_deleted_card_drops_orphan_receipt_skips_on_parse_error_and_unwinds_premerge_autocommit() {
+    const STMT: &str = "For every integer $k \\ge 1$, $2k \\ge 2$ holds in $\\mathbb{Z}$.";
+    const PROOF: &str = "Multiplying $k \\ge 1$ by the positive integer $2$ gives $2k \\ge 2$.";
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 1. Deleted card + receipt-only update removes orphan receipt cleanly.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            write_test_card_md(&alice, "main", "tmpc", "Temp", STMT, PROOF);
+            record_test_referee(
+                &alice,
+                "main",
+                "tmpc",
+                RefereeVerdict::Pass,
+                "ref-init",
+                "ok",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "add tmpc"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            record_test_referee(
+                &alice,
+                "main",
+                "tmpc",
+                RefereeVerdict::Gap,
+                "ref-alice",
+                "gap",
+            );
+            fs::remove_file(bob.join("threads/main/cards/tmpc.md")).unwrap();
+            fs::remove_file(bob.join(".evidence/main/tmpc.json")).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(!bob.join("threads/main/cards/tmpc.md").exists());
+            assert!(!bob.join(".evidence/main/tmpc.json").exists());
+        }
+
+        // 2. Card frontmatter parse error during resume must NOT delete or git-rm its receipt.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            write_test_card_md(&alice, "main", "c1", "C1", STMT, PROOF);
+            record_test_referee(&alice, "main", "c1", RefereeVerdict::Pass, "ref-init", "ok");
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init c1"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            fs::remove_file(bob.join("threads/main/cards/c1.md")).unwrap();
+            fs::remove_file(bob.join(".evidence/main/c1.json")).unwrap();
+            git_sync_test_cmd(&bob, &["add", "-A"]).await;
+            git_sync_test_cmd(&bob, &["commit", "-m", "bob rm c1"]).await;
+            git_sync_test_cmd(&bob, &["push"]).await;
+
+            write_test_card_md(
+                &alice,
+                "main",
+                "c1",
+                "C1 Updated",
+                STMT,
+                &format!("{PROOF} More."),
+            );
+            record_test_referee(
+                &alice,
+                "main",
+                "c1",
+                RefereeVerdict::Gap,
+                "ref-alice",
+                "gap",
+            );
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Conflicts { .. }
+            ));
+            resolve_sync_conflict(&alice, "threads/main/cards/c1.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            fs::write(
+                alice.join("threads/main/cards/c1.md"),
+                "+++\ntitle = \"Broken\nkind = \"claim\"\n+++\n\n## Statement\nOops\n",
+            )
+            .unwrap();
+            let err = run_sync(&alice, &opts).await.unwrap_err().to_string();
+            assert!(!err.is_empty());
+            assert!(
+                alice.join(".evidence/main/c1.json").is_file(),
+                "parse error on card must never delete its evidence receipt"
+            );
+            let ev_status = run_git_ok(&alice, &["status", "--short", ".evidence"], None)
+                .await
+                .unwrap();
+            assert!(
+                ev_status.trim().is_empty(),
+                "parse error must not stage git rm on evidence, got: {ev_status}"
+            );
+            abort_sync(&alice).await.unwrap();
+        }
+
+        // 3. Pre-merge failure (untracked file collision) unwinds synthetic auto-commit on HEAD.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            fs::write(bob.join("collide.txt"), "remote version\n").unwrap();
+            git_sync_test_cmd(&bob, &["add", "collide.txt"]).await;
+            git_sync_test_cmd(&bob, &["commit", "-m", "add collide"]).await;
+            git_sync_test_cmd(&bob, &["push"]).await;
+
+            let head_before = run_git_ok(&alice, &["rev-parse", "HEAD"], None)
+                .await
+                .unwrap()
+                .trim()
+                .to_string();
+            let c1 = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &c1,
+                format!("{}\nLocal note.\n", fs::read_to_string(&c1).unwrap()),
+            )
+            .unwrap();
+            fs::write(alice.join("collide.txt"), "local untracked\n").unwrap();
+            let err = run_sync(&alice, &opts).await.unwrap_err().to_string();
+            assert!(!err.is_empty());
+            let head_after = run_git_ok(&alice, &["rev-parse", "HEAD"], None)
+                .await
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(
+                head_before, head_after,
+                "pre-merge sync failure must unwind synthetic auto-commit back to working tree"
+            );
+        }
+    });
+}
+
+#[test]
+fn sync_chained_move_conflict_resolve_and_cross_side_chain_pause() {
+    const STMT_A: &str = "For every integer $n \\ge 1$, the additive identity $n + 0 = n$ holds in $\\mathbb{Z}$.\n\
+More generally, every monoid $(M, +, 0)$ satisfies $x + 0 = x$ and $0 + x = x$ for all $x \\in M$.\n\
+In particular, iterated addition by zero preserves every element of $\\mathbb{Z}$.\n\
+This statement belongs strictly to Card Alpha and discusses additive identities.";
+    const PROOF_A: &str = "By the additive identity axiom of the ring of integers $\\mathbb{Z}$, $n + 0 = n$ for all $n \\ge 1$.\n\
+Applying associativity inductively shows that adding $k$ copies of $0$ leaves $n$ unchanged.\n\
+Checking the base case $k = 0$ is immediate by reflexivity, and the inductive step uses $x + 0 = x$.\n\
+Hence every finite sum of zeros added to $n$ equals $n$ in $\\mathbb{Z}$.";
+    const STMT_B: &str = "For every prime $p \\ge 2$, $p$ has exactly two positive divisors in $\\mathbb{N}$, namely $1$ and $p$.\n\
+Equivalently, whenever $p$ divides a product $ab$ of integers, $p$ divides $a$ or $p$ divides $b$.\n\
+By Euclid's theorem, there are infinitely many primes in $\\mathbb{N}$.\n\
+This statement belongs strictly to Card Beta and discusses prime factorization.";
+    const PROOF_B: &str = "Suppose $p \\ge 2$ is prime and $d \\mid p$ with $d > 0$.\n\
+By definition of primality, no proper divisor lies strictly between $1$ and $p$.\n\
+Therefore $d \\in \\{1, p\\}$, giving exactly two positive divisors.\n\
+Euclid's lemma then follows from Bezout's identity whenever $\\gcd(p, a) = 1$.";
+    let opts = SyncOptions {
+        skip_source_fetch: true,
+        pull_default_into_branch: true,
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // 1. Chained move (dst->third, main->dst) + semantic lock conflict on dst/alpha.json:
+        //    read_conflict_versions and --keep theirs must read Card A (MERGE_HEAD:main/alpha.json),
+        //    never Card B (MERGE_HEAD:dst/alpha.json).
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "third",
+                "Third",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Card A", STMT_A, PROOF_A);
+            write_test_card_md(&alice, "dst", "alpha", "Card B", STMT_B, PROOF_B);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-A",
+                "ok A",
+            );
+            record_test_referee(
+                &alice,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-B",
+                "ok B",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init A and B"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            // Bob records v1 lock (no locked_interface_hash) + FAIL on main/alpha (Card A)
+            // and PASS on dst/alpha (Card B).
+            let ws_b = Workspace::load(&bob).unwrap();
+            lock_card_statement(&ws_b, "main", "alpha", false).unwrap();
+            let ev_a_b = bob.join(".evidence/main/alpha.json");
+            let mut val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&ev_a_b).unwrap()).unwrap();
+            val.as_object_mut().unwrap().remove("locked_interface_hash");
+            fs::write(&ev_a_b, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+            record_test_referee(
+                &bob,
+                "main",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-A",
+                "Card A FAIL",
+            );
+            record_test_referee(
+                &bob,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-bob-B",
+                "Card B PASS",
+            );
+            git_sync_test_cmd(&bob, &["add", "-A"]).await;
+            git_sync_test_cmd(&bob, &["commit", "-m", "bob locks and verdicts"]).await;
+            git_sync_test_cmd(&bob, &["push"]).await;
+
+            // Alice chains dst->third, main->dst and records a v2 lock on dst/alpha (Card A).
+            move_test_card_git(&alice, "dst", "third", "alpha");
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "dst", "alpha", false).unwrap();
+
+            let paused = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(
+                    paused,
+                    SyncOutcome::Conflicts { ref conflicts, .. }
+                        if conflicts.iter().any(|c| c.path == ".evidence/dst/alpha.json")
+                ),
+                "expected conflict on .evidence/dst/alpha.json, got {paused:?}"
+            );
+
+            let (_ours_v, theirs_v, _cur) =
+                read_conflict_versions(&alice, ".evidence/dst/alpha.json")
+                    .await
+                    .unwrap();
+            let theirs_str = theirs_v.expect("theirs version must be shown for renamed conflict");
+            assert!(
+                theirs_str.contains("ref-bob-A") && !theirs_str.contains("ref-bob-B"),
+                "read_conflict_versions must show Card A's collaborator receipt, got:\n{theirs_str}"
+            );
+
+            resolve_sync_conflict(&alice, ".evidence/dst/alpha.json", ConflictSide::Theirs)
+                .await
+                .unwrap();
+            let resumed = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(resumed, SyncOutcome::Synced { pushed: true, .. }),
+                "expected clean resume, got {resumed:?}"
+            );
+
+            let ws_final = Workspace::load(&alice).unwrap();
+            let ev_dst = ws_final.load_evidence("dst", "alpha");
+            let ev_third = ws_final.load_evidence("third", "alpha");
+            assert_eq!(
+                ev_dst.referee.as_ref().unwrap().reviewer,
+                "ref-bob-A",
+                "Card A at dst/alpha must receive Card A's collaborator receipt"
+            );
+            assert_eq!(ev_dst.referee.as_ref().unwrap().verdict, RefereeVerdict::Fail);
+            assert_eq!(
+                ev_third.referee.as_ref().unwrap().reviewer,
+                "ref-bob-B",
+                "Card B at third/alpha must keep Card B's receipt"
+            );
+            assert!(!alice.join(".evidence/main/alpha.json").exists());
+        }
+
+        // 2. Cross-side chained move (HEAD moves main->dst while MERGE_HEAD moves dst->third):
+        //    must pause with a conflict rather than cross-contaminating Card B with Card A's receipt.
+        {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "dst",
+                "Dst",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            crate::workspace::create_thread_with_imports(
+                &alice,
+                "third",
+                "Third",
+                "Q",
+                VerificationMode::Informal,
+                vec![],
+            )
+            .unwrap();
+            write_test_card_md(&alice, "main", "alpha", "Card A", STMT_A, PROOF_A);
+            write_test_card_md(&alice, "dst", "alpha", "Card B", STMT_B, PROOF_B);
+            record_test_referee(
+                &alice,
+                "main",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-A",
+                "ok A",
+            );
+            record_test_referee(
+                &alice,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-init-B",
+                "ok B",
+            );
+            git_sync_test_cmd(&alice, &["add", "-A"]).await;
+            git_sync_test_cmd(&alice, &["commit", "-m", "init cross-side"]).await;
+            git_sync_test_cmd(&alice, &["push"]).await;
+            git_sync_test_cmd(&bob, &["pull", "--ff-only"]).await;
+
+            // Bob moves B (dst->third) and records FAIL on Card B.
+            move_test_card_git(&bob, "dst", "third", "alpha");
+            record_test_referee(
+                &bob,
+                "third",
+                "alpha",
+                RefereeVerdict::Fail,
+                "ref-bob-B",
+                "fail B",
+            );
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Alice deletes B and moves A (main->dst), recording PASS on Card A.
+            fs::remove_file(alice.join("threads/dst/cards/alpha.md")).unwrap();
+            fs::remove_file(alice.join(".evidence/dst/alpha.json")).unwrap();
+            move_test_card_git(&alice, "main", "dst", "alpha");
+            record_test_referee(
+                &alice,
+                "dst",
+                "alpha",
+                RefereeVerdict::Pass,
+                "ref-alice-A",
+                "ok A",
+            );
+
+            let res = run_sync(&alice, &opts).await.unwrap();
+            assert!(
+                matches!(
+                    res,
+                    SyncOutcome::Conflicts { ref conflicts, .. }
+                        if conflicts
+                            .iter()
+                            .any(|c| c.reason.contains("overlaps another move on the opposite branch"))
+                ),
+                "cross-side chained move must pause with explicit conflict, got {res:?}"
+            );
+            abort_sync(&alice).await.unwrap();
+        }
+    });
+}

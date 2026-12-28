@@ -46,6 +46,7 @@ fn apply_json_merge_outcome<T: serde::Serialize>(
     outcome: MergeOutcome<T>,
     has_ours: bool,
     has_theirs: bool,
+    rm_old_on_clean: Option<String>,
 ) -> Result<()> {
     match outcome {
         MergeOutcome::Clean(merged) => {
@@ -53,11 +54,17 @@ fn apply_json_merge_outcome<T: serde::Serialize>(
             atomic_write_bytes(full, body.as_bytes())?;
             sink.paths_to_add.push(path.to_string());
             sink.auto_resolved.push(path.to_string());
+            if let Some(old_ev) = rm_old_on_clean {
+                sink.paths_to_rm.push(old_ev);
+            }
         }
         MergeOutcome::Deleted => {
             let _ = fs::remove_file(full);
             sink.paths_to_rm.push(path.to_string());
             sink.auto_resolved.push(format!("{path} (deleted)"));
+            if let Some(old_ev) = rm_old_on_clean {
+                sink.paths_to_rm.push(old_ev);
+            }
         }
         MergeOutcome::Conflict { reasons } => {
             sink.remaining_conflicts.push(SyncConflict {
@@ -120,6 +127,21 @@ fn card_ev_path_from_card_rel(card_rel: &str) -> Option<String> {
     Some(format!(".evidence/{thread}/{card}.json"))
 }
 
+fn is_card_ev_rel(ev_rel: &str) -> bool {
+    let Some(rest) = ev_rel.strip_prefix(".evidence/") else {
+        return false;
+    };
+    let Some((thread, fname)) = rest.split_once('/') else {
+        return false;
+    };
+    !thread.is_empty()
+        && !thread.starts_with('_')
+        && !fname.contains('/')
+        && Path::new(fname)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
 pub(super) async fn detect_card_ev_renames(
     root: &Path,
     merge_base: Option<&str>,
@@ -131,12 +153,15 @@ pub(super) async fn detect_card_ev_renames(
     };
     for (side_ref, ours_renamed) in [("HEAD", true), (target_ref, false)] {
         let range = format!("{mb}..{side_ref}");
+        // Use `-B -M` so chained moves (`B -> C` + `A -> B`) and swaps (`A <-> B`) are surfaced
+        // even when a destination path still exists post-merge.
         let Ok(out) = run_git_raw(
             root,
             &[
                 "diff",
                 "--name-status",
                 "-z",
+                "-B",
                 "-M",
                 "--diff-filter=R",
                 &range,
@@ -150,6 +175,8 @@ pub(super) async fn detect_card_ev_renames(
         if !out.success() {
             continue;
         }
+        let mut side_from_cards: BTreeMap<String, String> = BTreeMap::new();
+        let mut side_from_ev_r100: Vec<(String, String)> = Vec::new();
         let mut toks = out.stdout.split('\0').filter(|s| !s.is_empty());
         while let Some(status) = toks.next() {
             if !status.starts_with('R') {
@@ -158,46 +185,133 @@ pub(super) async fn detect_card_ev_renames(
             let (Some(old_p), Some(new_p)) = (toks.next(), toks.next()) else {
                 break;
             };
-            let (Some(old_ev), Some(new_ev)) = (
+            if let (Some(old_ev), Some(new_ev)) = (
                 card_ev_path_from_card_rel(old_p),
                 card_ev_path_from_card_rel(new_p),
-            ) else {
-                continue;
-            };
-            if old_ev == new_ev {
-                continue;
+            ) {
+                if old_ev != new_ev {
+                    side_from_cards.insert(old_ev, new_ev);
+                }
+            } else if status == "R100"
+                && is_card_ev_rel(old_p)
+                && is_card_ev_rel(new_p)
+                && old_p != new_p
+            {
+                side_from_ev_r100.push((old_p.to_string(), new_p.to_string()));
             }
-            // Only pair when post-merge card moved cleanly from `old_p` to `new_p`.
-            if root.join(old_p).exists() || !root.join(new_p).exists() {
-                continue;
-            }
+        }
+        for (old_ev, new_ev) in &side_from_cards {
             by_old
                 .entry(old_ev.clone())
                 .or_default()
                 .push(CardEvRename {
-                    old_ev,
-                    new_ev,
+                    old_ev: old_ev.clone(),
+                    new_ev: new_ev.clone(),
                     ours_renamed,
                 });
+        }
+        // Fall back to exact `R100` receipt moves when card markdown files shared too much
+        // boilerplate for Git to flag a rewrite on `threads/*/cards/*.md` (chained moves/swaps).
+        for (old_ev, new_ev) in side_from_ev_r100 {
+            if !side_from_cards.contains_key(&old_ev) {
+                by_old
+                    .entry(old_ev.clone())
+                    .or_default()
+                    .push(CardEvRename {
+                        old_ev,
+                        new_ev,
+                        ours_renamed,
+                    });
+            }
         }
     }
     by_old
 }
 
+async fn read_merge_base_blob_oids(
+    root: &Path,
+    merge_base: Option<&str>,
+    paths: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(mb) = merge_base else {
+        return out;
+    };
+    if paths.is_empty() {
+        return out;
+    }
+    for chunk in paths.chunks(200) {
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+        args.extend(["ls-tree", "-z", mb, "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        let Ok(res) = run_git_raw(root, &args, None).await else {
+            continue;
+        };
+        if !res.success() {
+            continue;
+        }
+        for rec in res.stdout.split('\0').filter(|s| !s.is_empty()) {
+            let Some((meta, path)) = rec.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let _mode = parts.next();
+            let kind = parts.next();
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            if kind == Some("blob") {
+                out.insert(path.to_string(), oid.to_string());
+            }
+        }
+    }
+    out
+}
+
 enum EvidenceReadSpec {
     StageOids(UnmergedStageOids),
     CardRename(CardEvRename),
+    BothRenamed { old_ev: String, new_ev: String },
     Path(String),
+}
+
+struct PlannedEvidenceItem {
+    path: String,
+    kind: StructuredFileKind,
+    spec: EvidenceReadSpec,
+    rm_old_on_clean: Option<String>,
 }
 
 fn plan_evidence_work(
     deferred_evidence: &[(String, StructuredFileKind)],
     stage_oids: &BTreeMap<String, UnmergedStageOids>,
     renames_by_old: &BTreeMap<String, Vec<CardEvRename>>,
+    mb_oids: &BTreeMap<String, String>,
+    resolved_evidence: &BTreeSet<String>,
     sink: &mut JsonMergeSink<'_>,
-) -> Vec<(String, StructuredFileKind, EvidenceReadSpec)> {
-    let mut skip_old: BTreeSet<String> = BTreeSet::new();
-    let mut paired_new: BTreeMap<String, CardEvRename> = BTreeMap::new();
+) -> Vec<PlannedEvidenceItem> {
+    let all_new_evs: BTreeSet<&str> = renames_by_old
+        .values()
+        .flat_map(|v| v.iter().map(|c| c.new_ev.as_str()))
+        .collect();
+    let ours_new_evs: BTreeSet<&str> = renames_by_old
+        .values()
+        .flat_map(|v| {
+            v.iter()
+                .filter(|c| c.ours_renamed)
+                .map(|c| c.new_ev.as_str())
+        })
+        .collect();
+    let theirs_new_evs: BTreeSet<&str> = renames_by_old
+        .values()
+        .flat_map(|v| {
+            v.iter()
+                .filter(|c| !c.ours_renamed)
+                .map(|c| c.new_ev.as_str())
+        })
+        .collect();
+    let mut skip_paths: BTreeSet<String> = BTreeSet::new();
+    let mut paired_new: BTreeMap<String, (EvidenceReadSpec, Option<String>)> = BTreeMap::new();
 
     for (path, kind) in deferred_evidence {
         if *kind != StructuredFileKind::CardEvidenceJson {
@@ -208,7 +322,7 @@ fn plan_evidence_work(
         };
         let uniq_targets: BTreeSet<&str> = cands.iter().map(|c| c.new_ev.as_str()).collect();
         if uniq_targets.len() > 1 {
-            skip_old.insert(path.clone());
+            skip_paths.insert(path.clone());
             sink.remaining_conflicts.push(SyncConflict {
                 path: path.clone(),
                 reason: format!(
@@ -223,39 +337,124 @@ fn plan_evidence_work(
         let Some(rename) = cands.first() else {
             continue;
         };
-        skip_old.insert(path.clone());
-        sink.paths_to_rm.push(path.clone());
-        // If Git already paired the receipt rename into unmerged index stages on `new_ev`,
-        // stage OIDs carry the exact (base, ours, theirs) blobs directly.
-        if !stage_oids.contains_key(&rename.new_ev) {
-            paired_new
-                .entry(rename.new_ev.clone())
-                .or_insert_with(|| rename.clone());
-        }
-    }
-
-    let mut work: Vec<(String, StructuredFileKind, EvidenceReadSpec)> = Vec::new();
-    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
-    for (path, kind) in deferred_evidence {
-        if skip_old.contains(path) || !seen_paths.insert(path.clone()) {
+        skip_paths.insert(path.clone());
+        if resolved_evidence.contains(&rename.new_ev) {
             continue;
         }
-        let spec = if let Some(oids) = stage_oids.get(path) {
-            EvidenceReadSpec::StageOids(oids.clone())
-        } else if let Some(ren) = paired_new.remove(path) {
-            EvidenceReadSpec::CardRename(ren)
+        // Never remove `path` if another moved card is landing on `path` (chained move or swap).
+        let rm_old_on_clean = (!all_new_evs.contains(path.as_str())).then(|| path.clone());
+        let both_renamed =
+            cands.iter().any(|c| c.ours_renamed) && cands.iter().any(|c| !c.ours_renamed);
+        if both_renamed {
+            paired_new.insert(
+                rename.new_ev.clone(),
+                (
+                    EvidenceReadSpec::BothRenamed {
+                        old_ev: path.clone(),
+                        new_ev: rename.new_ev.clone(),
+                    },
+                    rm_old_on_clean,
+                ),
+            );
+            continue;
+        }
+        let cross_side_incoming = if rename.ours_renamed {
+            theirs_new_evs.contains(path.as_str())
         } else {
-            EvidenceReadSpec::Path(path.clone())
+            ours_new_evs.contains(path.as_str())
         };
-        work.push((path.clone(), *kind, spec));
+        let cross_side_outgoing = renames_by_old.get(&rename.new_ev).is_some_and(|dst_cands| {
+            dst_cands
+                .iter()
+                .any(|c| c.ours_renamed != rename.ours_renamed)
+        });
+        if cross_side_incoming || cross_side_outgoing {
+            skip_paths.insert(rename.new_ev.clone());
+            sink.remaining_conflicts.push(SyncConflict {
+                path: rename.new_ev.clone(),
+                reason: format!(
+                    "concurrent cross-side card move (`{path}` -> `{}`) overlaps another move on the opposite branch",
+                    rename.new_ev
+                ),
+                has_ours: true,
+                has_theirs: true,
+            });
+            continue;
+        }
+        if let Some(oids) = stage_oids.get(&rename.new_ev) {
+            let base_matches_old =
+                oids.0.is_some() && oids.0.as_deref() == mb_oids.get(path).map(String::as_str);
+            if base_matches_old && !renames_by_old.contains_key(&rename.new_ev) {
+                // Git genuinely paired `path -> rename.new_ev` into unmerged index stages.
+                paired_new.insert(
+                    rename.new_ev.clone(),
+                    (EvidenceReadSpec::StageOids(oids.clone()), rm_old_on_clean),
+                );
+            } else if renames_by_old.contains_key(&rename.new_ev) {
+                // Chained move (`B -> C` + `A -> B`) or swap (`A <-> B`): `stage_oids[B]` holds
+                // the outgoing card, so read `A -> B` directly via `CardRename`.
+                paired_new.insert(
+                    rename.new_ev.clone(),
+                    (
+                        EvidenceReadSpec::CardRename(rename.clone()),
+                        rm_old_on_clean,
+                    ),
+                );
+            } else {
+                // Rename/add collision: `new_ev` belongs to a different card, so pause safely
+                // without deleting `old_ev` or contaminating either card's history.
+                skip_paths.insert(rename.new_ev.clone());
+                sink.remaining_conflicts.push(SyncConflict {
+                    path: rename.new_ev.clone(),
+                    reason: format!(
+                        "concurrent card move (`{path}` -> `{}`) collided with an unrelated receipt at `{}`",
+                        rename.new_ev, rename.new_ev
+                    ),
+                    has_ours: true,
+                    has_theirs: true,
+                });
+            }
+            continue;
+        }
+        paired_new.entry(rename.new_ev.clone()).or_insert_with(|| {
+            (
+                EvidenceReadSpec::CardRename(rename.clone()),
+                rm_old_on_clean,
+            )
+        });
     }
-    for (new_ev, ren) in paired_new {
+
+    let mut work: Vec<PlannedEvidenceItem> = Vec::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    for (path, kind) in deferred_evidence {
+        if skip_paths.contains(path)
+            || resolved_evidence.contains(path)
+            || !seen_paths.insert(path.clone())
+        {
+            continue;
+        }
+        let (spec, rm_old_on_clean) = if let Some((paired_spec, rm_old)) = paired_new.remove(path) {
+            (paired_spec, rm_old)
+        } else if let Some(oids) = stage_oids.get(path) {
+            (EvidenceReadSpec::StageOids(oids.clone()), None)
+        } else {
+            (EvidenceReadSpec::Path(path.clone()), None)
+        };
+        work.push(PlannedEvidenceItem {
+            path: path.clone(),
+            kind: *kind,
+            spec,
+            rm_old_on_clean,
+        });
+    }
+    for (new_ev, (spec, rm_old_on_clean)) in paired_new {
         if seen_paths.insert(new_ev.clone()) {
-            work.push((
-                new_ev,
-                StructuredFileKind::CardEvidenceJson,
-                EvidenceReadSpec::CardRename(ren),
-            ));
+            work.push(PlannedEvidenceItem {
+                path: new_ev,
+                kind: StructuredFileKind::CardEvidenceJson,
+                spec,
+                rm_old_on_clean,
+            });
         }
     }
     work
@@ -266,6 +465,7 @@ pub(crate) async fn resolve_deferred_evidence(
     merge_base: Option<&str>,
     target_ref: &str,
     deferred_evidence: &[(String, StructuredFileKind)],
+    resolved_evidence: &BTreeSet<String>,
     auto_resolved: &mut Vec<String>,
     remaining_conflicts: &mut Vec<SyncConflict>,
 ) -> Result<()> {
@@ -274,26 +474,40 @@ pub(crate) async fn resolve_deferred_evidence(
     }
     let stage_oids = unmerged_stage_oids(root).await?;
     let renames_by_old = detect_card_ev_renames(root, merge_base, target_ref).await;
+    let mb_paths: Vec<String> = deferred_evidence
+        .iter()
+        .filter(|(p, k)| {
+            *k == StructuredFileKind::CardEvidenceJson && renames_by_old.contains_key(p)
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mb_oids = read_merge_base_blob_oids(root, merge_base, &mb_paths).await;
     let mut sink = JsonMergeSink {
         auto_resolved,
         remaining_conflicts,
         paths_to_add: Vec::new(),
         paths_to_rm: Vec::new(),
     };
-    let work = plan_evidence_work(deferred_evidence, &stage_oids, &renames_by_old, &mut sink);
+    let work = plan_evidence_work(
+        deferred_evidence,
+        &stage_oids,
+        &renames_by_old,
+        &mb_oids,
+        resolved_evidence,
+        &mut sink,
+    );
 
     // Batch all 3*M blob reads through one `git cat-file --batch` reader, preferring unmerged
     // index stage OIDs so Git-detected renames never lose either side's receipt.
     let root_buf = root.to_path_buf();
     let mb_opt = merge_base.map(str::to_string);
     let tr_str = target_ref.to_string();
-    let read_specs: Vec<(String, StructuredFileKind, EvidenceReadSpec)> = work;
     let (items, triple_blobs) = tokio::task::spawn_blocking(move || {
         let mut reader = crate::git::GitBatchReader::new(&root_buf);
-        let mut items = Vec::with_capacity(read_specs.len());
-        let mut blobs = Vec::with_capacity(read_specs.len());
-        for (path, kind, spec) in read_specs {
-            let triple = match spec {
+        let mut items = Vec::with_capacity(work.len());
+        let mut blobs = Vec::with_capacity(work.len());
+        for w in work {
+            let triple = match w.spec {
                 EvidenceReadSpec::StageOids((s1, s2, s3)) => (
                     s1.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
                     s2.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
@@ -316,6 +530,13 @@ pub(crate) async fn resolve_deferred_evidence(
                     };
                     (b, o, t)
                 }
+                EvidenceReadSpec::BothRenamed { old_ev, new_ev } => (
+                    mb_opt
+                        .as_deref()
+                        .and_then(|mb| reader.read_repo_blob_utf8(mb, &old_ev)),
+                    reader.read_repo_blob_utf8("HEAD", &new_ev),
+                    reader.read_repo_blob_utf8(&tr_str, &new_ev),
+                ),
                 EvidenceReadSpec::Path(p) => {
                     let b = mb_opt
                         .as_deref()
@@ -325,7 +546,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     (b, o, t)
                 }
             };
-            items.push((path, kind));
+            items.push((w.path, w.kind, w.rm_old_on_clean));
             blobs.push(triple);
         }
         (items, blobs)
@@ -335,7 +556,9 @@ pub(crate) async fn resolve_deferred_evidence(
     let ws_post = Workspace::load(root).ok();
     let eval_post = ws_post.as_ref().map(evaluate_workspace_with_all_legacy);
 
-    for ((path, kind), (base_txt, ours_txt, theirs_txt)) in items.iter().zip(triple_blobs) {
+    for ((path, kind, rm_old_on_clean), (base_txt, ours_txt, theirs_txt)) in
+        items.iter().zip(triple_blobs)
+    {
         let full = safe_join(root, path)?;
 
         match kind {
@@ -373,6 +596,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
+                    rm_old_on_clean.clone(),
                 )?;
             }
             StructuredFileKind::ManuscriptReceiptJson => {
@@ -411,6 +635,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
+                    None,
                 )?;
             }
             StructuredFileKind::ManuscriptSlotReceiptJson => {
@@ -446,6 +671,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
+                    None,
                 )?;
             }
             StructuredFileKind::ExcerptReceiptJson => {
@@ -479,6 +705,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
+                    None,
                 )?;
             }
             StructuredFileKind::SpoolPinsJson => {
@@ -514,6 +741,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
+                    None,
                 )?;
             }
             StructuredFileKind::ConventionsToml
@@ -574,7 +802,8 @@ fn extract_card_hashes_for_evidence(
     let card_doc = ws
         .and_then(|w| w.threads.get(thread))
         .and_then(|td| td.claims.get(card).map(|d| (td, d)));
-    let card_deleted = ws.is_some() && card_doc.is_none();
+    let card_rel = format!("threads/{thread}/cards/{card}.md");
+    let card_deleted = ws.is_some_and(|w| card_doc.is_none() && !w.root.join(&card_rel).exists());
     let (checks, specs, kind) = card_doc
         .map(|(td, d)| {
             let h = st
