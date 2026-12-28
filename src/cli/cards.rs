@@ -247,6 +247,9 @@ pub(crate) enum ClaimAction {
         thread: String,
         /// Spool item reference (`@<spool>/<id>`)
         target: String,
+        /// Optional custom card slug (defaults to valid unused spool item slug, else title slug)
+        #[arg(long)]
+        slug: Option<String>,
         /// Rewire active unlocked workspace citers from `@<spool>/<id>` to the new card
         #[arg(long)]
         rewire: bool,
@@ -895,6 +898,7 @@ fn run_convention_list(
         println!("No conventions defined in `{t}` (or workspace root).");
         return Ok(());
     }
+    println!("== Conventions for `{t}` (effective) ==");
     if let Some(ref sa) = scope.standing_assumptions {
         println!("  standing_assumptions: {sa}");
     }
@@ -1015,6 +1019,11 @@ fn run_convention_set_default(cli_root: Option<PathBuf>, args: SetDefaultArgs) -
     let ws = Workspace::load(&root)?;
     let impact = preview_ambient_scope_edit(&ws, target, &patch)?;
     if !args.custom {
+        if let Some(ref v) = v_opt
+            && let Err(w) = crate::conventions::validate_default_assignment(&k, v, false)
+        {
+            eprintln!("[WARN] {w}");
+        }
         for w in &impact.warnings {
             eprintln!("[WARN] {w}");
         }
@@ -1370,10 +1379,17 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
         ClaimAction::Adopt {
             thread,
             target,
+            slug,
             rewire,
         } => {
             let root = resolve_root(cli_root)?;
-            crate::cli::spool::run_card_adopt_helper(&root, &thread, &target, rewire)?;
+            crate::cli::spool::run_card_adopt_helper(
+                &root,
+                &thread,
+                &target,
+                slug.as_deref(),
+                rewire,
+            )?;
         }
     }
     Ok(())

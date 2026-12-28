@@ -2127,7 +2127,7 @@ pub async fn library_spools_adopt_handler(
     }
     let rewire = matches!(form.rewire.trim(), "1" | "true");
     let _g = state.evidence_lock.lock().await;
-    match adopt_spool_item_into_thread(&state.root, thread, mount, id, rewire) {
+    match adopt_spool_item_into_thread(&state.root, thread, mount, id, None, rewire) {
         Ok((slug, _, rewired)) => {
             let href = urls::card_url(thread, &slug);
             let msg = if rewired == 0 {

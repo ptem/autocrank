@@ -18,9 +18,10 @@ Spools are read-only reference packs stored outside Git (in `~/.local/share/auto
 
 1. **Pack your own settled autocrank threads:**
    ```bash
+   autocrank thread settle schemes
    autocrank spool pack schemes morphisms -o algebra.spool --name algebra --version 1.0.0
    ```
-   `spool pack` exports cards from the selected threads, bundles transitive definition stubs, copies standing assumptions, defaults, and symbols, and writes a deterministic `.spool` file.
+   `spool pack` exports cards from the selected threads (refusing cards with blocking structural or suspect-source taints, including unrefereed claims even if settled with `--allow-unrefereed`), rewrites internal `[[slug]]` links to `[[@self/<id>]]`, strips unhashed `## Notes` unless `--include-notes` is passed, bundles transitive supporting stubs, copies standing assumptions, defaults, and symbols, and writes a deterministic `.spool` file.
 
 2. **Convert an external corpus or textbook via JSONL:**
    ```bash

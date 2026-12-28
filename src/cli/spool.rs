@@ -133,7 +133,7 @@ pub(crate) enum SpoolAction {
         #[arg(long)]
         force: bool,
     },
-    /// Pack settled (or specified) threads into a deterministic `.spool` file with vendored DEF stubs
+    /// Pack settled (or specified) threads into a deterministic `.spool` file with supporting stubs
     Pack {
         /// Thread slugs to include (defaults to all `settled` threads)
         threads: Vec<String>,
@@ -155,6 +155,9 @@ pub(crate) enum SpoolAction {
         /// Deterministic build timestamp override (e.g. `0` or ISO-8601)
         #[arg(long)]
         timestamp: Option<String>,
+        /// Include unhashed `## Notes` inside packed item bodies (stripped by default)
+        #[arg(long = "include-notes")]
+        include_notes: bool,
     },
     /// Build a deterministic `.spool` file from a JSONL interchange stream (use `-` for stdin)
     Import {
@@ -800,6 +803,7 @@ async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction)
             cite_key,
             citation,
             timestamp,
+            include_notes,
         } => {
             let res = spool_pack(
                 root,
@@ -811,10 +815,11 @@ async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction)
                     cite_key,
                     citation,
                     built_at: timestamp,
+                    include_notes,
                 },
             )?;
             println!(
-                "Packed `{}` -> {} ({} exported, {} vendored DEF stubs, sha256 {}, content {})",
+                "Packed `{}` -> {} ({} exported, {} non-exported stubs, sha256 {}, content {})",
                 res.pack_name,
                 res.out_path.display(),
                 res.summary.exported_items,
@@ -1179,16 +1184,18 @@ pub(crate) fn run_unified_suspect_command(
     bail!("`suspect` expects `@<spool>/<id>` or `<source>#<excerpt>`")
 }
 
-/// Helper used by `autocrank card adopt <thread> <ref> [--rewire]` and `autocrank link --auto`.
+/// Helper used by `autocrank card adopt <thread> <ref> [--slug <slug>] [--rewire]` and `autocrank link --auto`.
 pub(crate) fn run_card_adopt_helper(
     root: &std::path::Path,
     thread: &str,
     target: &str,
+    slug: Option<&str>,
     rewire: bool,
 ) -> Result<()> {
     let (mount, item_id) = parse_spool_ref(target)
         .ok_or_else(|| anyhow!("`card adopt` expects an `@<spool>/<id>` reference"))?;
-    let (slug, path, rewired) = adopt_spool_item_into_thread(root, thread, mount, item_id, rewire)?;
+    let (slug, path, rewired) =
+        adopt_spool_item_into_thread(root, thread, mount, item_id, slug, rewire)?;
     println!(
         "Adopted `@{mount}/{item_id}` into `{thread}/{slug}` ({}; rewired {rewired} citer(s)).",
         path.display()

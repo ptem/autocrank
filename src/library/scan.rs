@@ -92,15 +92,21 @@ pub(super) fn dir_has_tex_files(dir: &Path) -> bool {
 
 /// Extract page-indexed text using `pdftotext` if installed. Returns relative cache path only if
 /// the PDF actually has a usable text layer (not an image-only scan).
+pub(super) enum PdfTextProbe {
+    Extracted(String),
+    SparseOrScan,
+    ToolMissing(String),
+}
+
 pub(super) async fn try_extract_pdf_pages(
     lib_dir: &Path,
     slug: &str,
     pdf_path: &Path,
-) -> Option<String> {
+) -> PdfTextProbe {
     const PDFTOTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const PDFTOTEXT_MAX_BYTES: usize = 16 * 1024 * 1024;
     if !is_valid_slug(slug) {
-        return None;
+        return PdfTextProbe::SparseOrScan;
     }
     let pdf_canon = pdf_path
         .canonicalize()
@@ -120,7 +126,10 @@ pub(super) async fn try_extract_pdf_pages(
         env_profile: crate::sandbox::RunnerEnvProfile::PdfParser,
         env_root: None,
     };
-    let args = vec![pdf_canon.to_str()?.to_string(), "-".to_string()];
+    let Some(pdf_str) = pdf_canon.to_str() else {
+        return PdfTextProbe::SparseOrScan;
+    };
+    let args = vec![pdf_str.to_string(), "-".to_string()];
     let prepared = match crate::sandbox::prepare_sandboxed_command(
         &sb_spec,
         &sb_cfg,
@@ -134,10 +143,10 @@ pub(super) async fn try_extract_pdf_pages(
                 "warning: pdftotext skipped for {} ({e})",
                 pdf_path.display()
             );
-            return None;
+            return PdfTextProbe::ToolMissing(format!("{e:#}"));
         }
     };
-    let outcome = crate::subprocess::run_command_bounded_with_policy(
+    let outcome = match crate::subprocess::run_command_bounded_with_policy(
         prepared.command,
         None,
         Some(PDFTOTEXT_TIMEOUT),
@@ -147,12 +156,24 @@ pub(super) async fn try_extract_pdf_pages(
         },
     )
     .await
-    .ok()?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let is_missing = e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            });
+            if is_missing {
+                return PdfTextProbe::ToolMissing(format!("{e:#}"));
+            }
+            return PdfTextProbe::SparseOrScan;
+        }
+    };
     let crate::subprocess::RunOutcome::Completed { status, stdout, .. } = outcome else {
-        return None;
+        return PdfTextProbe::SparseOrScan;
     };
     if !status.success() {
-        return None;
+        return PdfTextProbe::SparseOrScan;
     }
     let bounded_slice = if stdout.len() >= PDFTOTEXT_MAX_BYTES {
         match stdout.iter().rposition(|&b| b == b'\x0c') {
@@ -165,12 +186,16 @@ pub(super) async fn try_extract_pdf_pages(
     let text = String::from_utf8_lossy(bounded_slice);
     let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
     if non_ws < 120 {
-        return None;
+        return PdfTextProbe::SparseOrScan;
     }
     let cache_dir = lib_dir.join("cache");
-    fs::create_dir_all(&cache_dir).ok()?;
+    if fs::create_dir_all(&cache_dir).is_err() {
+        return PdfTextProbe::SparseOrScan;
+    }
     let rel = format!("cache/{slug}.pages.txt");
-    let dest = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")).ok()?;
+    let Ok(dest) = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")) else {
+        return PdfTextProbe::SparseOrScan;
+    };
     let mut formatted = String::new();
     for (idx, page) in text.split('\x0c').enumerate() {
         if page.trim().is_empty() {
@@ -178,8 +203,10 @@ pub(super) async fn try_extract_pdf_pages(
         }
         formatted.push_str(&format!("=== PAGE {} ===\n{}\n", idx + 1, page.trim()));
     }
-    fs::write(dest, formatted).ok()?;
-    Some(rel)
+    if fs::write(dest, formatted).is_err() {
+        return PdfTextProbe::SparseOrScan;
+    }
+    PdfTextProbe::Extracted(rel)
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {

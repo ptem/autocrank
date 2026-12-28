@@ -1,6 +1,6 @@
 use super::scan::{
-    dir_has_tex_files, scan_source_artifacts, scan_source_artifacts_sync_preserving_pdf,
-    try_extract_pdf_pages,
+    PdfTextProbe, dir_has_tex_files, scan_source_artifacts,
+    scan_source_artifacts_sync_preserving_pdf, try_extract_pdf_pages,
 };
 use super::{
     MAX_BIBTEX_FETCH_BYTES, MAX_TRANSCRIPT_BYTES, has_pdf_magic, is_kerodon_source, is_kerodon_url,
@@ -119,7 +119,16 @@ pub(super) async fn sync_pdf_text_cache(
         remove_local_text_cache(lib_dir, slug);
         None
     } else {
-        try_extract_pdf_pages(lib_dir, slug, pdf_path).await
+        match try_extract_pdf_pages(lib_dir, slug, pdf_path).await {
+            PdfTextProbe::Extracted(rel) => Some(rel),
+            PdfTextProbe::SparseOrScan => None,
+            PdfTextProbe::ToolMissing(msg) => {
+                eprintln!(
+                    "warning: pdftotext not found ({msg}); PDF text index skipped for `{slug}` (install poppler-utils or enter nix develop)"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -844,7 +853,17 @@ async fn register_pdf_source(
         remove_local_text_cache(&lib_dir, reg.slug);
         None
     } else {
-        try_extract_pdf_pages(&lib_dir, reg.slug, &dest).await
+        match try_extract_pdf_pages(&lib_dir, reg.slug, &dest).await {
+            PdfTextProbe::Extracted(rel) => Some(rel),
+            PdfTextProbe::SparseOrScan => None,
+            PdfTextProbe::ToolMissing(msg) => {
+                let _ = fs::remove_file(&dest);
+                bail!(
+                    "pdftotext is required to index `{}` ({msg}); install poppler-utils, enter `nix develop`, or pass `--scanned` if this PDF is a scan",
+                    reg.slug
+                );
+            }
+        }
     };
     let provenance = if opts.unrefereed {
         SourceProvenance::UnrefereedPreprint
@@ -1169,7 +1188,15 @@ pub async fn attach_local_pdf(
         remove_local_text_cache(&lib_dir, source_id);
         None
     } else {
-        try_extract_pdf_pages(&lib_dir, source_id, &dest).await
+        match try_extract_pdf_pages(&lib_dir, source_id, &dest).await {
+            PdfTextProbe::Extracted(rel) => Some(rel),
+            PdfTextProbe::SparseOrScan => None,
+            PdfTextProbe::ToolMissing(msg) => {
+                bail!(
+                    "pdftotext is required to index `{source_id}` ({msg}); install poppler-utils, enter `nix develop`, or pass `--scanned` if this PDF is a scan"
+                );
+            }
+        }
     };
 
     let target_prov = if existing.provenance == SourceProvenance::UnrefereedPreprint {

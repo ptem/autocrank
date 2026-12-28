@@ -275,12 +275,17 @@ fn render_card_prereqs_context(
             }
         } else if let (Some(dc), Some(dst)) = (ws.card(&dt, &dc_id), ws_eval.card(&dt, &dc_id)) {
             let st_one = dc.statement_section.replace('\n', " ");
+            let preview = if st_one.chars().count() > cap {
+                format!(
+                    "{}…",
+                    st_one.chars().take(cap).collect::<String>().trim_end()
+                )
+            } else {
+                st_one
+            };
             out.push_str(&format!(
-                "- `{label_id}` [{}, {depth_tag}, {}]: {} — {}\n",
-                dst.label,
-                dst.short_hash,
-                dc.frontmatter.title,
-                st_one.chars().take(cap).collect::<String>()
+                "- `{label_id}` [{}, {depth_tag}, {}]: {} — {preview}\n",
+                dst.label, dst.short_hash, dc.frontmatter.title,
             ));
         } else {
             out.push_str(&format!("- `{label_id}` [MISSING, {depth_tag}]\n"));

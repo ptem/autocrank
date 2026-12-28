@@ -74,6 +74,8 @@ pub struct SpoolPackOptions {
     pub cite_key: Option<String>,
     pub citation: Option<String>,
     pub built_at: Option<String>,
+    /// Include unhashed `## Notes` inside packed item bodies (stripped by default).
+    pub include_notes: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -813,6 +815,86 @@ fn vendor_external_spool_defs(
 
 /// Pack settled (or explicitly selected) threads from this workspace into a deterministic
 /// `kind = "cards"` `.spool` file with vendored transitive `DEF` stubs.
+fn try_rewrite_wikilink_at(
+    text: &str,
+    i: usize,
+    owner_thread: &str,
+    packed_ids: &BTreeMap<(String, String), String>,
+) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if !text[i..].starts_with("[[") || crate::katex_lint::is_escaped_backslash_parity(bytes, i) {
+        return None;
+    }
+    let line_end = text[i + 2..].find('\n').map_or(n, |rel| i + 2 + rel);
+    let rel_end = text[i + 2..line_end].find("]]")?;
+    let inner = &text[i + 2..i + 2 + rel_end];
+    if inner.contains('[') || inner.contains(']') {
+        return None;
+    }
+    let (target, label_opt) = match inner.split_once('|') {
+        Some((t, l)) => (t.trim(), Some(l)),
+        None => (inner.trim(), None),
+    };
+    if target.starts_with('@') || target.contains('#') {
+        return None;
+    }
+    let (rt, rc) = crate::identifiers::parse_card_ref(owner_thread, target);
+    let self_id = packed_ids.get(&(rt.to_string(), rc.to_string()))?;
+    let mut repl = format!("[[@self/{self_id}");
+    if let Some(lbl) = label_opt {
+        repl.push('|');
+        repl.push_str(lbl);
+    }
+    repl.push_str("]]");
+    Some((repl, i + 2 + rel_end + 2))
+}
+
+fn rewrite_packed_wikilinks(
+    text: &str,
+    owner_thread: &str,
+    packed_ids: &BTreeMap<(String, String), String>,
+) -> String {
+    if !text.contains("[[") {
+        return text.to_string();
+    }
+    let spans = crate::katex_lint::scan_markdown_math_spans(text, None);
+    let n = text.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut span_idx = 0usize;
+    let mut fence: Option<(u8, usize)> = None;
+
+    while i < n {
+        while span_idx < spans.len() && spans[span_idx].end <= i {
+            span_idx += 1;
+        }
+        if span_idx < spans.len() && i == spans[span_idx].start {
+            let sp = &spans[span_idx];
+            out.push_str(&text[sp.start..sp.end]);
+            i = sp.end;
+            span_idx += 1;
+            continue;
+        }
+        if let Some(next_i) = crate::katex_lint::advance_code_or_fence(text, i, &mut fence) {
+            out.push_str(&text[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if let Some((repl, next_i)) = try_rewrite_wikilink_at(text, i, owner_thread, packed_ids) {
+            out.push_str(&repl);
+            i = next_i;
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutcome> {
     let ws = Workspace::load(root)?;
     let ws_eval = evaluate_workspace(&ws);
@@ -875,6 +957,16 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
         }
     };
     let selected_set: BTreeSet<&str> = selected_threads.iter().map(String::as_str).collect();
+    let mut packed_ids: BTreeMap<(String, String), String> = BTreeMap::new();
+    for th in &selected_threads {
+        for (cid, doc) in &ws.threads[th].claims {
+            if doc.frontmatter.lifecycle == Lifecycle::Active
+                && doc.frontmatter.kind != CardKind::DeadEnd
+            {
+                packed_ids.insert((th.clone(), cid.clone()), item_id_for(th, cid));
+            }
+        }
+    }
 
     for th in &selected_threads {
         let td = &ws.threads[th];
@@ -927,14 +1019,21 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                 continue;
             }
             let st = &te.states[cid];
-            if st.taint_entries.iter().any(|t| {
-                matches!(
-                    t.category,
-                    TaintCategory::Structural | TaintCategory::SuspectSource
-                )
-            }) {
+            let blocking_taints: Vec<&str> = st
+                .taint_entries
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.category,
+                        TaintCategory::Structural | TaintCategory::SuspectSource
+                    )
+                })
+                .map(|t| t.message.as_str())
+                .collect();
+            if !blocking_taints.is_empty() {
                 bail!(
-                    "refusing to pack `{th}/{cid}`: card carries a Structural or SuspectSource taint"
+                    "refusing to pack `{th}/{cid}`: {}",
+                    blocking_taints.join("; ")
                 );
             }
             let id = item_id_for(th, cid);
@@ -954,7 +1053,7 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                     slug: cid.clone(),
                     kind: doc.frontmatter.kind.label().to_string(),
                     title: doc.frontmatter.title.clone(),
-                    statement: doc.statement_section.clone(),
+                    statement: rewrite_packed_wikilinks(&doc.statement_section, th, &packed_ids),
                     interface_hash: st.interface_hash.clone(),
                     full_hash: st.merkle_hash.clone(),
                     exported: td.config.exports.is_empty()
@@ -971,12 +1070,17 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
             );
             let (_, _, notes_txt) =
                 crate::workspace::split_body_sections_for_kind(&doc.body, doc.frontmatter.kind);
+            let packed_notes = if opts.include_notes {
+                rewrite_packed_wikilinks(&notes_txt, th, &packed_ids)
+            } else {
+                String::new()
+            };
             spec.bodies.insert(
                 id.clone(),
                 SpoolBody {
                     item_id: id.clone(),
-                    proof_or_prose: doc.proof_section.clone(),
-                    notes: notes_txt,
+                    proof_or_prose: rewrite_packed_wikilinks(&doc.proof_section, th, &packed_ids),
+                    notes: packed_notes,
                 },
             );
 
@@ -1056,6 +1160,7 @@ pub fn adopt_spool_item_into_thread(
     thread: &str,
     mount: &str,
     item_id: &str,
+    explicit_slug: Option<&str>,
     rewire: bool,
 ) -> Result<(String, PathBuf, usize)> {
     if !is_valid_slug(thread) {
@@ -1144,12 +1249,19 @@ pub fn adopt_spool_item_into_thread(
         }
     }
 
+    let preferred_slug = explicit_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let cand = item.slug.trim();
+            (is_valid_slug(cand) && !td.claims.contains_key(cand)).then_some(cand)
+        });
     let (slug, path) = create_card_with_seed(
         root,
         thread,
         &item.title,
         card_kind,
-        None,
+        preferred_slug,
         Some(&rewritten_stmt),
         None,
     )?;
@@ -1231,7 +1343,7 @@ pub fn adopt_spool_item_into_thread(
             notes_lines.push(format!("\n### Imported proof / prose\n\n{clipped}"));
         }
     }
-    let updated = format!("{}\n{}\n", raw.trim_end(), notes_lines.join("\n"));
+    let updated = format!("{}\n\n{}\n", raw.trim_end(), notes_lines.join("\n"));
     crate::fsutil::atomic_write_bytes(&path, updated.as_bytes())?;
 
     let mut rewired = 0usize;

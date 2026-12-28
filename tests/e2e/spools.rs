@@ -189,7 +189,7 @@ fn spool_pack_add_link_referee_tamper_and_adopt_end_to_end() {
         ),
         "pack b",
     );
-    assert!(pack_a.contains("1 exported, 1 vendored DEF stubs"));
+    assert!(pack_a.contains("1 exported, 1 non-exported stubs"));
     assert_eq!(
         fs::read(&spool_a).unwrap(),
         fs::read(&spool_b).unwrap(),

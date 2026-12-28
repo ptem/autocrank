@@ -772,7 +772,13 @@ pub async fn execute_bound_check_with_options(
             let outcome =
                 run_command_bounded(prepared.command, None, Some(eff_timeout), opts.cancel_rx)
                     .await
-                    .with_context(|| format!("failed to spawn runner `{bin}` for {}", spec.path))?;
+                    .map_err(|e| {
+                        format_spawn_error(
+                            bin,
+                            &format!("failed to spawn runner `{bin}` for {}", spec.path),
+                            e,
+                        )
+                    })?;
             drop(run_tmp);
             match outcome {
                 RunOutcome::Completed {
@@ -1097,7 +1103,7 @@ async fn run_lean_formal_check(
         cancel_rx.clone(),
     )
     .await
-    .with_context(|| format!("failed to spawn Lean runner `{bin}`"))?
+    .map_err(|e| format_spawn_error(bin, &format!("failed to spawn Lean runner `{bin}`"), e))?
     {
         RunOutcome::Completed {
             status,
@@ -1380,6 +1386,20 @@ pub(crate) fn resolve_pdf_compiler_cmd(
     }
 }
 
+fn format_spawn_error(bin: &str, prefix: &str, err: anyhow::Error) -> anyhow::Error {
+    let is_missing = err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    });
+    if is_missing {
+        err.context(format!(
+            "{prefix} (`{bin}` was not found on PATH; install it, enter `nix develop` / `direnv exec .`, or run `autocrank doctor`)"
+        ))
+    } else {
+        err.context(prefix.to_string())
+    }
+}
+
 /// Execute a single bounded compiler or auxiliary tool command under `DEFAULT_COMPILE_PDF_TIMEOUT`.
 pub(crate) async fn run_bounded_compiler_step(
     cmd: Command,
@@ -1388,7 +1408,7 @@ pub(crate) async fn run_bounded_compiler_step(
 ) -> Result<(bool, Option<i32>, String)> {
     let outcome = run_command_bounded(cmd, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), cancel_rx)
         .await
-        .with_context(|| format!("failed to spawn `{label}`"))?;
+        .map_err(|e| format_spawn_error(label, &format!("failed to spawn `{label}`"), e))?;
     match outcome {
         RunOutcome::Completed {
             status,

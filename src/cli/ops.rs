@@ -131,7 +131,26 @@ pub(crate) fn run_next_command(
                     .map(|r| format!("reason: {r}"))
                     .unwrap_or_else(|| "human review required".into())
             } else {
-                format!("{} direct", s.direct_count.max(s.suspect_excerpts.len()))
+                let count = s.direct_count.max(s.suspect_excerpts.len());
+                let refs: Vec<String> = if s.is_suspect && !s.suspect_excerpts.is_empty() {
+                    s.suspect_excerpts
+                        .iter()
+                        .take(3)
+                        .map(|(src, ex)| format!("{src}#{ex}"))
+                        .collect()
+                } else {
+                    s.direct_excerpts
+                        .iter()
+                        .take(3)
+                        .map(|(src, ex)| format!("{src}#{ex}"))
+                        .collect()
+                };
+                if refs.is_empty() {
+                    format!("{count} direct")
+                } else {
+                    let suffix = if count > refs.len() { ", …" } else { "" };
+                    format!("{count} direct ({}{suffix})", refs.join(", "))
+                }
             };
             println!(
                 "  {}. [{}] {}/{} ({}) | {} · blocks clean verification on {} dependent(s)",
@@ -415,6 +434,20 @@ pub(crate) fn run_status_command(
         let eval = &ws_eval.threads[slug];
         let status_tag = td.config.status.tag_suffix();
         println!("== Thread: {slug} ({}){status_tag} ==", td.config.mode);
+        let name_col_w = td
+            .claims
+            .iter()
+            .map(|(cid, doc)| {
+                let klen = doc
+                    .frontmatter
+                    .kind
+                    .short_badge()
+                    .map_or(0, |b| b.len() + 3);
+                klen + cid.len()
+            })
+            .max()
+            .unwrap_or(24)
+            .clamp(24, 48);
         for (cid, doc) in &td.claims {
             let st = &eval.states[cid];
             let kind_tag = doc
@@ -441,12 +474,13 @@ pub(crate) fn run_status_command(
                 extras.join(" | ")
             };
             println!(
-                "  {:<24} {:<26} {}  [{}]  {}",
+                "  {:<width$} {:<26} {}  [{}]  {}",
                 format!("{kind_tag}{cid}"),
                 st.label,
                 st.short_hash,
                 doc.frontmatter.lifecycle,
-                tail
+                tail,
+                width = name_col_w
             );
         }
     }
