@@ -2513,4 +2513,47 @@ async fn attach_local_pdf_force_sparse_clears_stale_text_cache() {
     assert_eq!(after.provenance, SourceProvenance::ScannedPdf);
     assert!(after.text_cache.is_none());
     assert!(!cache_path.exists());
+
+    // Simulate a provisional `text_index_pending` source stored when `pdftotext` was absent:
+    // hash-matched `attach_local_pdf` without `--force` keeps `index.toml` verbatim, while
+    // explicit `--force` re-probes and promotes it back to `LocalPdf` with `text_cache`.
+    let rich_sha = crate::fsutil::sha256_bytes(&fs::read(&rich).unwrap());
+    super::mutate_library_index(root, |idx| {
+        idx.sources.insert(
+            "pending-pdf".to_string(),
+            LibrarySource {
+                provenance: SourceProvenance::ScannedPdf,
+                pdf_blob: Some("blobs/pending-pdf.pdf".to_string()),
+                sha256: Some(rich_sha.clone()),
+                text_index_pending: true,
+                ..test_source("Pending Paper", SourceProvenance::ScannedPdf)
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let idx_before = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    let (hydrated, h_match) = attach_local_pdf(root, "pending-pdf", &rich, false, false, false)
+        .await
+        .unwrap();
+    assert!(h_match);
+    assert_eq!(hydrated.provenance, SourceProvenance::ScannedPdf);
+    assert!(hydrated.text_index_pending);
+    assert!(root.join("library/cache/pending-pdf.pages.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("library/index.toml")).unwrap(),
+        idx_before,
+        "hash-matched hydration without --force must keep index.toml verbatim"
+    );
+
+    let (promoted, p_match) = attach_local_pdf(root, "pending-pdf", &rich, false, true, false)
+        .await
+        .unwrap();
+    assert!(p_match);
+    assert_eq!(promoted.provenance, SourceProvenance::LocalPdf);
+    assert!(!promoted.text_index_pending);
+    assert_eq!(
+        promoted.text_cache.as_deref(),
+        Some("cache/pending-pdf.pages.txt")
+    );
 }

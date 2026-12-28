@@ -645,8 +645,8 @@ fn apply_merged_source_fields(
     }
     if dst.pdf_blob.is_none() {
         dst.pdf_blob = inherited.pdf_blob.clone();
-        if inherited.skip_text_index {
-            dst.skip_text_index = true;
+        if inherited.text_index_pending {
+            dst.text_index_pending = true;
         }
     }
     if dst.tex_dir.is_none() {
@@ -751,7 +751,7 @@ pub fn merge_sources(
             .is_none()
             .then(|| src_entry.text_cache.clone())
             .flatten(),
-        skip_text_index: dst_entry.pdf_blob.is_none() && src_entry.skip_text_index,
+        text_index_pending: dst_entry.pdf_blob.is_none() && src_entry.text_index_pending,
         transcript: dst_missing_transcript
             .then(|| src_entry.transcript.clone())
             .flatten(),

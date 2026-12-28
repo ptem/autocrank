@@ -256,7 +256,6 @@ fn count_unindexed_local_pdfs(
     root: &Path,
     lib: &crate::library::LibraryData,
     sources: &[String],
-    has_pdftotext: bool,
 ) -> usize {
     let lib_dir = root.join("library");
     let mut count = 0usize;
@@ -264,12 +263,9 @@ fn count_unindexed_local_pdfs(
         if !sources.is_empty() && !sources.iter().any(|s| s == slug) {
             continue;
         }
-        if src.skip_text_index {
-            continue;
-        }
-        // When `pdftotext` is already installed, do not nag on `scanned_pdf` sources (image-only
-        // scans have no text layer to index); only nag on unindexed `local_pdf`/`unrefereed` blobs.
-        if has_pdftotext && src.provenance == crate::model::SourceProvenance::ScannedPdf {
+        // Skip confirmed scans (`--scanned` or `SparseOrScan`) while still surfacing PDFs
+        // stored without `pdftotext` (`text_index_pending = true`) even after poppler is installed.
+        if src.provenance == crate::model::SourceProvenance::ScannedPdf && !src.text_index_pending {
             continue;
         }
         let has_tex = src
@@ -345,7 +341,7 @@ pub(super) fn run_source_search(root: &Path, args: SourceSearchArgs) -> Result<(
     }
     let has_pdftotext = crate::fsutil::find_executable("pdftotext").is_some();
     let unindexed_pdfs = if matches!(tier, None | Some(SearchTier::PdfCache | SearchTier::Body)) {
-        count_unindexed_local_pdfs(root, &lib, &args.sources, has_pdftotext)
+        count_unindexed_local_pdfs(root, &lib, &args.sources)
     } else {
         0
     };

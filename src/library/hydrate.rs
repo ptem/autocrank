@@ -67,7 +67,9 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
     }
     if has_pdf && !has_tex {
-        let _ = sync_pdf_text_cache(&lib_dir, slug, &pdf_path, src.skip_text_index).await;
+        let keep_scanned =
+            src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
+        let _ = sync_pdf_text_cache(&lib_dir, slug, &pdf_path, keep_scanned).await;
     }
     let flags = scan_source_artifacts(root, slug, src, None).await;
     for f in flags {
@@ -126,7 +128,8 @@ pub async fn hydrate_url_pdf(
     }
 
     atomic_write_bytes(&dest, &bytes)?;
-    let _ = sync_pdf_text_cache(&lib_dir, slug, &dest, src.skip_text_index).await;
+    let keep_scanned = src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
+    let _ = sync_pdf_text_cache(&lib_dir, slug, &dest, keep_scanned).await;
 
     let flags = scan_source_artifacts(root, slug, src, Some(&bytes)).await;
     for f in flags {
@@ -162,10 +165,12 @@ pub async fn hydrate_local_pdfs_from_paths(
             continue;
         }
         if let Some(ref want_sha) = src.sha256 {
+            let keep_scanned =
+                src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
             wanted
                 .entry(want_sha.clone())
                 .or_default()
-                .push((slug.clone(), src.skip_text_index));
+                .push((slug.clone(), keep_scanned));
         }
     }
     if wanted.is_empty() {
@@ -195,8 +200,8 @@ pub async fn hydrate_local_pdfs_from_paths(
     let mut hydrated = Vec::new();
     for (slug, (found_path, skip_index)) in matched {
         // `attach_local_pdf` preserves tracked provenance verbatim on hash-matched hydration while
-        // still populating the git-ignored local `library/cache/<slug>.pages.txt` unless `--scanned`
-        // (`skip_text_index`) was explicitly requested.
+        // still populating the git-ignored local `library/cache/<slug>.pages.txt` for non-scanned
+        // or `text_index_pending` PDFs.
         attach_local_pdf(root, &slug, &found_path, use_symlink, false, skip_index).await?;
         hydrated.push((slug, found_path));
     }
@@ -524,8 +529,9 @@ async fn rescan_hydrated_source(
             .map(|p| !p.is_file())
             .unwrap_or(false)
     };
+    let skip_index = src.provenance == SourceProvenance::ScannedPdf && !src.text_index_pending;
     if !has_tex
-        && !src.skip_text_index
+        && !skip_index
         && cache_missing
         && let Ok(pdf_path) = resolve_local_pdf_blob(root, slug, src)
     {

@@ -3089,7 +3089,7 @@ mod tests {
             pdf_blob: None,
             tex_dir: None,
             text_cache: None,
-            skip_text_index: false,
+            text_index_pending: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),

@@ -882,7 +882,8 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         "no text cache should exist when pdftotext was absent"
     );
 
-    // Searching body text without pdftotext on PATH surfaces the one-line unindexed PDF notice.
+    // Searching body text surfaces the unindexed PDF notice BOTH while `pdftotext` is absent
+    // AND after `pdftotext` is installed (until `--rescan` or `--force` indexes it).
     let search_unindexed = ac_cmd(root)
         .env("PATH", "")
         .args(["source", "search", "Cayley", "--source", "ext-book"])
@@ -894,9 +895,18 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         search_out.contains("have no text cache") && search_out.contains("source fetch --rescan"),
         "expected unindexed PDF notice in source search output without pdftotext, got:\n{search_out}"
     );
+    let search_after_install = run_ac(
+        root,
+        &["source", "search", "Cayley", "--source", "ext-book"],
+    );
+    assert!(search_after_install.status.success());
+    assert!(
+        String::from_utf8_lossy(&search_after_install.stdout).contains("have no text cache"),
+        "pending PDF must still show --rescan notice after pdftotext is installed"
+    );
 
-    // 3. Explicitly `--scanned` PDFs must NEVER regenerate an OCR text cache on `--rescan` and
-    //    must NOT trigger the unindexed PDF notice in `source search`.
+    // 3. Both newly added `--scanned` PDFs AND legacy pre-v0.5.3 `scanned_pdf` entries (without
+    //    `text_index_pending`) must stay protected from OCR indexing on `--rescan` and `source search`.
     let pdf_scan = pdf_dir.path().join("noisy-ocr-scan.pdf");
     let mut pdf_scan_bytes = pdf_b_bytes.clone();
     pdf_scan_bytes.extend_from_slice(b"% distinct sha for --scanned test\n");
@@ -919,22 +929,40 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         "source add --scanned failed:\n{}",
         String::from_utf8_lossy(&add_scan.stderr)
     );
-    let search_scan = ac_cmd(root)
-        .env("PATH", "")
-        .args(["source", "search", "Cayley", "--source", "explicit-scan"])
-        .output()
-        .unwrap();
-    assert!(search_scan.status.success());
-    assert!(
-        !String::from_utf8_lossy(&search_scan.stdout).contains("have no text cache"),
-        "explicit --scanned source must not trigger unindexed PDF notice"
-    );
+    let legacy_scan_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut legacy_bytes = pdf_b_bytes.clone();
+        legacy_bytes.extend_from_slice(b"% legacy scanned_pdf sha\n");
+        fs::write(root.join("library/blobs/legacy-scan.pdf"), &legacy_bytes).unwrap();
+        h.update(&legacy_bytes);
+        format!("{:x}", h.finalize())
+    };
+    let mut idx_with_legacy = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    idx_with_legacy.push_str(&format!(
+        "\n[sources.legacy-scan]\ncitation = \"Legacy Scanned Book\"\nprovenance = \"scanned_pdf\"\nkind = \"pdf\"\nsha256 = \"{legacy_scan_sha}\"\npdf_blob = \"blobs/legacy-scan.pdf\"\n"
+    ));
+    fs::write(root.join("library/index.toml"), &idx_with_legacy).unwrap();
+
+    for sid in ["explicit-scan", "legacy-scan"] {
+        let search_scan = ac_cmd(root)
+            .env("PATH", "")
+            .args(["source", "search", "Cayley", "--source", sid])
+            .output()
+            .unwrap();
+        assert!(search_scan.status.success());
+        assert!(
+            !String::from_utf8_lossy(&search_scan.stdout).contains("have no text cache"),
+            "{sid} must not trigger unindexed PDF notice"
+        );
+    }
 
     // 4. When `pdftotext` IS on PATH:
     //    - `source fetch --rescan` builds the local text cache for `ext-book` without mutating
-    //      tracked `library/index.toml`, while leaving `explicit-scan` unindexed.
-    //    - `source edit --rename` relocates the unrecorded `library/cache/<slug>.pages.txt`, and
-    //      `source remove` deletes it so a new source reusing the old slug cannot inherit it.
+    //      tracked `library/index.toml`, while leaving `explicit-scan` and `legacy-scan` unindexed.
+    //    - `source edit --rename` relocates the unrecorded `library/cache/<slug>.pages.txt`,
+    //      `source attach --force` promotes a pending `scanned_pdf` to `local_pdf`, and
+    //      `source remove` deletes the cache cleanly.
     if std::process::Command::new("pdftotext")
         .arg("-v")
         .output()
@@ -954,6 +982,10 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         assert!(
             !root.join("library/cache/explicit-scan.pages.txt").exists(),
             "source fetch --rescan must NOT resurrect OCR text cache on explicit --scanned source"
+        );
+        assert!(
+            !root.join("library/cache/legacy-scan.pages.txt").exists(),
+            "source fetch --rescan must NOT OCR-index pre-v0.5.3 legacy scanned_pdf entries"
         );
         assert_eq!(
             fs::read_to_string(root.join("library/index.toml")).unwrap(),
@@ -975,7 +1007,8 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
             "unindexed notice should disappear once local cache exists:\n{search_indexed_out}"
         );
 
-        // Rename relocates the decoupled cache file cleanly; remove deletes it cleanly.
+        // Rename relocates the decoupled cache file cleanly; `--force` attach stays human-only
+        // (enforces TTY gate); remove deletes the cache cleanly.
         assert!(
             run_ac(
                 root,
@@ -992,6 +1025,21 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
             root.join("library/cache/ext-renamed.pages.txt").is_file(),
             "renamed source must keep its local text cache"
         );
+        let promote_non_tty = run_ac(
+            root,
+            &[
+                "source",
+                "attach",
+                "ext-renamed",
+                pdf_b.to_str().unwrap(),
+                "--force",
+            ],
+        );
+        assert!(
+            !promote_non_tty.status.success()
+                && String::from_utf8_lossy(&promote_non_tty.stderr).contains("human-only"),
+            "source attach --force must remain human-only without a TTY"
+        );
         assert!(
             run_ac(root, &["source", "remove", "ext-renamed", "--force"])
                 .status
@@ -999,7 +1047,7 @@ fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
         );
         assert!(
             !root.join("library/cache/ext-renamed.pages.txt").exists(),
-            "removing a source must delete its unrecorded local text cache"
+            "removing a source must delete its local text cache"
         );
     }
 }

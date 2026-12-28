@@ -708,7 +708,7 @@ pub async fn add_arxiv_source(
         pdf_blob: has_pdf.then_some(pdf_rel),
         tex_dir: has_tex.then_some(tex_rel),
         text_cache,
-        skip_text_index: false,
+        text_index_pending: false,
         transcript: None,
         sha256,
         scan_flags: Vec::new(),
@@ -941,7 +941,7 @@ async fn register_pdf_source(
         pdf_blob: Some(pdf_rel),
         tex_dir: None,
         text_cache,
-        skip_text_index: opts.scanned,
+        text_index_pending: tool_missing && !opts.scanned,
         transcript: None,
         sha256: Some(sha),
         scan_flags: Vec::new(),
@@ -1191,34 +1191,32 @@ pub async fn attach_local_pdf(
 
     let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
     let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
-    let preserve_scanned_prov = existing.provenance == SourceProvenance::ScannedPdf
-        && hash_matched
-        && existing.sha256.is_some();
-    let skip_probe = scanned || (existing.skip_text_index && hash_matched);
-    // Only fail closed on sandbox failure when the probe determines whether provenance becomes
-    // `LocalPdf` vs `ScannedPdf`. Missing `pdftotext` warns and stores conservatively as
-    // `ScannedPdf` (or keeps existing provenance on hash-matched hydration) without dirtying
-    // `library/index.toml`.
-    let provenance_needs_text_probe = !skip_probe
-        && !preserve_scanned_prov
-        && (!hash_matched
-            || matches!(
-                existing.provenance,
-                SourceProvenance::ExternalRef
-                    | SourceProvenance::AbstractOnly
-                    | SourceProvenance::RecalledUnverified
-                    | SourceProvenance::ScannedPdf
-            ));
+    // Reclassify provenance when the blob changed, the source was not yet classified, or the human
+    // explicitly ran `--force` on a provisional `text_index_pending` PDF to promote it now that
+    // `pdftotext` is available.
+    let reclassify = !hash_matched
+        || (force && !scanned && existing.text_index_pending)
+        || matches!(
+            existing.provenance,
+            SourceProvenance::ExternalRef
+                | SourceProvenance::AbstractOnly
+                | SourceProvenance::RecalledUnverified
+        )
+        || (existing.provenance == SourceProvenance::ScannedPdf && existing.sha256.is_none());
+    let skip_probe = scanned
+        || (existing.provenance == SourceProvenance::ScannedPdf
+            && !existing.text_index_pending
+            && !reclassify);
     // Probe `pdf_src` BEFORE touching `library/blobs/<source_id>.pdf` so a failed sandbox probe
     // never deletes or clobbers an existing attached blob.
-    let text_cache = if skip_probe {
-        None
+    let (text_cache, tool_missing) = if skip_probe {
+        (None, false)
     } else {
         match try_extract_pdf_pages(&lib_dir, source_id, pdf_src).await {
-            PdfTextProbe::Extracted(rel) => Some(rel),
-            PdfTextProbe::SparseOrScan => None,
+            PdfTextProbe::Extracted(rel) => (Some(rel), false),
+            PdfTextProbe::SparseOrScan => (None, false),
             PdfTextProbe::ToolMissing(msg) => {
-                if provenance_needs_text_probe {
+                if reclassify {
                     eprintln!(
                         "warning: pdftotext not found ({msg}); attached `{source_id}` without PDF text index (install poppler-utils and run `autocrank source fetch --rescan` to index locally, or pass `--scanned` for scans)"
                     );
@@ -1227,10 +1225,10 @@ pub async fn attach_local_pdf(
                         "warning: pdftotext not found ({msg}); PDF text index skipped for `{source_id}` (install poppler-utils or enter nix develop)"
                     );
                 }
-                None
+                (None, true)
             }
             PdfTextProbe::SandboxError(msg) => {
-                if provenance_needs_text_probe {
+                if reclassify {
                     bail!(
                         "cannot run pdftotext inside sandbox for `{source_id}` ({msg}); check `[sandbox]` configuration or pass `--scanned` if this PDF is a scan"
                     );
@@ -1238,7 +1236,7 @@ pub async fn attach_local_pdf(
                 eprintln!(
                     "warning: pdftotext sandbox failed ({msg}); PDF text index skipped for `{source_id}`"
                 );
-                None
+                (None, false)
             }
         }
     };
@@ -1265,18 +1263,8 @@ pub async fn attach_local_pdf(
         SourceProvenance::UnrefereedPreprint
     } else if scanned {
         SourceProvenance::ScannedPdf
-    } else if !hash_matched
-        || matches!(
-            existing.provenance,
-            SourceProvenance::ExternalRef
-                | SourceProvenance::AbstractOnly
-                | SourceProvenance::RecalledUnverified
-                | SourceProvenance::ScannedPdf
-        )
-    {
-        if preserve_scanned_prov {
-            SourceProvenance::ScannedPdf
-        } else if text_cache.is_some() {
+    } else if reclassify {
+        if text_cache.is_some() {
             SourceProvenance::LocalPdf
         } else {
             SourceProvenance::ScannedPdf
@@ -1285,25 +1273,25 @@ pub async fn attach_local_pdf(
         existing.provenance
     };
 
-    let target_skip_text_index = if scanned {
-        true
-    } else if !hash_matched {
+    let target_text_index_pending = if scanned {
         false
+    } else if reclassify {
+        tool_missing
     } else {
-        existing.skip_text_index
+        existing.text_index_pending
     };
 
     // Preserve tracked `library/index.toml` verbatim on hash-matched hydration so running
     // `source fetch --from` or `source attach` on a machine with/without `pdftotext` never
     // dirties Git or alters shared provenance/Merkle hashes unless explicitly changed.
     let prov_changed = target_prov != existing.provenance;
-    let skip_changed = target_skip_text_index != existing.skip_text_index;
+    let pending_changed = target_text_index_pending != existing.text_index_pending;
     let clear_cache = scanned && existing.text_cache.is_some();
     let needs_index_update = !hash_matched
         || existing.sha256.is_none()
         || existing.pdf_blob.as_deref() != Some(pdf_rel.as_str())
         || prov_changed
-        || skip_changed
+        || pending_changed
         || clear_cache;
     let mut updated = existing;
     if needs_index_update {
@@ -1312,7 +1300,7 @@ pub async fn attach_local_pdf(
             updated.sha256 = Some(actual_sha);
         }
         updated.provenance = target_prov;
-        updated.skip_text_index = target_skip_text_index;
+        updated.text_index_pending = target_text_index_pending;
         if skip_probe
             || (!hash_matched && text_cache.is_none())
             || (target_prov == SourceProvenance::ScannedPdf && text_cache.is_none())
@@ -1327,7 +1315,7 @@ pub async fn attach_local_pdf(
         let new_sha256 = updated.sha256.clone();
         let new_prov = updated.provenance;
         let new_text_cache = updated.text_cache.clone();
-        let new_skip_text_index = updated.skip_text_index;
+        let new_text_index_pending = updated.text_index_pending;
         let new_scan_flags = updated.scan_flags.clone();
         let mut final_src = updated;
         mutate_library_index(root, |idx| {
@@ -1338,7 +1326,7 @@ pub async fn attach_local_pdf(
             entry.sha256 = new_sha256.clone();
             entry.provenance = new_prov;
             entry.text_cache = new_text_cache.clone();
-            entry.skip_text_index = new_skip_text_index;
+            entry.text_index_pending = new_text_index_pending;
             entry.scan_flags = new_scan_flags.clone();
             final_src = entry.clone();
             Ok(())
@@ -1553,7 +1541,7 @@ pub fn add_reference_source(
         pdf_blob: None,
         tex_dir: None,
         text_cache: None,
-        skip_text_index: false,
+        text_index_pending: false,
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),
@@ -1681,7 +1669,7 @@ pub fn import_bibtex_str(
             pdf_blob: None,
             tex_dir: None,
             text_cache: None,
-            skip_text_index: false,
+            text_index_pending: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
@@ -1822,7 +1810,7 @@ pub async fn add_doi_source(
                 pdf_blob: None,
                 tex_dir: None,
                 text_cache: None,
-                skip_text_index: false,
+                text_index_pending: false,
                 transcript: None,
                 sha256: None,
                 scan_flags: Vec::new(),
@@ -2043,7 +2031,7 @@ pub fn add_grouped_reference_excerpt(
             pdf_blob: None,
             tex_dir: None,
             text_cache: None,
-            skip_text_index: false,
+            text_index_pending: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
@@ -2084,7 +2072,7 @@ pub fn add_grouped_reference_excerpt(
             pdf_blob: None,
             tex_dir: None,
             text_cache: None,
-            skip_text_index: false,
+            text_index_pending: false,
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
