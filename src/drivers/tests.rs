@@ -3380,3 +3380,140 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
         );
     }
 }
+
+#[test]
+fn referee_cli_env_scrubbing_and_codex_gemini_isolation_warnings() {
+    let ambient: Vec<String> = [
+        "PATH",
+        "HOME",
+        "OLDPWD",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "DIRENV_DIR",
+        "DIRENV_FILE",
+        "AUTOCRANK_SPOOL_DIR",
+        "AUTOCRANK_COOK_WORKER",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    // Dev role never triggers referee scrubbing.
+    let dev_opts = InvokeOptions {
+        role: DriverRole::Dev,
+        ..Default::default()
+    };
+    assert!(
+        super::cli::collect_referee_cli_env_removals(
+            CliFamily::Claude,
+            &dev_opts,
+            ambient.clone(),
+            false,
+            false
+        )
+        .is_empty()
+    );
+
+    // Claude referee without Bedrock/Vertex scrubs workspace paths, host tokens, AWS, OpenAI, and Google.
+    let ref_opts = InvokeOptions {
+        role: DriverRole::Referee,
+        allow_api_billing: true,
+        ..Default::default()
+    };
+    let claude_rm = super::cli::collect_referee_cli_env_removals(
+        CliFamily::Claude,
+        &ref_opts,
+        ambient.clone(),
+        false,
+        false,
+    );
+    for expected in [
+        "OLDPWD",
+        "GIT_DIR",
+        "DIRENV_DIR",
+        "AUTOCRANK_SPOOL_DIR",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GEMINI_API_KEY",
+    ] {
+        assert!(
+            claude_rm.contains(&expected.to_string()),
+            "Claude referee must scrub `{expected}`: {claude_rm:?}"
+        );
+    }
+    assert!(
+        !claude_rm.contains(&"AUTOCRANK_COOK_WORKER".to_string()),
+        "AUTOCRANK_COOK_WORKER must be preserved"
+    );
+    assert!(
+        !claude_rm.contains(&"ANTHROPIC_API_KEY".to_string()),
+        "Claude referee must not cross-strip its own provider key when allow_api_billing=true"
+    );
+
+    // Claude referee with Bedrock/Vertex active and allow_api_billing=true preserves AWS_*/GOOGLE_*.
+    let claude_cloud_rm = super::cli::collect_referee_cli_env_removals(
+        CliFamily::Claude,
+        &ref_opts,
+        ambient.clone(),
+        true,
+        true,
+    );
+    assert!(!claude_cloud_rm.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
+    assert!(!claude_cloud_rm.contains(&"GOOGLE_APPLICATION_CREDENTIALS".to_string()));
+
+    // Multi-vendor Agy keeps provider keys when allow_api_billing=true while still scrubbing workspace/host secrets.
+    let agy_rm = super::cli::collect_referee_cli_env_removals(
+        CliFamily::Agy,
+        &ref_opts,
+        ambient,
+        false,
+        false,
+    );
+    assert!(agy_rm.contains(&"DIRENV_DIR".to_string()));
+    assert!(agy_rm.contains(&"GITHUB_TOKEN".to_string()));
+    assert!(!agy_rm.contains(&"OPENAI_API_KEY".to_string()));
+    assert!(!agy_rm.contains(&"GEMINI_API_KEY".to_string()));
+
+    // Codex and Gemini blind referees record explicit policy flag + warning about read-tool isolation.
+    let codex_prep =
+        prepare_cli_invocation(&["codex".into(), "exec".into()], true, &ref_opts, false).unwrap();
+    assert!(
+        codex_prep
+            .policy_flags
+            .contains(&"read_tools_not_fully_disabled".to_string())
+    );
+    assert!(
+        codex_prep
+            .warnings
+            .iter()
+            .any(|w| w.contains("codex-cli") && w.contains("isolated tempdir"))
+    );
+
+    let gemini_prep =
+        prepare_cli_invocation(&["gemini".into(), "-p".into()], true, &ref_opts, false).unwrap();
+    assert!(
+        gemini_prep
+            .policy_flags
+            .contains(&"read_tools_not_fully_disabled".to_string())
+    );
+    assert!(
+        gemini_prep
+            .warnings
+            .iter()
+            .any(|w| w.contains("gemini-cli") && w.contains("--approval-mode plan"))
+    );
+}

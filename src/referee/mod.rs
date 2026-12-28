@@ -15,7 +15,6 @@ use crate::model::*;
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 pub(crate) const MAX_INLINED_CHECK_BYTES: usize = 20_480;
 pub(super) const MAX_CHECK_DIFF_BYTES: usize = 8_192;
@@ -296,9 +295,7 @@ pub(super) fn resolve_git_commit_oid(root: &Path, git_ref: &str) -> Result<Strin
     if !is_inside_git_work_tree(root) {
         bail!("workspace is not inside a git work tree");
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::git::git_readonly_cmd(root)
         .args([
             "rev-parse",
             "--verify",

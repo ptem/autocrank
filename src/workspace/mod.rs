@@ -24,7 +24,6 @@ use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ThreadData {
@@ -99,9 +98,7 @@ pub(crate) fn git_show_workspace_file(
         return None;
     }
     let rel_clean = rel_path.trim_start_matches("./");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(ws_root)
+    let out = crate::git::git_readonly_cmd(ws_root)
         .args([
             "show",
             "--end-of-options",

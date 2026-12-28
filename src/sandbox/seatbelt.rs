@@ -93,8 +93,24 @@ pub(crate) fn build_seatbelt_profile(
     out.push_str("(allow mach-priv-task-port (target same-sandbox))\n");
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow sysctl-write (sysctl-name \"kern.grade_cputype\") (sysctl-name \"kern.tcsm_enable\"))\n");
-    out.push_str("(allow mach-lookup)\n");
-    out.push_str("(allow user-preference-read)\n");
+    out.push_str(
+        "(allow mach-lookup\n\
+         \x20 (global-name \"com.apple.system.logger\")\n\
+         \x20 (global-name \"com.apple.system.notification_center\")\n\
+         \x20 (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+         \x20 (global-name \"com.apple.CoreServices.coreservicesd\")\n\
+         \x20 (global-name \"com.apple.FontObjectsServer\")\n\
+         \x20 (global-name \"com.apple.fonts\")\n\
+         \x20 (global-name \"com.apple.bsd.dirhelper\")\n\
+         \x20 (global-name \"com.apple.cfprefsd.daemon\")\n\
+         \x20 (global-name \"com.apple.cfprefsd.agent\"))\n",
+    );
+    out.push_str(
+        "(allow user-preference-read\n\
+         \x20 (preference-domain \"kCFPreferencesAnyApplication\")\n\
+         \x20 (preference-domain \"com.apple.CoreFoundation\")\n\
+         \x20 (preference-domain \".GlobalPreferences\"))\n",
+    );
     out.push_str("(allow ipc-posix-sem)\n");
     out.push_str("(allow ipc-posix-shm)\n");
     out.push_str("(allow iokit-open (iokit-registry-entry-class \"RootDomainUserClient\"))\n");
@@ -110,6 +126,15 @@ pub(crate) fn build_seatbelt_profile(
 
     if spec.network == NetworkPolicy::AllowAll {
         out.push_str("(allow network*)\n");
+        out.push_str(
+            "(allow mach-lookup\n\
+             \x20 (global-name \"com.apple.mDNSResponder\")\n\
+             \x20 (global-name \"com.apple.SystemConfiguration.configd\")\n\
+             \x20 (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")\n\
+             \x20 (global-name \"com.apple.trustd\")\n\
+             \x20 (global-name \"com.apple.trustd.agent\")\n\
+             \x20 (global-name \"com.apple.SecurityServer\"))\n",
+        );
     }
 
     for root in SEATBELT_SYSTEM_RO_ROOTS {

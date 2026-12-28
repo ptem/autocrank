@@ -38,6 +38,7 @@ pub struct CommandTrustEntry {
     pub key: String,
     pub argv: Vec<String>,
     pub status: CommandTrustStatus,
+    pub sandbox_wrapper: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,12 +329,16 @@ fn classify_scope_trust(
         } else {
             CommandTrustStatus::Untrusted
         };
+        let sandbox_wrapper = argv
+            .split_first()
+            .and_then(|(bin, rest)| crate::sandbox::detect_env_wrapper(bin, rest));
         entries.push(CommandTrustEntry {
             scope: scope.to_string(),
             kind: "runner",
             key: key.clone(),
             argv: argv.clone(),
             status,
+            sandbox_wrapper,
         });
     }
     if let Some(argv) = pdf_compiler {
@@ -352,12 +357,16 @@ fn classify_scope_trust(
         } else {
             CommandTrustStatus::Untrusted
         };
+        let sandbox_wrapper = argv
+            .split_first()
+            .and_then(|(bin, rest)| crate::sandbox::detect_env_wrapper(bin, rest));
         entries.push(CommandTrustEntry {
             scope: scope.to_string(),
             kind: "pdf_compiler",
             key: "pdf_compiler".into(),
             argv: argv.clone(),
             status,
+            sandbox_wrapper,
         });
     }
 }

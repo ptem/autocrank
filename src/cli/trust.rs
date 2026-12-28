@@ -38,6 +38,8 @@ pub(crate) fn run_trust_command(cli_root: Option<PathBuf>, action: TrustAction) 
                             "key": e.key,
                             "argv": e.argv,
                             "status": e.status.label(),
+                            "bypasses_sandbox": e.sandbox_wrapper.is_some(),
+                            "sandbox_wrapper": e.sandbox_wrapper,
                         })
                     })
                     .collect();
@@ -64,8 +66,13 @@ pub(crate) fn run_trust_command(cli_root: Option<PathBuf>, action: TrustAction) 
                     CommandTrustStatus::Trusted => "TRUSTED  ",
                     CommandTrustStatus::Untrusted => "UNTRUSTED",
                 };
+                let bypass_tag = e
+                    .sandbox_wrapper
+                    .as_deref()
+                    .map(|w| format!(" [BYPASSES SANDBOX: {w}]"))
+                    .unwrap_or_default();
                 println!(
-                    "  [{tag}] ({}) {} `{}` = {}",
+                    "  [{tag}]{bypass_tag} ({}) {} `{}` = {}",
                     e.scope,
                     e.kind,
                     e.key,
@@ -94,8 +101,13 @@ pub(crate) fn run_trust_command(cli_root: Option<PathBuf>, action: TrustAction) 
                 approval.trust_path.display()
             );
             for e in &approval.approved {
+                let bypass_tag = e
+                    .sandbox_wrapper
+                    .as_deref()
+                    .map(|w| format!(" [BYPASSES SANDBOX: {w}]"))
+                    .unwrap_or_default();
                 println!(
-                    "  [TRUSTED] ({}) {} `{}` = {}",
+                    "  [TRUSTED]{bypass_tag} ({}) {} `{}` = {}",
                     e.scope,
                     e.kind,
                     e.key,

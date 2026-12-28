@@ -12,8 +12,7 @@ pub use config::{
     sandbox_nonzero_exit_hint, wrapped_command_notice,
 };
 pub(crate) use env::{
-    CompilerCacheDirs, RunnerEnvProfile, SandboxEnvRoot, apply_scrubbed_env,
-    apply_scrubbed_env_target,
+    CompilerCacheDirs, RunnerEnvProfile, SandboxEnvRoot, apply_scrubbed_env_target,
 };
 
 use anyhow::{Result, bail};
@@ -295,6 +294,10 @@ fn resolve_sandbox_invocation(
         let caches = bwrap::collect_compiler_cache_dirs(&spec.mask_paths);
         extra_ro.extend(caches.ro_binds.iter().map(|p| (p.clone(), p.clone())));
         Some(caches)
+    } else if spec.env_profile == RunnerEnvProfile::LeanFormal {
+        let caches = bwrap::collect_lean_toolchain_dirs(&spec.mask_paths);
+        extra_ro.extend(caches.ro_binds.iter().map(|p| (p.clone(), p.clone())));
+        Some(caches)
     } else {
         None
     };
@@ -417,14 +420,19 @@ pub fn prepare_sandboxed_command(
     })
 }
 
+pub struct PreparedStdSandboxCommand {
+    pub command: std::process::Command,
+    pub notices: Vec<String>,
+}
+
 /// Build a synchronous `std::process::Command` wrapped in the resolved OS sandbox (for sync
-/// read-only helpers such as `pdfinfo`).
+/// read-only helpers such as `pdfinfo`), preserving any sandbox bypass/fallback notices.
 pub fn prepare_sandboxed_std_command(
     spec: &SandboxSpec,
     cfg: &ResolvedSandboxConfig,
     bin: &str,
     args: &[String],
-) -> Result<std::process::Command> {
+) -> Result<PreparedStdSandboxCommand> {
     let inv = resolve_sandbox_invocation(spec, cfg, SandboxOverride::Default, bin, args)?;
     let mut command = std::process::Command::new(&inv.program);
     command.args(&inv.args);
@@ -437,7 +445,10 @@ pub fn prepare_sandboxed_std_command(
         inv.env_root.as_ref(),
         inv.compiler_caches.as_ref(),
     )?;
-    Ok(command)
+    Ok(PreparedStdSandboxCommand {
+        command,
+        notices: inv.notices,
+    })
 }
 
 #[cfg(test)]
@@ -987,6 +998,7 @@ mod tests {
             typst_package_cache: Some(typst_cache.clone()),
             typst_package_path: Some(typst_pkg.clone()),
             font_dirs: vec![fonts.clone()],
+            ..Default::default()
         };
         let mut cmd = std::process::Command::new("pdflatex");
         let env_root = SandboxEnvRoot::Host(scratch.clone());
@@ -1062,5 +1074,139 @@ mod tests {
             "masked ancestor must never be RO-bound: {:?}",
             masked_caches.ro_binds
         );
+    }
+
+    #[test]
+    fn bwrap_masks_custom_home_not_system_roots_and_seatbelt_restricts_mach_and_prefs() {
+        // 1. System roots are never added to custom $HOME tmpfs masks.
+        for sys in ["/", "/etc", "/usr", "/var", "/nix", "/opt"] {
+            let masks = bwrap::custom_home_mask_paths(Some(Path::new(sys)));
+            assert!(
+                !masks.iter().any(|p| p == Path::new(sys)),
+                "system root `{sys}` must never be tmpfs-masked as custom $HOME: {masks:?}"
+            );
+        }
+
+        // 2. Non-standard `$HOME` outside `/home`/`/root`/`/tmp` (tested via `/tmp`-independent
+        //    helper + standalone script inside masked custom `$HOME`).
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("custom_home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let exe_in_home = fake_home.join("my_runner.sh");
+        std::fs::write(&exe_in_home, "#!/bin/sh\nexit 0\n").unwrap();
+        let spec = SandboxSpec {
+            surface: SandboxSurface::Checks,
+            network: NetworkPolicy::Deny,
+            chdir: PathBuf::from("/tmp/work"),
+            ws_root_canon: None,
+            ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
+            ro_file_mounts: Vec::new(),
+            mask_paths: Vec::new(),
+            work_tmpfs: Some((PathBuf::from("/tmp/work"), 64 * 1024 * 1024, vec!["tmp"])),
+            env_profile: RunnerEnvProfile::CheckScript,
+            env_root: Some(SandboxEnvRoot::InSandbox(PathBuf::from("/tmp/work"))),
+        };
+        let args: Vec<String> = bwrap::build_bwrap_args_with_home(
+            &spec,
+            &[],
+            &[],
+            exe_in_home.to_str().unwrap(),
+            &[],
+            true,
+            Some(&fake_home),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let exe_canon_s = exe_in_home
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == exe_canon_s && w[2] == exe_canon_s),
+            "standalone runner inside masked $HOME must be RO-bound individually: {args:?}"
+        );
+
+        // 3. macOS Seatbelt profile omits blanket mach-lookup / user-preference-read and scopes
+        //    TLS/DNS mach services strictly to NetworkPolicy::AllowAll.
+        let offline_sbpl =
+            seatbelt::build_seatbelt_profile(&spec, Some(&fake_home), None, &[], &[], &[]).unwrap();
+        assert!(
+            !offline_sbpl.contains("(allow mach-lookup)\n"),
+            "Seatbelt must not allow blanket mach-lookup"
+        );
+        assert!(
+            !offline_sbpl.contains("(allow user-preference-read)\n"),
+            "Seatbelt must not allow blanket user-preference-read"
+        );
+        assert!(
+            !offline_sbpl.contains("com.apple.SecurityServer")
+                && !offline_sbpl.contains("com.apple.trustd")
+                && !offline_sbpl.contains("com.apple.mDNSResponder"),
+            "offline Seatbelt profile must exclude Keychain/trustd/mDNSResponder"
+        );
+        assert!(offline_sbpl.contains("com.apple.system.logger"));
+        assert!(offline_sbpl.contains("kCFPreferencesAnyApplication"));
+
+        let mut net_spec = spec.clone();
+        net_spec.network = NetworkPolicy::AllowAll;
+        let online_sbpl =
+            seatbelt::build_seatbelt_profile(&net_spec, Some(&fake_home), None, &[], &[], &[])
+                .unwrap();
+        assert!(online_sbpl.contains("com.apple.mDNSResponder"));
+        assert!(online_sbpl.contains("com.apple.trustd"));
+        assert!(online_sbpl.contains("com.apple.SecurityServer"));
+
+        // 4. LeanFormal profile redirects HOME/TMPDIR/XDG_CACHE_HOME while setting ELAN_HOME
+        //    and LAKE_CACHE_DIR from validated canonical host directories.
+        let elan_dir = tmp.path().join("elan");
+        let lake_cache = tmp.path().join("lake_cache");
+        let scratch = tmp.path().join("lean_scratch");
+        std::fs::create_dir_all(&elan_dir).unwrap();
+        std::fs::create_dir_all(&lake_cache).unwrap();
+        let lean_caches = CompilerCacheDirs {
+            ro_binds: vec![elan_dir.clone(), lake_cache.clone()],
+            elan_home: Some(elan_dir.clone()),
+            lake_cache_dir: Some(lake_cache.clone()),
+            ..Default::default()
+        };
+        let mut lcmd = std::process::Command::new("lean");
+        let lroot = SandboxEnvRoot::Host(scratch.clone());
+        apply_scrubbed_env_target(
+            &mut lcmd,
+            RunnerEnvProfile::LeanFormal,
+            Some(&lroot),
+            Some(&lean_caches),
+        )
+        .unwrap();
+        let lenvs: std::collections::BTreeMap<String, String> = lcmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            lenvs.get("HOME").map(String::as_str),
+            Some(scratch.join("home").to_str().unwrap())
+        );
+        if std::env::var_os("ELAN_HOME")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(
+                lenvs.get("ELAN_HOME").map(String::as_str),
+                Some(elan_dir.to_str().unwrap())
+            );
+        }
+        if std::env::var_os("LAKE_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(
+                lenvs.get("LAKE_CACHE_DIR").map(String::as_str),
+                Some(lake_cache.to_str().unwrap())
+            );
+        }
     }
 }

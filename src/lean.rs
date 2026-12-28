@@ -708,9 +708,7 @@ pub fn resolve_git_lean_closure(
     // List all tracked workspace-relative paths in `git_ref` once so external imports
     // (`Mathlib.*`, `Std.*`, `Init.*`) are rejected in O(1) without spawning git or cat-file misses.
     let tracked_files: Option<std::collections::HashSet<String>> =
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(ws_root)
+        crate::git::git_readonly_cmd(ws_root)
             .args(["ls-tree", "-r", "-z", "--name-only", git_ref])
             .output()
             .ok()

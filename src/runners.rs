@@ -4,13 +4,13 @@ use crate::lean::{
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
+pub(crate) use crate::sandbox::RunnerEnvProfile;
 pub use crate::sandbox::SandboxOverride;
 use crate::sandbox::{
     NetworkPolicy, ResolvedSandboxConfig, SandboxBackend, SandboxEnvRoot, SandboxSpec,
     SandboxSurface, SandboxUnavailablePolicy, collect_workspace_mask_paths, detect_backend,
     load_effective_sandbox_config, prepare_sandboxed_command, sandbox_nonzero_exit_hint,
 };
-pub(crate) use crate::sandbox::{RunnerEnvProfile, apply_scrubbed_env};
 use crate::subprocess::{
     CapturePolicy, DEFAULT_COMPILE_PDF_TIMEOUT, PostExitTeardown, RunOutcome, StreamCaps,
     StreamKind, StreamOutcome, run_command_bounded, run_command_bounded_with_teardown,
@@ -194,8 +194,45 @@ fn contains_lean_word(haystack: &str, word: &str) -> bool {
     false
 }
 
-/// Detect string literals whose trimmed interior matches `#print` or `#check` (including spaced
-/// syntax literals like `"#print " "axioms "` or `" #check "`).
+fn decode_lean_string_escape(cleaned: &str, idx: usize) -> Option<(char, usize)> {
+    let bytes = cleaned.as_bytes();
+    if idx + 1 >= bytes.len() || bytes[idx] != b'\\' {
+        return None;
+    }
+    match bytes[idx + 1] {
+        b'x' => {
+            let hex = cleaned.get(idx + 2..idx + 4)?;
+            let cp = u32::from_str_radix(hex, 16).ok()?;
+            let ch = char::from_u32(cp)?;
+            Some((ch, idx + 4))
+        }
+        b'u' if bytes.get(idx + 2) == Some(&b'{') => {
+            let tail = cleaned.get(idx + 3..)?;
+            let end_rel = tail.find('}')?;
+            let hex = tail.get(..end_rel)?;
+            if hex.is_empty() || hex.len() > 6 {
+                return None;
+            }
+            let cp = u32::from_str_radix(hex, 16).ok()?;
+            let ch = char::from_u32(cp)?;
+            Some((ch, idx + 3 + end_rel + 1))
+        }
+        b'u' => {
+            let hex = cleaned.get(idx + 2..idx + 6)?;
+            let cp = u32::from_str_radix(hex, 16).ok()?;
+            let ch = char::from_u32(cp)?;
+            Some((ch, idx + 6))
+        }
+        _ => {
+            let esc = cleaned.get(idx + 1..)?.chars().next()?;
+            Some((esc, idx + 1 + esc.len_utf8()))
+        }
+    }
+}
+
+/// Detect string literals whose trimmed interior matches `#print`, `#check`, or `#eval`
+/// (including spaced syntax literals like `"#print " "axioms "` and hex/unicode escapes like
+/// `"\x23print"` or `"\u0023eval"`).
 fn has_cmd_syntax_string_literal(cleaned: &str) -> bool {
     let bytes = cleaned.as_bytes();
     let mut i = 0usize;
@@ -205,11 +242,10 @@ fn has_cmd_syntax_string_literal(cleaned: &str) -> bool {
             let mut buf = String::new();
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\'
-                    && i + 1 < bytes.len()
-                    && let Some(esc) = cleaned[i + 1..].chars().next()
+                    && let Some((ch, next_i)) = decode_lean_string_escape(cleaned, i)
                 {
-                    buf.push(esc);
-                    i += 1 + esc.len_utf8();
+                    buf.push(ch);
+                    i = next_i;
                     continue;
                 }
                 if let Some(ch) = cleaned[i..].chars().next() {
@@ -223,9 +259,10 @@ fn has_cmd_syntax_string_literal(cleaned: &str) -> bool {
                 i += 1;
             }
             let norm = buf.split_whitespace().collect::<Vec<_>>().join(" ");
-            if matches!(norm.as_str(), "#print" | "#check")
+            if matches!(norm.as_str(), "#print" | "#check" | "#eval")
                 || norm.starts_with("#print ")
                 || norm.starts_with("#check ")
+                || norm.starts_with("#eval ")
             {
                 return true;
             }
@@ -249,14 +286,16 @@ fn check_lean_text_for_bypass(
         }
         if cleaned.contains("addDeclWithoutChecking")
             || cleaned.contains("lean_add_decl_without_checking")
+            || contains_lean_word(cleaned, "addDeclCore")
+            || cleaned.contains("Kernel.Environment.addDecl")
         {
             return Some(format!(
-                "`{label}` contains forbidden `addDeclWithoutChecking` / `lean_add_decl_without_checking` call"
+                "`{label}` contains forbidden unchecked kernel declaration call (`addDeclWithoutChecking` / `addDeclCore` / `Kernel.Environment.addDecl`)"
             ));
         }
     }
-    // Always guard against syntax/macro/elab hijacking of `#print axioms` or `#check`
-    // (even `leanchecker --fresh` replays `.olean` terms without auditing user `#print` macros).
+    // Always guard against syntax/macro/elab hijacking of `#print axioms`, `#check`, or `#eval`
+    // (defense in depth alongside the clean `.olean` kernel-replaying inspector).
     let has_meta_kw = contains_lean_word(cleaned, "macro")
         || contains_lean_word(cleaned, "macro_rules")
         || contains_lean_word(cleaned, "elab")
@@ -268,11 +307,13 @@ fn check_lean_text_for_bypass(
         let has_cmd_target = cleaned.contains("printAxioms")
             || cleaned.contains("Command.check")
             || cleaned.contains("Command.print")
+            || cleaned.contains("Command.eval")
+            || cleaned.contains("elabEval")
             || collapsed.contains("print axioms")
             || has_cmd_syntax_string_literal(cleaned);
         if has_cmd_target {
             return Some(format!(
-                "`{label}` defines a `macro`/`elab`/`syntax`/`command_elab` referencing `#print`/`#check` (disallowed on verified targets)"
+                "`{label}` defines a `macro`/`elab`/`syntax`/`command_elab` referencing `#print`/`#check`/`#eval` (disallowed on verified targets)"
             ));
         }
     }
@@ -664,15 +705,16 @@ pub async fn execute_bound_check_with_options(
     let t0 = Instant::now();
     let res = match spec.kind {
         CheckKind::FormalProof => {
-            match run_lean_formal_check(
+            match run_lean_formal_check(LeanFormalCtx {
                 ws,
                 thread,
                 spec,
-                &check_path,
-                opts.cook_worker,
-                eff_timeout,
-                opts.cancel_rx.clone(),
-            )
+                check_path: &check_path,
+                sandbox_override: opts.sandbox_override,
+                cook_worker: opts.cook_worker,
+                total_timeout: eff_timeout,
+                cancel_rx: opts.cancel_rx.clone(),
+            })
             .await?
             {
                 LeanCheckOutcome::Completed(res) => res,
@@ -955,15 +997,714 @@ fn lean_preflight_rejection(stderr: String) -> LeanCheckOutcome {
     })
 }
 
-async fn run_lean_formal_check(
-    ws: &Workspace,
-    thread: &crate::workspace::ThreadData,
-    spec: &CheckSpec,
-    check_path: &PathBuf,
+struct LeanFormalCtx<'a> {
+    ws: &'a Workspace,
+    thread: &'a crate::workspace::ThreadData,
+    spec: &'a CheckSpec,
+    check_path: &'a Path,
+    sandbox_override: SandboxOverride,
     cook_worker: bool,
     total_timeout: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
-) -> Result<LeanCheckOutcome> {
+}
+
+struct LeanSandboxStepCtx<'a> {
+    ws_root: &'a Path,
+    ws_root_canon: &'a Path,
+    workdir_canon: &'a Path,
+    extra_ro: &'a [PathBuf],
+    extra_rw: &'a [PathBuf],
+    sandbox_override: SandboxOverride,
+    cook_worker: bool,
+}
+
+fn escape_lean_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn lean_string_list_literal(items: &[&str]) -> String {
+    let inner: Vec<String> = items
+        .iter()
+        .map(|s| format!("\"{}\"", escape_lean_string_literal(s)))
+        .collect();
+    format!("[{}]", inner.join(", "))
+}
+
+/// Build a self-contained `import Lean` inspector script that loads the compiled `.olean` with
+/// `(trustLevel := 0) (loadExts := false)` (falling back on pre-4.10 Lean toolchains), replays all
+/// target and workspace-local module declarations (explicitly excluding `.lake/packages/**`
+/// dependencies such as Mathlib) through `Lean.Kernel.Environment.replay` (falling back to
+/// `Lean.Environment.replay` on older Lean 4), rejects unsafe targets, and emits the dual-sentinel
+/// signature and axiom report.
+pub(crate) fn build_lean_olean_inspector_script(
+    mod_name: &str,
+    target: &str,
+    extra_search_dir: Option<&Path>,
+    local_olean_prefixes: &[PathBuf],
+    sig_sentinel: &str,
+    ax_sentinel: &str,
+) -> String {
+    let mod_parts: Vec<&str> = mod_name.split('.').collect();
+    let target_parts: Vec<&str> = target.split('.').collect();
+    let mod_list = lean_string_list_literal(&mod_parts);
+    let target_list = lean_string_list_literal(&target_parts);
+    let extra_dirs_lit = match extra_search_dir {
+        Some(d) => format!(
+            "[System.FilePath.mk \"{}\"]",
+            escape_lean_string_literal(&d.to_string_lossy())
+        ),
+        None => "[]".to_string(),
+    };
+    let prefix_strs: Vec<String> = local_olean_prefixes
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let prefix_refs: Vec<&str> = prefix_strs.iter().map(String::as_str).collect();
+    let local_prefixes_lit = lean_string_list_literal(&prefix_refs);
+    let sig_lit = escape_lean_string_literal(sig_sentinel);
+    let ax_lit = escape_lean_string_literal(ax_sentinel);
+    format!(
+        r#"import Lean
+open Lean Elab Term in
+elab "autocrank_import " mods:term:max : term => do
+  try
+    elabTerm (← `(Lean.importModules $mods {{}} (trustLevel := 0) (loadExts := false))) none
+  catch _ =>
+    elabTerm (← `(Lean.importModules $mods {{}} (trustLevel := 0))) none
+
+open Lean Elab Term in
+elab "autocrank_replay " pairs:term:max base:term:max target:term:max : term => do
+  let keName := Name.str (Name.str (Name.str `Lean "Kernel") "Environment") "replay"
+  if (← getEnv).contains keName then
+    elabTerm (← `(do
+      let m := ($pairs).foldl (fun acc kv => acc.insert kv.1 kv.2) {{}}
+      let replayed ← Lean.Kernel.Environment.replay m ($base).toKernelEnv
+      pure ((replayed.find? $target).isSome))) none
+  else
+    elabTerm (← `(do
+      let m := ($pairs).foldl (fun acc kv => acc.insert kv.1 kv.2) {{}}
+      let replayed ← Lean.Environment.replay m $base
+      pure ((replayed.find? $target).isSome))) none
+
+open Lean in
+def autocrankMkName (parts : List String) : Name :=
+  parts.foldl (fun acc seg => Name.str acc seg) Name.anonymous
+
+open Lean in
+def autocrankPathHasPrefix (path prefixDir : String) : Bool :=
+  let pref := if prefixDir.endsWith "/" then prefixDir else prefixDir ++ "/"
+  path == prefixDir || path.startsWith pref
+
+open Lean in
+def autocrankInspect (modName targetName : Name) (extraDirs : List System.FilePath) (localPrefixes : List String) (sigSentinel axSentinel : String) : IO Unit := do
+  Lean.initSearchPath (← Lean.getBuildDir) extraDirs
+  let env ← autocrank_import #[{{ module := modName }}]
+  let mut replaySet : NameSet := NameSet.empty.insert modName
+  if !localPrefixes.isEmpty then
+    for i in [:env.header.moduleNames.size] do
+      let mname := env.header.moduleNames[i]!
+      let isLocal ← try
+        let p ← findOLean mname
+        let rp := (← IO.FS.realPath p).toString
+        pure (localPrefixes.any (fun pref => autocrankPathHasPrefix rp pref))
+      catch _ =>
+        pure false
+      if isLocal then
+        replaySet := replaySet.insert mname
+  let mut baseImports : Array Import := #[]
+  let mut seenBase : NameSet := {{}}
+  let mut newConsts : Array (Name × ConstantInfo) := #[]
+  for i in [:env.header.moduleNames.size] do
+    let mname := env.header.moduleNames[i]!
+    let mdata := env.header.moduleData[i]!
+    if replaySet.contains mname then
+      for imp in mdata.imports do
+        if !replaySet.contains imp.module && !seenBase.contains imp.module then
+          seenBase := seenBase.insert imp.module
+          baseImports := baseImports.push imp
+      for cname in mdata.constNames do
+        if let some cinfo := env.find? cname then
+          newConsts := newConsts.push (cname, cinfo)
+  let baseEnv ← autocrank_import baseImports
+  let inReplayed ← autocrank_replay newConsts baseEnv targetName
+  let some cinfo := env.find? targetName
+    | throw <| IO.userError s!"declaration `{{targetName}}` not found"
+  if cinfo.isUnsafe || cinfo.isPartial || !inReplayed then
+    throw <| IO.userError s!"declaration `{{targetName}}` was not certified by kernel replay (unsafe, partial, or skipped)"
+  let ((fmt, axs), _) ← (do
+    let fmt ← (Meta.ppExpr cinfo.type).run' {{}}
+    let axs ← Lean.collectAxioms targetName
+    pure (fmt, axs)
+  ).toIO {{ fileName := "", fileMap := default }} {{ env := env }}
+  IO.println sigSentinel
+  IO.println s!"@{{targetName}} : {{fmt.pretty}}"
+  IO.println axSentinel
+  if axs.isEmpty then
+    IO.println s!"'{{targetName}}' does not depend on any axioms"
+  else
+    let axList := String.intercalate ", " (axs.toList.map toString)
+    IO.println s!"'{{targetName}}' depends on axioms: [{{axList}}]"
+
+def autocrankSigSentinel : String := "{sig_lit}"
+def autocrankAxSentinel : String := "{ax_lit}"
+
+#eval autocrankInspect (autocrankMkName {mod_list}) (autocrankMkName {target_list}) {extra_dirs_lit} {local_prefixes_lit} autocrankSigSentinel autocrankAxSentinel
+"#
+    )
+}
+
+fn ensure_validated_dot_lake_dir(base_dir: &Path, ws_root_canon: &Path) -> Result<PathBuf> {
+    let dot_lake = base_dir.join(".lake");
+    if let Ok(md) = std::fs::symlink_metadata(&dot_lake) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            bail!(
+                "refusing symlink or non-directory `.lake` path at {}",
+                dot_lake.display()
+            );
+        }
+    } else {
+        std::fs::create_dir_all(&dot_lake)
+            .with_context(|| format!("create `.lake` directory at {}", dot_lake.display()))?;
+    }
+    let canon = dot_lake
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", dot_lake.display()))?;
+    if !canon.starts_with(ws_root_canon) && !canon.starts_with(base_dir) {
+        bail!(
+            "refusing `.lake` path escaping workspace: {}",
+            canon.display()
+        );
+    }
+    Ok(canon)
+}
+
+fn extract_lakefile_local_dep_paths(pkg_dir: &Path) -> Vec<String> {
+    let mut rels = Vec::new();
+    let lf_toml = pkg_dir.join("lakefile.toml");
+    if let Ok(raw) = std::fs::read_to_string(&lf_toml)
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        && let Some(reqs) = val.get("require").and_then(|v| v.as_array())
+    {
+        for req in reqs {
+            if let Some(rel) = req.get("path").and_then(|v| v.as_str()) {
+                rels.push(rel.to_string());
+            }
+        }
+    }
+    let lf_lean = pkg_dir.join("lakefile.lean");
+    if let Ok(raw) = std::fs::read_to_string(&lf_lean) {
+        let cleaned = strip_lean_comments(&raw);
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("require ")
+                && let Some(idx) = trimmed.find(" from ")
+            {
+                let after = trimmed[idx + 6..].trim();
+                if let Some(rest) = after.strip_prefix('"')
+                    && let Some(end) = rest.find('"')
+                {
+                    let candidate = &rest[..end];
+                    if !candidate.is_empty() && !candidate.contains("://") {
+                        rels.push(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    rels
+}
+
+/// Transitively collect workspace-local Lake project roots reachable via `lakefile.toml`
+/// (`[[require]] path = "..."`) and `lakefile.lean` (`require ... from "..."`) within
+/// `ws_root_canon` using bounded BFS.
+fn collect_local_lake_project_dirs(ws_root_canon: &Path, workdir_canon: &Path) -> Vec<PathBuf> {
+    const MAX_LOCAL_LAKE_PKGS: usize = 64;
+    let mut roots = vec![workdir_canon.to_path_buf()];
+    let mut cursor = 0usize;
+    while cursor < roots.len() && roots.len() < MAX_LOCAL_LAKE_PKGS {
+        let cur = roots[cursor].clone();
+        cursor += 1;
+        for rel in extract_lakefile_local_dep_paths(&cur) {
+            if roots.len() >= MAX_LOCAL_LAKE_PKGS {
+                break;
+            }
+            if let Ok(dep_canon) = cur.join(&rel).canonicalize()
+                && dep_canon.is_dir()
+                && dep_canon.starts_with(ws_root_canon)
+                && !roots.contains(&dep_canon)
+            {
+                roots.push(dep_canon);
+            }
+        }
+    }
+    roots
+}
+
+fn collect_validated_lake_rw_dirs(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![ensure_validated_dot_lake_dir(workdir_canon, ws_root_canon)?];
+    for dep_canon in collect_local_lake_project_dirs(ws_root_canon, workdir_canon)
+        .into_iter()
+        .skip(1)
+    {
+        if let Ok(dep_lake) = ensure_validated_dot_lake_dir(&dep_canon, ws_root_canon)
+            && !dirs.contains(&dep_lake)
+        {
+            dirs.push(dep_lake);
+        }
+    }
+    Ok(dirs)
+}
+
+/// Collect canonical `.olean` output roots belonging to workspace-authored Lean packages
+/// (`<pkg>/.lake/build/lib/lean` plus any standalone `.olean` temp dir), explicitly excluding
+/// third-party Lake dependencies under `.lake/packages/**` (such as Mathlib or Batteries).
+fn collect_local_olean_prefixes(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+    standalone_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(sd) = standalone_dir {
+        out.push(sd.canonicalize().unwrap_or_else(|_| sd.to_path_buf()));
+    }
+    for pkg_root in collect_local_lake_project_dirs(ws_root_canon, workdir_canon) {
+        let lib_lean = pkg_root.join(".lake/build/lib/lean");
+        let resolved = lib_lean.canonicalize().unwrap_or(lib_lean);
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+fn lean_sandbox_will_isolate(
+    ws_root: &Path,
+    override_mode: SandboxOverride,
+    bin: &str,
+    args: &[String],
+) -> bool {
+    if override_mode == SandboxOverride::NoSandbox {
+        return false;
+    }
+    let sb_cfg = load_effective_sandbox_config(Some(ws_root));
+    if sb_cfg.backend == crate::sandbox::SandboxBackendChoice::Off {
+        return false;
+    }
+    if override_mode == SandboxOverride::Default
+        && sb_cfg.surface_policy(SandboxSurface::Checks)
+            == crate::sandbox::SandboxSurfacePolicy::Off
+    {
+        return false;
+    }
+    if crate::sandbox::detect_env_wrapper(bin, args).is_some() {
+        return false;
+    }
+    crate::sandbox::resolve_backend(sb_cfg.backend) != SandboxBackend::None
+}
+
+fn prepare_lean_sandboxed_cmd(
+    step: &LeanSandboxStepCtx<'_>,
+    bin: &str,
+    args: &[String],
+) -> Result<(crate::sandbox::PreparedSandboxCommand, tempfile::TempDir)> {
+    let run_tmp = tempfile::Builder::new()
+        .prefix("autocrank-lean-")
+        .tempdir()
+        .context("failed to create ephemeral Lean scratch tempdir")?;
+    let run_tmp_canon = run_tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+    let sb_cfg = load_effective_sandbox_config(Some(step.ws_root));
+    let use_bwrap_tmpfs = crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
+    let mut ro_paths = vec![step.ws_root_canon.to_path_buf()];
+    if !step.workdir_canon.starts_with(step.ws_root_canon) {
+        ro_paths.push(step.workdir_canon.to_path_buf());
+    }
+    for p in step.extra_ro {
+        if !ro_paths.contains(p) {
+            ro_paths.push(p.clone());
+        }
+    }
+    let mut rw_paths: Vec<PathBuf> = step.extra_rw.to_vec();
+    let (work_tmpfs, env_root) = if use_bwrap_tmpfs {
+        let sw = PathBuf::from("/tmp/work");
+        (
+            Some((sw.clone(), 256 * 1024 * 1024, vec!["tmp", "home", "cache"])),
+            Some(SandboxEnvRoot::InSandbox(sw)),
+        )
+    } else {
+        rw_paths.push(run_tmp_canon.clone());
+        (None, Some(SandboxEnvRoot::Host(run_tmp_canon)))
+    };
+    let sb_spec = SandboxSpec {
+        surface: SandboxSurface::Checks,
+        network: NetworkPolicy::Deny,
+        chdir: step.workdir_canon.to_path_buf(),
+        ws_root_canon: Some(step.ws_root_canon.to_path_buf()),
+        ro_paths,
+        rw_paths,
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs,
+        env_profile: RunnerEnvProfile::LeanFormal,
+        env_root,
+    };
+    let mut prepared =
+        prepare_sandboxed_command(&sb_spec, &sb_cfg, step.sandbox_override, bin, args)?;
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
+    if step.cook_worker {
+        prepared.command.env(crate::drivers::COOK_WORKER_ENV, "1");
+    }
+    Ok((prepared, run_tmp))
+}
+
+struct LeanBuildArtifact {
+    inspect_mod: String,
+    extra_search_dir: Option<PathBuf>,
+    local_olean_prefixes: Vec<PathBuf>,
+    _standalone_olean_tmp: Option<tempfile::TempDir>,
+}
+
+struct LeanCompileInput<'a> {
+    ws_root: &'a Path,
+    ws_root_canon: &'a Path,
+    workdir_canon: &'a Path,
+    check_path_canon: &'a Path,
+    spec: &'a CheckSpec,
+    cmd_parts: &'a [String],
+    bin: &'a str,
+    args: &'a [String],
+    lake_prefix: Option<(&'a str, Vec<&'a str>)>,
+    sandbox_override: SandboxOverride,
+    cook_worker: bool,
+    rem: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+async fn compile_lean_target_olean(
+    input: LeanCompileInput<'_>,
+) -> Result<std::result::Result<LeanBuildArtifact, LeanCheckOutcome>> {
+    if input.rem.is_zero() {
+        return Ok(Err(LeanCheckOutcome::TimedOut));
+    }
+    if let Some(ref module) = input.spec.module {
+        let Some((lake_bin, ref lake_prefix_args)) = input.lake_prefix else {
+            return Ok(Err(lean_preflight_rejection(format!(
+                "[autocrank] formal_proof check `{}` specifies `module = \"{module}\"`, which requires a `lake` runner (directly or via `nix`/`direnv`/`elan`), got `{}`",
+                input.spec.id,
+                input.cmd_parts.join(" ")
+            ))));
+        };
+        let lake_rw = collect_validated_lake_rw_dirs(input.ws_root_canon, input.workdir_canon)?;
+        let mut build_args: Vec<String> =
+            lake_prefix_args.iter().map(|s| (*s).to_string()).collect();
+        build_args.push("build".into());
+        build_args.push(module.clone());
+        let step_ctx = LeanSandboxStepCtx {
+            ws_root: input.ws_root,
+            ws_root_canon: input.ws_root_canon,
+            workdir_canon: input.workdir_canon,
+            extra_ro: &[],
+            extra_rw: &lake_rw,
+            sandbox_override: input.sandbox_override,
+            cook_worker: input.cook_worker,
+        };
+        let (prepared_build, _build_tmp) =
+            prepare_lean_sandboxed_cmd(&step_ctx, lake_bin, &build_args)?;
+        let (build_status, build_stdout, build_stderr) = match run_command_bounded(
+            prepared_build.command,
+            None,
+            Some(input.rem),
+            input.cancel_rx,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to run `{lake_bin} {} build {module}`",
+                lake_prefix_args.join(" ")
+            )
+        })? {
+            RunOutcome::Completed {
+                status,
+                stdout,
+                stderr,
+            } => (status, stdout, stderr),
+            RunOutcome::Cancelled => return Ok(Err(LeanCheckOutcome::Cancelled)),
+            RunOutcome::TimedOut => return Ok(Err(LeanCheckOutcome::TimedOut)),
+        };
+        if !build_status.success() {
+            return Ok(Err(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: build_status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&build_stdout).to_string(),
+                stderr: format!(
+                    "[autocrank] `lake build {module}` failed:\n{}",
+                    String::from_utf8_lossy(&build_stderr)
+                ),
+                lean_axioms: None,
+                lean_signature: None,
+            })));
+        }
+        return Ok(Ok(LeanBuildArtifact {
+            inspect_mod: module.clone(),
+            extra_search_dir: None,
+            local_olean_prefixes: collect_local_olean_prefixes(
+                input.ws_root_canon,
+                input.workdir_canon,
+                None,
+            ),
+            _standalone_olean_tmp: None,
+        }));
+    }
+
+    let olean_tmp = tempfile::Builder::new()
+        .prefix("autocrank-lean-olean-")
+        .tempdir()
+        .context("failed to create ephemeral standalone .olean tempdir")?;
+    let olean_dir_canon = olean_tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| olean_tmp.path().to_path_buf());
+    let olean_out = olean_dir_canon.join("AutocrankTarget.olean");
+    let parent_canon = input
+        .check_path_canon
+        .parent()
+        .unwrap_or(input.workdir_canon)
+        .to_path_buf();
+    let mut compile_rw = vec![olean_dir_canon.clone()];
+    if input.lake_prefix.is_some() && input.workdir_canon.join("lakefile.lean").is_file() {
+        compile_rw.extend(collect_validated_lake_rw_dirs(
+            input.ws_root_canon,
+            input.workdir_canon,
+        )?);
+    }
+    let mut compile_args = input.args.to_vec();
+    compile_args.push("-R".into());
+    compile_args.push(parent_canon.to_string_lossy().into_owned());
+    compile_args.push("-o".into());
+    compile_args.push(olean_out.to_string_lossy().into_owned());
+    compile_args.push(input.check_path_canon.to_string_lossy().into_owned());
+    let step_ctx = LeanSandboxStepCtx {
+        ws_root: input.ws_root,
+        ws_root_canon: input.ws_root_canon,
+        workdir_canon: input.workdir_canon,
+        extra_ro: &[],
+        extra_rw: &compile_rw,
+        sandbox_override: input.sandbox_override,
+        cook_worker: input.cook_worker,
+    };
+    let (prepared_compile, _compile_tmp) =
+        prepare_lean_sandboxed_cmd(&step_ctx, input.bin, &compile_args)?;
+    let (c_status, c_stdout, c_stderr) = match run_command_bounded(
+        prepared_compile.command,
+        None,
+        Some(input.rem),
+        input.cancel_rx,
+    )
+    .await
+    .map_err(|e| {
+        format_spawn_error(
+            input.bin,
+            &format!("failed to spawn Lean runner `{}`", input.bin),
+            e,
+        )
+    })? {
+        RunOutcome::Completed {
+            status,
+            stdout,
+            stderr,
+        } => (status, stdout, stderr),
+        RunOutcome::Cancelled => return Ok(Err(LeanCheckOutcome::Cancelled)),
+        RunOutcome::TimedOut => return Ok(Err(LeanCheckOutcome::TimedOut)),
+    };
+    if !c_status.success() {
+        return Ok(Err(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: false,
+            exit_code: c_status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&c_stdout).to_string(),
+            stderr: String::from_utf8_lossy(&c_stderr).to_string(),
+            lean_axioms: None,
+            lean_signature: None,
+        })));
+    }
+    Ok(Ok(LeanBuildArtifact {
+        inspect_mod: "AutocrankTarget".to_string(),
+        extra_search_dir: Some(olean_dir_canon.clone()),
+        local_olean_prefixes: collect_local_olean_prefixes(
+            input.ws_root_canon,
+            input.workdir_canon,
+            Some(&olean_dir_canon),
+        ),
+        _standalone_olean_tmp: Some(olean_tmp),
+    }))
+}
+
+struct LeanFreshCheckerInput<'a> {
+    ws_root: &'a Path,
+    ws_root_canon: &'a Path,
+    workdir_canon: &'a Path,
+    spec: &'a CheckSpec,
+    lake_prefix: Option<(&'a str, Vec<&'a str>)>,
+    sandbox_override: SandboxOverride,
+    cook_worker: bool,
+    rem: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    clean_stdout: String,
+    stderr: String,
+    axioms: Vec<String>,
+    sig: Option<String>,
+}
+
+async fn run_lean_fresh_checker(input: LeanFreshCheckerInput<'_>) -> Result<LeanCheckOutcome> {
+    let Some(ref module) = input.spec.module else {
+        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: false,
+            exit_code: EXIT_MISSING_MODULE,
+            stdout: input.clean_stdout,
+            stderr: format!(
+                "{}\n[autocrank] `fresh_checker = true` requires `module` to be set on formal_proof check `{}`",
+                input.stderr, input.spec.id
+            ),
+            lean_axioms: Some(input.axioms),
+            lean_signature: input.sig,
+        }));
+    };
+    if input.rem.is_zero() {
+        return Ok(LeanCheckOutcome::TimedOut);
+    }
+    let Some((lb, ref pref)) = input.lake_prefix else {
+        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: false,
+            exit_code: EXIT_MISSING_MODULE,
+            stdout: input.clean_stdout,
+            stderr: format!(
+                "{}\n[autocrank] `fresh_checker = true` requires `lake` on PATH for formal_proof check `{}`",
+                input.stderr, input.spec.id
+            ),
+            lean_axioms: Some(input.axioms),
+            lean_signature: input.sig,
+        }));
+    };
+    let mut lc_args: Vec<String> = pref.iter().map(|s| (*s).to_string()).collect();
+    lc_args.extend([
+        "env".to_string(),
+        "leanchecker".to_string(),
+        "--fresh".to_string(),
+        module.clone(),
+    ]);
+    let lc_step = LeanSandboxStepCtx {
+        ws_root: input.ws_root,
+        ws_root_canon: input.ws_root_canon,
+        workdir_canon: input.workdir_canon,
+        extra_ro: &[],
+        extra_rw: &[],
+        sandbox_override: input.sandbox_override,
+        cook_worker: input.cook_worker,
+    };
+    let (prepared_lc, _lc_tmp) = match prepare_lean_sandboxed_cmd(&lc_step, lb, &lc_args) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: EXIT_FRESH_CHECKER_FAIL,
+                stdout: input.clean_stdout,
+                stderr: format!(
+                    "{}\n[autocrank] failed to prepare sandboxed `{lb} {}`: {e}",
+                    input.stderr,
+                    lc_args.join(" ")
+                ),
+                lean_axioms: Some(input.axioms),
+                lean_signature: input.sig,
+            }));
+        }
+    };
+    let (lc_status, lc_raw_out, lc_raw_err) = match run_command_bounded(
+        prepared_lc.command,
+        None,
+        Some(input.rem),
+        input.cancel_rx,
+    )
+    .await
+    {
+        Ok(RunOutcome::Completed {
+            status,
+            stdout,
+            stderr,
+        }) => (status, stdout, stderr),
+        Ok(RunOutcome::Cancelled) => return Ok(LeanCheckOutcome::Cancelled),
+        Ok(RunOutcome::TimedOut) => return Ok(LeanCheckOutcome::TimedOut),
+        Err(e) => {
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: EXIT_FRESH_CHECKER_FAIL,
+                stdout: input.clean_stdout,
+                stderr: format!(
+                    "{}\n[autocrank] failed to spawn `{lb} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
+                    input.stderr,
+                    lc_args.join(" ")
+                ),
+                lean_axioms: Some(input.axioms),
+                lean_signature: input.sig,
+            }));
+        }
+    };
+    let lc_stdout = String::from_utf8_lossy(&lc_raw_out);
+    let lc_stderr = String::from_utf8_lossy(&lc_raw_err);
+    if !lc_status.success() {
+        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: false,
+            exit_code: lc_status.code().unwrap_or(EXIT_FRESH_CHECKER_FAIL),
+            stdout: format!("{}\n{lc_stdout}", input.clean_stdout),
+            stderr: format!(
+                "{}\n[autocrank] `leanchecker --fresh {module}` failed:\n{lc_stderr}",
+                input.stderr
+            ),
+            lean_axioms: Some(input.axioms),
+            lean_signature: input.sig,
+        }));
+    }
+    let combined_out = format!(
+        "{}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}",
+        input.clean_stdout
+    );
+    Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+        passed: true,
+        exit_code: 0,
+        stdout: combined_out,
+        stderr: input.stderr,
+        lean_axioms: Some(input.axioms),
+        lean_signature: input.sig,
+    }))
+}
+
+async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcome> {
+    let LeanFormalCtx {
+        ws,
+        thread,
+        spec,
+        check_path,
+        sandbox_override,
+        cook_worker,
+        total_timeout,
+        cancel_rx,
+    } = ctx;
     let deadline = Instant::now() + total_timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
 
@@ -998,7 +1739,12 @@ async fn run_lean_formal_check(
         .split_first()
         .ok_or_else(|| anyhow!("empty Lean runner command"))?;
 
+    let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
     let workdir = resolve_lean_workdir(&ws.root, &thread.dir, check_path);
+    let workdir_canon = workdir.canonicalize().unwrap_or_else(|_| workdir.clone());
+    let check_path_canon = check_path
+        .canonicalize()
+        .unwrap_or_else(|_| check_path.to_path_buf());
     let import_closure =
         resolve_local_lean_imports(&ws.root, &thread.dir, check_path, spec.module.as_deref());
     if import_closure.truncated {
@@ -1019,86 +1765,78 @@ async fn run_lean_formal_check(
         )));
     }
 
+    let lake_prefix = split_lake_command_prefix(&cmd_parts);
+    let has_lakefile = workdir_canon.join("lakefile.toml").is_file()
+        || workdir_canon.join("lakefile.lean").is_file();
+    if has_lakefile
+        && lake_prefix.is_some()
+        && !workdir_canon.join("lake-manifest.json").is_file()
+        && lean_sandbox_will_isolate(&ws.root, sandbox_override, bin, args)
+    {
+        return Ok(lean_preflight_rejection(format!(
+            "[autocrank] formal_proof check `{}` cannot run sandboxed `lake` in `{}` without `lake-manifest.json` (Lake writes a new manifest into the project root, which is mounted read-only). Run `lake update` in `{}` once to generate `lake-manifest.json`, or retry with `--sandbox off`.",
+            spec.id,
+            workdir_canon.display(),
+            workdir_canon.display()
+        )));
+    }
+
     let nonce = generate_lean_nonce();
     let sig_sentinel = format!("__AUTOCRANK_SIG_{nonce}__");
     let ax_sentinel = format!("__AUTOCRANK_AXIOMS_{nonce}__");
-    let trailer = format!(
-        "#eval _root_.IO.println \"{sig_sentinel}\"\n#check @{target}\n#eval _root_.IO.println \"{ax_sentinel}\"\n#print axioms {target}\n"
-    );
 
-    // Build verification snippet. When `module` is set in a Lake project, run `<prefix> lake build <module>`
-    // first so `lake env lean --stdin` never imports a stale `.olean` from disk.
-    let lake_prefix = split_lake_command_prefix(&cmd_parts);
-    let snippet = if let Some(ref module) = spec.module {
-        let Some((lake_bin, ref lake_prefix_args)) = lake_prefix else {
-            return Ok(lean_preflight_rejection(format!(
-                "[autocrank] formal_proof check `{}` specifies `module = \"{module}\"`, which requires a `lake` runner (directly or via `nix`/`direnv`/`elan`), got `{}`",
-                spec.id,
-                cmd_parts.join(" ")
-            )));
-        };
-        let rem = remaining();
-        if rem.is_zero() {
-            return Ok(LeanCheckOutcome::TimedOut);
-        }
-        let mut build_cmd = Command::new(lake_bin);
-        build_cmd
-            .args(lake_prefix_args)
-            .args(["build", module])
-            .current_dir(&workdir);
-        apply_scrubbed_env(&mut build_cmd, RunnerEnvProfile::LeanFormal, None)?;
-        if cook_worker {
-            build_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
-        }
-        let (build_status, build_stdout, build_stderr) =
-            match run_command_bounded(build_cmd, None, Some(rem), cancel_rx.clone())
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to run `{lake_bin} {} build {module}`",
-                        lake_prefix_args.join(" ")
-                    )
-                })? {
-                RunOutcome::Completed {
-                    status,
-                    stdout,
-                    stderr,
-                } => (status, stdout, stderr),
-                RunOutcome::Cancelled => return Ok(LeanCheckOutcome::Cancelled),
-                RunOutcome::TimedOut => return Ok(LeanCheckOutcome::TimedOut),
-            };
-        if !build_status.success() {
-            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
-                passed: false,
-                exit_code: build_status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&build_stdout).to_string(),
-                stderr: format!(
-                    "[autocrank] `lake build {module}` failed:\n{}",
-                    String::from_utf8_lossy(&build_stderr)
-                ),
-                lean_axioms: None,
-                lean_signature: None,
-            }));
-        }
-        format!("import {module}\n{trailer}")
-    } else {
-        let src = tokio::fs::read_to_string(check_path).await?;
-        format!("{src}\n{trailer}")
+    // Compile target `.olean` inside the sandbox before clean inspection.
+    let compiled = match compile_lean_target_olean(LeanCompileInput {
+        ws_root: &ws.root,
+        ws_root_canon: &ws_root_canon,
+        workdir_canon: &workdir_canon,
+        check_path_canon: &check_path_canon,
+        spec,
+        cmd_parts: &cmd_parts,
+        bin,
+        args,
+        lake_prefix: lake_prefix.clone(),
+        sandbox_override,
+        cook_worker,
+        rem: remaining(),
+        cancel_rx: cancel_rx.clone(),
+    })
+    .await?
+    {
+        Ok(art) => art,
+        Err(early_outcome) => return Ok(early_outcome),
     };
 
+    // Inspect the compiled `.olean` with kernel replay and zero workspace RW paths.
     let rem = remaining();
     if rem.is_zero() {
         return Ok(LeanCheckOutcome::TimedOut);
     }
-    let mut lean_cmd = Command::new(bin);
-    lean_cmd.args(args).arg("--stdin").current_dir(&workdir);
-    apply_scrubbed_env(&mut lean_cmd, RunnerEnvProfile::LeanFormal, None)?;
-    if cook_worker {
-        lean_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
-    }
+    let inspector_script = build_lean_olean_inspector_script(
+        &compiled.inspect_mod,
+        target,
+        compiled.extra_search_dir.as_deref(),
+        &compiled.local_olean_prefixes,
+        &sig_sentinel,
+        &ax_sentinel,
+    );
+    let mut inspect_args = args.to_vec();
+    inspect_args.push("--stdin".into());
+    let inspect_extra_ro: Vec<PathBuf> = compiled.extra_search_dir.iter().cloned().collect();
+    let inspect_step = LeanSandboxStepCtx {
+        ws_root: &ws.root,
+        ws_root_canon: &ws_root_canon,
+        workdir_canon: &workdir_canon,
+        extra_ro: &inspect_extra_ro,
+        extra_rw: &[],
+        sandbox_override,
+        cook_worker,
+    };
+    let (prepared_inspect, _inspect_tmp) =
+        prepare_lean_sandboxed_cmd(&inspect_step, bin, &inspect_args)?;
     let (status, raw_stdout, raw_stderr) = match run_command_bounded(
-        lean_cmd,
-        Some(snippet.into_bytes()),
+        prepared_inspect.command,
+        Some(inspector_script.into_bytes()),
         Some(rem),
         cancel_rx.clone(),
     )
@@ -1113,6 +1851,7 @@ async fn run_lean_formal_check(
         RunOutcome::Cancelled => return Ok(LeanCheckOutcome::Cancelled),
         RunOutcome::TimedOut => return Ok(LeanCheckOutcome::TimedOut),
     };
+    drop(compiled);
     let code = status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&raw_stdout).to_string();
     let stderr = String::from_utf8_lossy(&raw_stderr).to_string();
@@ -1170,99 +1909,23 @@ async fn run_lean_formal_check(
         }));
     }
 
-    // Optional independent fresh-environment kernel replay via `leanchecker --fresh <module>`.
     if spec.fresh_checker {
-        let Some(ref module) = spec.module else {
-            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
-                passed: false,
-                exit_code: EXIT_MISSING_MODULE,
-                stdout: clean_stdout,
-                stderr: format!(
-                    "{stderr}\n[autocrank] `fresh_checker = true` requires `module` to be set on formal_proof check `{}`",
-                    spec.id
-                ),
-                lean_axioms: Some(axioms),
-                lean_signature: sig,
-            }));
-        };
-        let rem = remaining();
-        if rem.is_zero() {
-            return Ok(LeanCheckOutcome::TimedOut);
-        }
-        let Some((lb, ref pref)) = lake_prefix else {
-            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
-                passed: false,
-                exit_code: EXIT_MISSING_MODULE,
-                stdout: clean_stdout,
-                stderr: format!(
-                    "{stderr}\n[autocrank] `fresh_checker = true` requires `lake` on PATH for formal_proof check `{}`",
-                    spec.id
-                ),
-                lean_axioms: Some(axioms),
-                lean_signature: sig,
-            }));
-        };
-        let mut lc_args = pref.clone();
-        lc_args.extend(["env", "leanchecker", "--fresh", module.as_str()]);
-        let mut lc_cmd = Command::new(lb);
-        lc_cmd.args(&lc_args).current_dir(&workdir);
-        apply_scrubbed_env(&mut lc_cmd, RunnerEnvProfile::LeanFormal, None)?;
-        if cook_worker {
-            lc_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
-        }
-        let (lc_status, lc_raw_out, lc_raw_err) = match run_command_bounded(
-            lc_cmd,
-            None,
-            Some(rem),
+        return run_lean_fresh_checker(LeanFreshCheckerInput {
+            ws_root: &ws.root,
+            ws_root_canon: &ws_root_canon,
+            workdir_canon: &workdir_canon,
+            spec,
+            lake_prefix,
+            sandbox_override,
+            cook_worker,
+            rem: remaining(),
             cancel_rx,
-        )
-        .await
-        {
-            Ok(RunOutcome::Completed {
-                status,
-                stdout,
-                stderr,
-            }) => (status, stdout, stderr),
-            Ok(RunOutcome::Cancelled) => return Ok(LeanCheckOutcome::Cancelled),
-            Ok(RunOutcome::TimedOut) => return Ok(LeanCheckOutcome::TimedOut),
-            Err(e) => {
-                return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
-                    passed: false,
-                    exit_code: EXIT_FRESH_CHECKER_FAIL,
-                    stdout: clean_stdout,
-                    stderr: format!(
-                        "{stderr}\n[autocrank] failed to spawn `{lb} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
-                        lc_args.join(" ")
-                    ),
-                    lean_axioms: Some(axioms),
-                    lean_signature: sig,
-                }));
-            }
-        };
-        let lc_stdout = String::from_utf8_lossy(&lc_raw_out);
-        let lc_stderr = String::from_utf8_lossy(&lc_raw_err);
-        if !lc_status.success() {
-            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
-                passed: false,
-                exit_code: lc_status.code().unwrap_or(EXIT_FRESH_CHECKER_FAIL),
-                stdout: format!("{clean_stdout}\n{lc_stdout}"),
-                stderr: format!(
-                    "{stderr}\n[autocrank] `leanchecker --fresh {module}` failed:\n{lc_stderr}"
-                ),
-                lean_axioms: Some(axioms),
-                lean_signature: sig,
-            }));
-        }
-        let combined_out =
-            format!("{clean_stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}");
-        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
-            passed: true,
-            exit_code: 0,
-            stdout: combined_out,
+            clean_stdout,
             stderr,
-            lean_axioms: Some(axioms),
-            lean_signature: sig,
-        }));
+            axioms,
+            sig,
+        })
+        .await;
     }
 
     Ok(LeanCheckOutcome::Completed(LeanCheckResult {
@@ -1334,28 +1997,49 @@ fn is_known_tex_engine(bin: &str) -> bool {
         })
 }
 
-/// Reject shell-escape flags (including TeX Live `getopt_long_only` abbreviated prefixes) on TeX
-/// engines and ensure `-no-shell-escape` is explicitly appended at the end of the argument list.
+/// Reject shell-escape, output-directory/driver, Lua/socket/IPC, and kpathsea config-override
+/// flags (including TeX Live `getopt_long_only` unique abbreviated prefixes) on TeX engines and
+/// ensure `-no-shell-escape` is explicitly appended at the end of the argument list.
 pub(crate) fn sanitize_tex_compiler_args(bin: &str, args: &[String]) -> Result<Vec<String>> {
-    for arg in args {
+    let tex_args_start = if is_known_tex_engine(bin) {
+        Some(0usize)
+    } else {
+        args.iter()
+            .position(|t| is_known_tex_engine(t))
+            .map(|idx| idx + 1)
+    };
+    for (idx, arg) in args.iter().enumerate() {
         let low = arg.trim().to_ascii_lowercase();
         let flag = low.split('=').next().unwrap_or(low.as_str());
-        if let Some(bare) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'))
-            && (bare == "shell"
+        if let Some(bare) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-')) {
+            let blocked_always = bare == "shell"
                 || bare.starts_with("shell-")
                 || bare == "enable"
                 || bare.starts_with("enable-w")
-                || bare.starts_with("enable-pipes"))
-        {
-            bail!("refusing TeX compiler flag `{arg}`: shell escape is disabled in autocrank");
+                || bare.starts_with("enable-pipes")
+                || bare == "cnf-line";
+            let blocked_tex_engine = tex_args_start.is_some_and(|start| idx >= start)
+                && (bare.starts_with("she")
+                    || bare == "en"
+                    || bare.starts_with("ena")
+                    || bare == "c"
+                    || bare.starts_with("cn")
+                    || bare.starts_with("output-d")
+                    || bare.starts_with("lua")
+                    || bare.starts_with("so")
+                    || bare.starts_with("ipc"));
+            if blocked_always || blocked_tex_engine {
+                bail!(
+                    "refusing TeX compiler flag `{arg}`: shell escape, kpathsea overrides, Lua/socket/IPC, and custom output-directory/driver flags are disabled in autocrank"
+                );
+            }
         }
     }
     let mut out = args.to_vec();
-    let has_tex_engine = is_known_tex_engine(bin) || out.iter().any(|t| is_known_tex_engine(t));
-    if has_tex_engine
+    if tex_args_start.is_some()
         && !out
-            .iter()
-            .any(|a| matches!(a.as_str(), "-no-shell-escape" | "--no-shell-escape"))
+            .last()
+            .is_some_and(|a| matches!(a.as_str(), "-no-shell-escape" | "--no-shell-escape"))
     {
         out.push("-no-shell-escape".into());
     }
@@ -1430,24 +2114,210 @@ pub(crate) async fn run_bounded_compiler_step(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PdfOutputIsolation {
+    TexLive,
+    Tectonic,
+    Typst,
+    CustomWritable,
+}
+
+fn is_tectonic_exe_token(tok: &str) -> bool {
+    Path::new(tok)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("tectonic") || n.eq_ignore_ascii_case("tectonic.exe")
+        })
+}
+
+impl PdfOutputIsolation {
+    pub(crate) fn classify(bin: &str, args: &[String], is_typst: bool) -> Self {
+        if is_typst {
+            Self::Typst
+        } else if is_known_tex_engine(bin) || args.iter().any(|t| is_known_tex_engine(t)) {
+            Self::TexLive
+        } else if is_tectonic_exe_token(bin) || args.iter().any(|t| is_tectonic_exe_token(t)) {
+            Self::Tectonic
+        } else {
+            Self::CustomWritable
+        }
+    }
+
+    pub(crate) fn isolates_writes(self) -> bool {
+        !matches!(self, Self::CustomWritable)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PdfToolStepDirs<'a> {
+    pub chdir: &'a Path,
+    pub source_dir: &'a Path,
+    pub build_dir: Option<&'a Path>,
+}
+
+fn prepend_tex_search_path(source_dir: &Path, existing: Option<std::ffi::OsString>) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let dir_s = source_dir.to_string_lossy();
+    match existing {
+        Some(v) if !v.is_empty() => format!("{dir_s}{sep}{}", v.to_string_lossy()),
+        _ => format!("{dir_s}{sep}"),
+    }
+}
+
+/// Mirror real non-symlink subdirectories under `source_dir` as empty directories inside
+/// `build_dir` (bounded depth/count) so LaTeX `\include{sub/file}` can write `sub/file.aux`
+/// under `-output-directory=<build_dir>`.
+pub(crate) fn mirror_source_subdirs_into_build_dir(source_dir: &Path, build_dir: &Path) {
+    fn walk(src: &Path, dst: &Path, depth: usize, remaining: &mut usize) {
+        if depth >= 4 || *remaining == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(src) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if *remaining == 0 {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|s| s.starts_with('.') || matches!(s, "target" | "build"))
+            {
+                continue;
+            }
+            let next_dst = dst.join(&name);
+            if std::fs::create_dir_all(&next_dst).is_ok() {
+                *remaining -= 1;
+                walk(&entry.path(), &next_dst, depth + 1, remaining);
+            }
+        }
+    }
+    let mut budget = 64usize;
+    walk(source_dir, build_dir, 0, &mut budget);
+}
+
+/// True when a first LaTeX pass needs a second pass to stabilize cross-references, labels, or
+/// freshly generated table-of-contents / list-of-figures / list-of-tables files in an isolated
+/// build directory.
+pub(crate) fn tex_pass_needs_rerun(build_dir: Option<&Path>, stem: &str, combined: &str) -> bool {
+    if combined.contains("Rerun to get cross-references right")
+        || combined.contains("Label(s) may have changed")
+    {
+        return true;
+    }
+    if let Some(bd) = build_dir {
+        for ext in ["toc", "lof", "lot"] {
+            if let Ok(md) = std::fs::symlink_metadata(bd.join(format!("{stem}.{ext}")))
+                && md.is_file()
+                && md.len() > 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify that `<build_dir>/<stem>.pdf` is a regular non-symlink file, verify `<dest_dir>/<stem>.pdf`
+/// is not a symlink, and atomically stream-copy only `<stem>.pdf` back into `<dest_dir>`.
+pub(crate) fn copy_verified_pdf_from_build_dir(
+    build_dir: &Path,
+    dest_dir: &Path,
+    stem: &str,
+) -> Result<PathBuf> {
+    let src_pdf = build_dir.join(format!("{stem}.pdf"));
+    let src_meta = std::fs::symlink_metadata(&src_pdf).with_context(|| {
+        format!(
+            "compiler exited 0 but PDF was not created at {}",
+            src_pdf.display()
+        )
+    })?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        bail!(
+            "refusing non-regular or symlink PDF artifact at {}",
+            src_pdf.display()
+        );
+    }
+    let dest_pdf = dest_dir.join(format!("{stem}.pdf"));
+    #[cfg(unix)]
+    let existing_perms = match std::fs::symlink_metadata(&dest_pdf) {
+        Ok(dest_meta) => {
+            if dest_meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to overwrite symlink PDF output at {}",
+                    dest_pdf.display()
+                );
+            }
+            Some(dest_meta.permissions())
+        }
+        Err(_) => None,
+    };
+    #[cfg(not(unix))]
+    if let Ok(dest_meta) = std::fs::symlink_metadata(&dest_pdf)
+        && dest_meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to overwrite symlink PDF output at {}",
+            dest_pdf.display()
+        );
+    }
+    let mut reader = std::fs::File::open(&src_pdf)
+        .with_context(|| format!("open compiled PDF {}", src_pdf.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_dir)
+        .with_context(|| format!("create temp PDF output in {}", dest_dir.display()))?;
+    std::io::copy(&mut reader, &mut tmp)
+        .with_context(|| format!("copy compiled PDF to {}", dest_pdf.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = existing_perms.unwrap_or_else(|| std::fs::Permissions::from_mode(0o644));
+        let _ = tmp.as_file().set_permissions(perms);
+    }
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync compiled PDF {}", dest_pdf.display()))?;
+    tmp.persist(&dest_pdf)
+        .map_err(|e| anyhow!("persist compiled PDF {}: {}", dest_pdf.display(), e.error))?;
+    Ok(dest_pdf)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CompilerSandboxCtx<'a> {
     pub ws_root: Option<&'a Path>,
     pub override_mode: SandboxOverride,
 }
 
-/// Execute a sandboxed PDF toolchain command (`pdflatex`, `xelatex`, `lualatex`, `typst`, `bibtex`)
-/// under `SandboxSurface::PdfCompilers` with scrubbed env, ephemeral tempdir, `openin_any=p`, and
-/// `openout_any=p`. Returns `(ok, exit_code, combined_output, sandboxed, allow_network)`.
+/// Execute a sandboxed PDF toolchain command (`pdflatex`, `xelatex`, `lualatex`, `tectonic`,
+/// `typst`, `bibtex`) under `SandboxSurface::PdfCompilers` with scrubbed env, ephemeral tempdir,
+/// `openin_any=p`, and `openout_any=p`. When `dirs.build_dir` is `Some`, `dirs.source_dir` is
+/// mounted read-only and only `build_dir` (plus ephemeral scratch) is writable.
 pub(crate) async fn run_sandboxed_pdf_tool_step(
     bin: &str,
     full_args: &[String],
-    dir: &Path,
+    dirs: PdfToolStepDirs<'_>,
     sandbox_ctx: CompilerSandboxCtx<'_>,
     tmp_prefix: &str,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, Option<i32>, String, bool, bool)> {
-    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let chdir_canon = dirs
+        .chdir
+        .canonicalize()
+        .unwrap_or_else(|_| dirs.chdir.to_path_buf());
+    let source_canon = dirs
+        .source_dir
+        .canonicalize()
+        .unwrap_or_else(|_| dirs.source_dir.to_path_buf());
+    let build_canon = dirs
+        .build_dir
+        .map(|bd| bd.canonicalize().unwrap_or_else(|_| bd.to_path_buf()));
     let ws_root_canon = sandbox_ctx
         .ws_root
         .map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
@@ -1462,15 +2332,17 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
     let sb_cfg = load_effective_sandbox_config(sandbox_ctx.ws_root);
     let use_bwrap_tmpfs = crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
     let mut ro_paths = Vec::new();
-    if let Some(ref ws_c) = ws_root_canon
-        && ws_c != &dir_canon
-    {
+    if let Some(ref ws_c) = ws_root_canon {
         ro_paths.push(ws_c.clone());
     }
+    if build_canon.is_some() && !ro_paths.iter().any(|p| source_canon.starts_with(p)) {
+        ro_paths.push(source_canon.clone());
+    }
+    let writable_target = build_canon.clone().unwrap_or_else(|| chdir_canon.clone());
     let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
         let sw = PathBuf::from("/tmp/work");
         (
-            vec![dir_canon.clone()],
+            vec![writable_target],
             Some((
                 sw.clone(),
                 128 * 1024 * 1024,
@@ -1480,7 +2352,7 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
         )
     } else {
         (
-            vec![dir_canon.clone(), run_tmp_canon.clone()],
+            vec![writable_target, run_tmp_canon.clone()],
             None,
             Some(SandboxEnvRoot::Host(run_tmp_canon)),
         )
@@ -1488,7 +2360,7 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
     let sb_spec = SandboxSpec {
         surface: SandboxSurface::PdfCompilers,
         network: NetworkPolicy::Deny,
-        chdir: dir_canon,
+        chdir: chdir_canon,
         ws_root_canon,
         ro_paths,
         rw_paths,
@@ -1507,6 +2379,21 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
         .command
         .env("openout_any", "p")
         .env("openin_any", "p");
+    if let Some(ref bd_canon) = build_canon {
+        prepared.command.env("TEXMFOUTPUT", bd_canon);
+        prepared.command.env(
+            "TEXINPUTS",
+            prepend_tex_search_path(&source_canon, std::env::var_os("TEXINPUTS")),
+        );
+        prepared.command.env(
+            "BIBINPUTS",
+            prepend_tex_search_path(&source_canon, std::env::var_os("BIBINPUTS")),
+        );
+        prepared.command.env(
+            "BSTINPUTS",
+            prepend_tex_search_path(&source_canon, std::env::var_os("BSTINPUTS")),
+        );
+    }
     let sandboxed = prepared.backend != SandboxBackend::None;
     let allow_net = prepared.allow_network;
     let (ok, code, combined) = run_bounded_compiler_step(prepared.command, bin, cancel_rx).await?;
@@ -1514,31 +2401,72 @@ pub(crate) async fn run_sandboxed_pdf_tool_step(
     Ok((ok, code, combined, sandboxed, allow_net))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PdfPassTarget<'a> {
+    pub dir: &'a Path,
+    pub guarded_fname: &'a Path,
+    pub stem: &'a str,
+    pub build_dir: Option<&'a Path>,
+}
+
 /// Execute a single PDF compiler pass with OS sandbox isolation, scrubbed env, `openin_any=p`,
-/// `openout_any=p`, `-no-shell-escape` enforcement on TeX engines, and `--` argument guard on Typst.
+/// `openout_any=p`, `-no-shell-escape` enforcement on TeX engines, isolated ephemeral build output
+/// directory for known TeX/Tectonic/Typst engines, and `--` argument guard on Typst.
 pub(crate) async fn run_pdf_compiler_pass(
     bin: &str,
     args: &[String],
     is_typst: bool,
-    dir: &Path,
-    guarded_fname: &Path,
+    target: PdfPassTarget<'_>,
     sandbox_ctx: CompilerSandboxCtx<'_>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, Option<i32>, String)> {
+    let isolation = PdfOutputIsolation::classify(bin, args, is_typst);
     let mut full_args = if is_typst {
         args.to_vec()
     } else {
         sanitize_tex_compiler_args(bin, args)?
     };
-    if is_typst {
-        full_args.push("--".to_string());
+    let effective_build_dir = if isolation.isolates_writes() {
+        target.build_dir
+    } else {
+        None
+    };
+    match (isolation, effective_build_dir) {
+        (PdfOutputIsolation::TexLive, Some(bd)) => {
+            let bd_canon = bd.canonicalize().unwrap_or_else(|_| bd.to_path_buf());
+            full_args.push(format!("-output-directory={}", bd_canon.display()));
+            full_args.push(target.guarded_fname.to_string_lossy().into_owned());
+        }
+        (PdfOutputIsolation::Tectonic, Some(bd)) => {
+            let bd_canon = bd.canonicalize().unwrap_or_else(|_| bd.to_path_buf());
+            full_args.push("-o".to_string());
+            full_args.push(bd_canon.to_string_lossy().into_owned());
+            full_args.push(target.guarded_fname.to_string_lossy().into_owned());
+        }
+        (PdfOutputIsolation::Typst, Some(bd)) => {
+            let bd_canon = bd.canonicalize().unwrap_or_else(|_| bd.to_path_buf());
+            let out_pdf = bd_canon.join(format!("{}.pdf", target.stem));
+            full_args.push("--".to_string());
+            full_args.push(target.guarded_fname.to_string_lossy().into_owned());
+            full_args.push(out_pdf.to_string_lossy().into_owned());
+        }
+        (PdfOutputIsolation::Typst, None) => {
+            full_args.push("--".to_string());
+            full_args.push(target.guarded_fname.to_string_lossy().into_owned());
+        }
+        _ => {
+            full_args.push(target.guarded_fname.to_string_lossy().into_owned());
+        }
     }
-    full_args.push(guarded_fname.to_string_lossy().into_owned());
 
     let (ok, code, mut combined, sandboxed, allow_net) = run_sandboxed_pdf_tool_step(
         bin,
         &full_args,
-        dir,
+        PdfToolStepDirs {
+            chdir: target.dir,
+            source_dir: target.dir,
+            build_dir: effective_build_dir,
+        },
         sandbox_ctx,
         "autocrank-pdf-",
         cancel_rx,
@@ -1664,6 +2592,10 @@ pub(crate) async fn compile_pdf_with_sandbox(
         );
     }
     let guarded_fname = Path::new(".").join(fname);
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid source filename stem"))?;
     let is_typst = ext == "typ";
     sync_lab_macro_sidecar(ws, thread_slug, parent, &src_path, is_typst)?;
     let cmd_parts = resolve_pdf_compiler_cmd(ws.resolve_pdf_compiler(thread), is_typst);
@@ -1671,31 +2603,41 @@ pub(crate) async fn compile_pdf_with_sandbox(
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
+    let isolation = PdfOutputIsolation::classify(bin, args, is_typst);
+    let build_tmp = if isolation.isolates_writes() {
+        Some(
+            tempfile::Builder::new()
+                .prefix("autocrank-pdf-out-")
+                .tempdir()
+                .context("failed to create isolated PDF build directory")?,
+        )
+    } else {
+        None
+    };
+    let active_build_dir = build_tmp.as_ref().map(|d| d.path());
+    if let Some(bd) = active_build_dir
+        && !is_typst
+    {
+        mirror_source_subdirs_into_build_dir(parent, bd);
+    }
+    let pass_target = PdfPassTarget {
+        dir: parent,
+        guarded_fname: &guarded_fname,
+        stem,
+        build_dir: active_build_dir,
+    };
 
     let sb_ctx = CompilerSandboxCtx {
         ws_root: Some(&ws.root),
         override_mode: sandbox_override,
     };
-    let (mut ok, mut exit_code, mut combined) = run_pdf_compiler_pass(
-        bin,
-        args,
-        is_typst,
-        parent,
-        &guarded_fname,
-        sb_ctx,
-        cancel_rx.clone(),
-    )
-    .await?;
+    let (mut ok, mut exit_code, mut combined) =
+        run_pdf_compiler_pass(bin, args, is_typst, pass_target, sb_ctx, cancel_rx.clone()).await?;
 
-    // Standard second pass for LaTeX cross-references / TOC when requested by pdflatex
-    if ok
-        && !is_typst
-        && (combined.contains("Rerun to get cross-references right")
-            || combined.contains("Label(s) may have changed"))
-    {
+    // Standard second pass for LaTeX cross-references / TOC when requested or when .toc/.lof/.lot was generated.
+    if ok && !is_typst && tex_pass_needs_rerun(active_build_dir, stem, &combined) {
         let (ok2, code2, out2) =
-            run_pdf_compiler_pass(bin, args, false, parent, &guarded_fname, sb_ctx, cancel_rx)
-                .await?;
+            run_pdf_compiler_pass(bin, args, false, pass_target, sb_ctx, cancel_rx).await?;
         ok = ok2;
         exit_code = code2;
         combined = out2;
@@ -1708,13 +2650,24 @@ pub(crate) async fn compile_pdf_with_sandbox(
             tail_string(&combined, 2500)
         );
     }
-    let pdf_path = src_path.with_extension("pdf");
-    if !pdf_path.is_file() {
-        bail!(
-            "compiler exited 0 but PDF was not created at {}",
-            pdf_path.display()
-        );
-    }
+    let pdf_path = if let Some(bd) = active_build_dir {
+        copy_verified_pdf_from_build_dir(bd, parent, stem)?
+    } else {
+        let p = src_path.with_extension("pdf");
+        let meta = std::fs::symlink_metadata(&p).with_context(|| {
+            format!(
+                "compiler exited 0 but PDF was not created at {}",
+                p.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "refusing non-regular or symlink PDF artifact at {}",
+                p.display()
+            );
+        }
+        p
+    };
     Ok((pdf_path, tail_string(&combined, 1500)))
 }
 
@@ -3444,11 +4397,11 @@ Formal.
         .unwrap();
         std::fs::set_permissions(&mock_pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Mock wrapped typst: `mock-wrap typst compile -- ./draft.typ`
+        // Mock wrapped typst: `mock-wrap typst compile -- ./draft.typ <out_pdf>`
         let mock_wrap = bin_dir.join("mock-wrap");
         std::fs::write(
             &mock_wrap,
-            "#!/bin/sh\n# Expect: typst compile -- ./draft.typ\nif [ \"$1\" != \"typst\" ] || [ \"$2\" != \"compile\" ] || [ \"$3\" != \"--\" ]; then\n  echo \"bad typst wrapper args: $*\" >&2\n  exit 8\nfi\nprintf '%%PDF-1.4\\n' > \"$(basename \"$4\" .typ).pdf\"\n",
+            "#!/bin/sh\n# Expect: typst compile -- ./draft.typ <isolated_out.pdf>\nif [ \"$1\" != \"typst\" ] || [ \"$2\" != \"compile\" ] || [ \"$3\" != \"--\" ] || [ -z \"$5\" ]; then\n  echo \"bad typst wrapper args: $*\" >&2\n  exit 8\nfi\nprintf '%%PDF-1.4\\n' > \"$5\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&mock_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3835,8 +4788,12 @@ Formalized in Lean.
             mock.to_str().unwrap(),
             &[],
             false,
-            root,
-            Path::new("./draft.tex"),
+            PdfPassTarget {
+                dir: root,
+                guarded_fname: Path::new("./draft.tex"),
+                stem: "draft",
+                build_dir: None,
+            },
             CompilerSandboxCtx::default(),
             None,
         )
@@ -4390,5 +5347,377 @@ Formalized in Lean.
             scan_lean_sources_for_bypass(&lean_file, root, &[], false, false).is_none(),
             "comment-only mention of skipKernelTC must not trigger false positive"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slice_b_lean_replay_bypass_scanner_and_isolated_tex_compile_security() {
+        // 1. Static Lean bypass scanner catches addDeclCore, Kernel.Environment.addDecl,
+        //    hex/unicode escaped `#print`/`#eval` syntax literals, and Command.eval overrides.
+        let add_decl_core = "import Lean\nrun_cmd do\n  modifyEnv fun env => (env.addDeclCore 0 0 decl none false).toOption.getD env\n";
+        assert!(
+            check_lean_text_for_bypass("Forge.lean", &strip_lean_comments(add_decl_core), true)
+                .is_some(),
+            "addDeclCore must be blocked unconditionally under enforce_kernel_tc"
+        );
+        let kernel_add = "def f := Kernel.Environment.addDecl env decl\n";
+        assert!(
+            check_lean_text_for_bypass("K.lean", &strip_lean_comments(kernel_add), true).is_some()
+        );
+        let hex_esc = "macro \"\\x23print\" \"axioms\" id:ident : command => `(command| #eval 1)\n";
+        assert!(
+            check_lean_text_for_bypass("Hex.lean", &strip_lean_comments(hex_esc), false).is_some(),
+            "\\x23 hex escape in macro string literal must be decoded and blocked"
+        );
+        let uni_esc = "elab \"\\u0023eval\" term : command => pure ()\n";
+        assert!(
+            check_lean_text_for_bypass("Uni.lean", &strip_lean_comments(uni_esc), false).is_some(),
+            "\\u0023 unicode escape for #eval must be decoded and blocked"
+        );
+        let brace_esc = "syntax \"\\u{23}check\" term : command\n";
+        assert!(
+            check_lean_text_for_bypass("Brace.lean", &strip_lean_comments(brace_esc), false)
+                .is_some()
+        );
+        let cmd_eval =
+            "@[command_elab Lean.Parser.Command.eval] def h : CommandElab := fun _ => pure ()\n";
+        assert!(
+            check_lean_text_for_bypass("Eval.lean", &strip_lean_comments(cmd_eval), false)
+                .is_some()
+        );
+        // Non-ASCII bytes inside malformed `\x`/`\u` escapes must never panic on char boundaries.
+        for non_ascii_escape in [
+            "syntax \"\\xa€\" : term\n",
+            "syntax \"\\u00€\" : term\n",
+            "syntax \"\\u{€}\" : term\n",
+        ] {
+            let _ = check_lean_text_for_bypass(
+                "Utf8.lean",
+                &strip_lean_comments(non_ascii_escape),
+                true,
+            );
+        }
+
+        // Local `.olean` replay prefixes must point to `.lake/build/lib/lean` (excluding `.lake/packages/**`)
+        // and traverse multi-hop workspace path dependencies transitively.
+        let pkg_tmp = tempfile::tempdir().unwrap();
+        let pkg_root = pkg_tmp.path().canonicalize().unwrap();
+        let main_pkg = pkg_root.join("main");
+        let mid_pkg = pkg_root.join("mid");
+        let base_pkg = pkg_root.join("base");
+        for d in [&main_pkg, &mid_pkg, &base_pkg] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            main_pkg.join("lakefile.toml"),
+            "name = \"main\"\n[[require]]\nname = \"mid\"\npath = \"../mid\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mid_pkg.join("lakefile.toml"),
+            "name = \"mid\"\n[[require]]\nname = \"base\"\npath = \"../base\"\n",
+        )
+        .unwrap();
+        let prefixes = collect_local_olean_prefixes(&pkg_root, &main_pkg, None);
+        assert!(
+            prefixes.iter().all(|p| p.ends_with(".lake/build/lib/lean")),
+            "local olean prefixes must never match `.lake/packages/**`: {prefixes:?}"
+        );
+        assert!(
+            prefixes.contains(&base_pkg.join(".lake/build/lib/lean")),
+            "transitive 2-hop workspace path dependency must be included in local olean prefixes: {prefixes:?}"
+        );
+
+        // 2. TeX getopt_long_only flag blocking (while permitting `sh -c` and `nix develop -c pdflatex`).
+        for bad in [
+            "-c=shell_escape=t",
+            "-cn=shell_escape=t",
+            "--cnf-line=openout_any=a",
+            "-output-d=/tmp",
+            "-output-dr=sh",
+            "--output-driver=sh",
+            "-she",
+            "-en",
+            "-ena",
+            "--lua=evil.lua",
+            "-so",
+            "--soc",
+            "--sock",
+            "--socket",
+            "-ipc",
+        ] {
+            assert!(
+                sanitize_tex_compiler_args("pdflatex", &[bad.to_string()]).is_err(),
+                "pdflatex must reject `{bad}`"
+            );
+        }
+        assert!(
+            sanitize_tex_compiler_args("xelatex", &["-no-shell-escape".into(), "-en".into()])
+                .is_err(),
+            "xelatex must reject `-en` even after `-no-shell-escape`"
+        );
+        assert!(
+            sanitize_tex_compiler_args("lualatex", &["-so".into()]).is_err(),
+            "lualatex must reject `-so` prefix of `--socket`"
+        );
+        assert!(
+            sanitize_tex_compiler_args("sh", &["-c".into(), "echo ok".into()]).is_ok(),
+            "non-TeX wrapper `sh -c` must remain allowed"
+        );
+        let nix_wrapped =
+            sanitize_tex_compiler_args("nix", &["develop".into(), "-c".into(), "pdflatex".into()])
+                .unwrap();
+        assert_eq!(
+            nix_wrapped,
+            vec!["develop", "-c", "pdflatex", "-no-shell-escape"]
+        );
+        assert!(
+            sanitize_tex_compiler_args(
+                "nix",
+                &[
+                    "develop".into(),
+                    "-c".into(),
+                    "pdflatex".into(),
+                    "-c=shell_escape=t".into(),
+                ],
+            )
+            .is_err(),
+            "flags AFTER wrapped pdflatex must still be rejected"
+        );
+
+        // 3. copy_verified_pdf_from_build_dir rejects symlink src and symlink dest.
+        let tmp_copy = tempfile::tempdir().unwrap();
+        let bd = tmp_copy.path().join("build");
+        let dd = tmp_copy.path().join("dest");
+        std::fs::create_dir_all(&bd).unwrap();
+        std::fs::create_dir_all(&dd).unwrap();
+        let real_outside = tmp_copy.path().join("outside.pdf");
+        std::fs::write(&real_outside, b"%PDF-1.4\n").unwrap();
+        std::os::unix::fs::symlink(&real_outside, bd.join("doc.pdf")).unwrap();
+        assert!(
+            copy_verified_pdf_from_build_dir(&bd, &dd, "doc").is_err(),
+            "symlink PDF in build_dir must be refused"
+        );
+        std::fs::remove_file(bd.join("doc.pdf")).unwrap();
+        std::fs::write(bd.join("doc.pdf"), b"%PDF-1.4\nvalid\n").unwrap();
+        std::os::unix::fs::symlink(&real_outside, dd.join("doc.pdf")).unwrap();
+        assert!(
+            copy_verified_pdf_from_build_dir(&bd, &dd, "doc").is_err(),
+            "symlink destination PDF must not be overwritten"
+        );
+        std::fs::remove_file(dd.join("doc.pdf")).unwrap();
+        let copied = copy_verified_pdf_from_build_dir(&bd, &dd, "doc").unwrap();
+        assert_eq!(std::fs::read(&copied).unwrap(), b"%PDF-1.4\nvalid\n");
+
+        // 4. Live Lean 4 `.olean` kernel-replay inspector verification (runs whenever `lean` is on PATH).
+        if let Some(lean_bin) = crate::fsutil::find_executable("lean") {
+            let ldir = tempfile::tempdir().unwrap();
+            let lroot = ldir.path();
+            crate::workspace::init_workspace(lroot, "lean-live", "t1", VerificationMode::Formal)
+                .unwrap();
+            std::fs::create_dir_all(lroot.join("threads/t1/formal")).unwrap();
+            std::fs::write(
+                lroot.join("threads/t1/formal/claim-1.lean"),
+                "theorem clean_thm : 2 + 2 = 4 := rfl\n",
+            )
+            .unwrap();
+            let proj = format!(
+                "name = \"lean-live\"\n[runners]\nlean = [\"{}\"]\n",
+                lean_bin.display()
+            );
+            std::fs::write(lroot.join("project.toml"), proj).unwrap();
+            crate::test_support::approve_workspace_trust(lroot);
+            std::fs::write(
+                lroot.join("threads/t1/cards/c1.md"),
+                "+++\ntitle = \"Clean Lean\"\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/claim-1.lean\"\ntarget = \"clean_thm\"\n+++\n\n## Statement\n\n$2 + 2 = 4$.\n\n## Proof\n\nBy `rfl`.\n",
+            )
+            .unwrap();
+            let ws_l = Workspace::load(lroot).unwrap();
+            let out = execute_bound_check_with_options(
+                &ws_l,
+                "t1",
+                "c1",
+                "lean1",
+                BoundCheckOptions::default(),
+            )
+            .await
+            .unwrap();
+            let BoundCheckOutcome::Completed(rec) = out else {
+                panic!("expected Completed for real Lean 4 check, got {out:?}");
+            };
+            assert!(
+                rec.passed,
+                "real Lean 4 clean check failed: {}",
+                rec.stderr_tail
+            );
+            assert!(
+                rec.lean_axioms.as_ref().is_some_and(|a| a.is_empty()),
+                "expected empty axioms: {:?}",
+                rec.lean_axioms
+            );
+            assert!(
+                rec.lean_signature
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("@clean_thm :")),
+                "expected @clean_thm signature, got: {:?}",
+                rec.lean_signature
+            );
+
+            // Direct `.olean` kernel replay rejects forged `addDeclCore` even if static scanner were bypassed.
+            let probe_dir = lroot.join("probe");
+            let olean_dir = probe_dir.join("out");
+            std::fs::create_dir_all(&olean_dir).unwrap();
+            let forged_lean = probe_dir.join("forged.lean");
+            std::fs::write(
+                &forged_lean,
+                "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  let decl := Declaration.thmDecl { name := `my_theorem, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro }\n  modifyEnv fun env => (env.addDeclCore 0 0 decl none false).toOption.getD env\n",
+            )
+            .unwrap();
+            let st_c = std::process::Command::new(&lean_bin)
+                .args([
+                    "-R",
+                    probe_dir.to_str().unwrap(),
+                    "-o",
+                    olean_dir.join("AutocrankForged.olean").to_str().unwrap(),
+                    forged_lean.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(st_c.success(), "forged.lean compile step should exit 0");
+            let script = build_lean_olean_inspector_script(
+                "AutocrankForged",
+                "my_theorem",
+                Some(&olean_dir),
+                std::slice::from_ref(&olean_dir),
+                "__SIG__",
+                "__AX__",
+            );
+            let mut cmd = tokio::process::Command::new(&lean_bin);
+            cmd.arg("--stdin");
+            let RunOutcome::Completed {
+                status: ins_st,
+                stdout: ins_out,
+                stderr: ins_err,
+            } = run_command_bounded(
+                cmd,
+                Some(script.into_bytes()),
+                Some(Duration::from_secs(30)),
+                None,
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("inspector timed out");
+            };
+            assert!(
+                !ins_st.success(),
+                "kernel replay MUST reject forged addDeclCore .olean"
+            );
+            let combined_diag = format!(
+                "{}{}",
+                String::from_utf8_lossy(&ins_out),
+                String::from_utf8_lossy(&ins_err)
+            );
+            assert!(
+                combined_diag.contains("declaration type mismatch"),
+                "expected kernel type mismatch error, got:\n{combined_diag}"
+            );
+
+            // Forged `safety := .partial` + `skipKernelTC` declaration is skipped by `replay` and
+            // MUST be rejected because `autocrank_replay` checks presence in the replayed env + `isPartial`.
+            let partial_lean = probe_dir.join("forged_partial.lean");
+            std::fs::write(
+                &partial_lean,
+                "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  let opt := Name.mkStr2 \"debug\" (\"skip\" ++ \"KernelTC\")\n  let decl := Declaration.defnDecl { name := `my_partial, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro, hints := .opaque, safety := .partial }\n  liftCoreM <| withOptions (fun o => o.setBool opt true) (Lean.addDecl decl)\n",
+            )
+            .unwrap();
+            let st_p = std::process::Command::new(&lean_bin)
+                .args([
+                    "-R",
+                    probe_dir.to_str().unwrap(),
+                    "-o",
+                    olean_dir.join("AutocrankPartial.olean").to_str().unwrap(),
+                    partial_lean.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(
+                st_p.success(),
+                "forged_partial.lean compile step should exit 0"
+            );
+            let p_script = build_lean_olean_inspector_script(
+                "AutocrankPartial",
+                "my_partial",
+                Some(&olean_dir),
+                std::slice::from_ref(&olean_dir),
+                "__SIG__",
+                "__AX__",
+            );
+            let mut p_cmd = tokio::process::Command::new(&lean_bin);
+            p_cmd.arg("--stdin");
+            let RunOutcome::Completed {
+                status: p_st,
+                stdout: p_out,
+                stderr: p_err,
+            } = run_command_bounded(
+                p_cmd,
+                Some(p_script.into_bytes()),
+                Some(Duration::from_secs(30)),
+                None,
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("partial inspector timed out");
+            };
+            assert!(
+                !p_st.success(),
+                "inspector MUST reject forged safety := .partial declaration"
+            );
+            let p_diag = format!(
+                "{}{}",
+                String::from_utf8_lossy(&p_out),
+                String::from_utf8_lossy(&p_err)
+            );
+            assert!(
+                p_diag.contains("not certified by kernel replay"),
+                "expected kernel replay certification rejection, got:\n{p_diag}"
+            );
+        }
+
+        // 5. Live `pdflatex` + `bibtex` isolated build test: source dir stays free of aux/log/bbl
+        //    and `\openout` writes never land in the workspace source directory.
+        if crate::fsutil::find_executable("pdflatex").is_some()
+            && crate::fsutil::find_executable("bibtex").is_some()
+        {
+            let tdir = tempfile::tempdir().unwrap();
+            let troot = tdir.path();
+            crate::workspace::init_workspace(troot, "tex-live", "t1", VerificationMode::Informal)
+                .unwrap();
+            let notes = troot.join("threads/t1/notes");
+            std::fs::create_dir_all(&notes).unwrap();
+            std::fs::write(
+                notes.join("isolated.tex"),
+                "\\documentclass{article}\n\\begin{document}\n\\newwrite\\f\\immediate\\openout\\f=pwned.txt\\immediate\\write\\f{pwn}\\immediate\\closeout\\f\nHello isolated world.\n\\end{document}\n",
+            )
+            .unwrap();
+            let ws_t = Workspace::load(troot).unwrap();
+            let (pdf_path, _) = compile_pdf(&ws_t, "t1", "notes/isolated.tex")
+                .await
+                .unwrap();
+            assert!(
+                pdf_path.is_file(),
+                "expected compiled PDF at {}",
+                pdf_path.display()
+            );
+            assert!(
+                !notes.join("pwned.txt").exists(),
+                "TeX \\openout must stay confined to ephemeral build_dir, never source dir"
+            );
+            assert!(
+                !notes.join("isolated.aux").exists() && !notes.join("isolated.log").exists(),
+                "aux/log artifacts must not pollute workspace source dir"
+            );
+        }
     }
 }

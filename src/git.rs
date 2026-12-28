@@ -443,8 +443,10 @@ impl Drop for GitBatchReader {
     }
 }
 
-/// Build a synchronous read-only `git` command in `dir` with hooks, fsmonitor, external diff
-/// helpers, and pagers disabled so inspecting untrusted repositories never runs repo-configured hooks.
+/// Build a synchronous read-only `git` command in `dir` with hooks, fsmonitor, and pagers
+/// disabled so inspecting untrusted repositories never runs repo-configured hooks.
+/// Callers invoking `git diff` must pass `--no-ext-diff` and `--no-textconv` to bypass any
+/// repo-configured `diff.external` or `diff.<driver>.textconv` helpers.
 pub(crate) fn git_readonly_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
@@ -452,8 +454,6 @@ pub(crate) fn git_readonly_cmd(dir: &Path) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
-        "-c",
-        "diff.external=",
         "-c",
         "core.pager=cat",
         "-C",
@@ -463,8 +463,9 @@ pub(crate) fn git_readonly_cmd(dir: &Path) -> Command {
     cmd
 }
 
-/// Build an async read-only `git` command in `dir` with hooks, fsmonitor, external diff helpers,
-/// and pagers disabled.
+/// Build an async read-only `git` command in `dir` with hooks, fsmonitor, and pagers disabled.
+/// Callers invoking `git diff` must pass `--no-ext-diff` and `--no-textconv` to bypass any
+/// repo-configured `diff.external` or `diff.<driver>.textconv` helpers.
 pub(crate) fn git_readonly_tokio_cmd(dir: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
@@ -472,8 +473,6 @@ pub(crate) fn git_readonly_tokio_cmd(dir: &Path) -> tokio::process::Command {
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
-        "-c",
-        "diff.external=",
         "-c",
         "core.pager=cat",
         "-C",
@@ -547,13 +546,22 @@ pub(crate) async fn run_git_raw(
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
-            "diff.external=",
-            "-c",
             "core.pager=cat",
         ]);
     }
-    cmd.args(args)
-        .current_dir(root)
+    if args.first() == Some(&"diff") {
+        cmd.arg("diff");
+        if !args.contains(&"--no-ext-diff") {
+            cmd.arg("--no-ext-diff");
+        }
+        if !args.contains(&"--no-textconv") {
+            cmd.arg("--no-textconv");
+        }
+        cmd.args(&args[1..]);
+    } else {
+        cmd.args(args);
+    }
+    cmd.current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(timeout_secs.is_some());
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {

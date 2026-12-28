@@ -470,9 +470,8 @@ pub async fn claim_diff_handler(
     let run_git = |args: Vec<String>| {
         let root = state.root.clone();
         async move {
-            tokio::process::Command::new("git")
+            crate::git::git_readonly_tokio_cmd(&root)
                 .args(&args)
-                .current_dir(&root)
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -495,6 +494,8 @@ pub async fn claim_diff_handler(
 
     let (heading, raw_diff) = match run_git(vec![
         "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
         "HEAD".to_string(),
         "--".to_string(),
         rel.clone(),
@@ -510,6 +511,8 @@ pub async fn claim_diff_handler(
         ),
         _ => match run_git(vec![
             "diff".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
             "HEAD~1".to_string(),
             "HEAD".to_string(),
             "--".to_string(),

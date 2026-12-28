@@ -495,6 +495,9 @@ pub(super) async fn run_pdftohtml_xml(
             return None;
         }
     };
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
     crate::subprocess::configure_process_group(&mut prepared.command);
     prepared
         .command

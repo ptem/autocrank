@@ -1,8 +1,10 @@
 use super::bib::export_manuscript_bib;
 use super::model::{ManuscriptEngine, load_paper_manifest, manuscript_dir};
 use crate::runners::{
-    CompilerSandboxCtx, SandboxOverride, resolve_pdf_compiler_cmd, run_pdf_compiler_pass,
-    run_sandboxed_pdf_tool_step,
+    CompilerSandboxCtx, PdfOutputIsolation, PdfPassTarget, PdfToolStepDirs, SandboxOverride,
+    copy_verified_pdf_from_build_dir, mirror_source_subdirs_into_build_dir,
+    resolve_pdf_compiler_cmd, run_pdf_compiler_pass, run_sandboxed_pdf_tool_step,
+    tex_pass_needs_rerun,
 };
 use crate::sandbox::sandbox_nonzero_exit_hint;
 use crate::workspace::Workspace;
@@ -227,11 +229,11 @@ fn tail_output(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn aux_needs_bibtex(dir: &Path, stem: &str) -> bool {
-    if !dir.join("references.bib").is_file() {
+fn aux_needs_bibtex(source_dir: &Path, build_dir: &Path, stem: &str) -> bool {
+    if !source_dir.join("references.bib").is_file() {
         return false;
     }
-    let aux_path = dir.join(format!("{stem}.aux"));
+    let aux_path = build_dir.join(format!("{stem}.aux"));
     let Ok(aux) = fs::read_to_string(&aux_path) else {
         return false;
     };
@@ -240,7 +242,8 @@ fn aux_needs_bibtex(dir: &Path, stem: &str) -> bool {
 
 async fn run_bibtex_pass(
     ws_root: &Path,
-    dir: &Path,
+    source_dir: &Path,
+    build_dir: Option<&Path>,
     cmd_parts: &[String],
     stem: &str,
     override_mode: SandboxOverride,
@@ -256,7 +259,11 @@ async fn run_bibtex_pass(
     let (bok, bcode, mut bout, sandboxed, allow_net) = run_sandboxed_pdf_tool_step(
         bib_bin,
         &full_args,
-        dir,
+        PdfToolStepDirs {
+            chdir: build_dir.unwrap_or(source_dir),
+            source_dir,
+            build_dir,
+        },
         CompilerSandboxCtx {
             ws_root: Some(ws_root),
             override_mode,
@@ -313,32 +320,49 @@ pub(crate) async fn compile_manuscript_pdf_with_sandbox(
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
+    let stem = Path::new(src_name)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| anyhow!("invalid manuscript stem"))?;
     let guarded_fname = Path::new(".").join(src_name);
+    let isolation = PdfOutputIsolation::classify(bin, args, is_typst);
+    let build_tmp = if isolation.isolates_writes() {
+        Some(
+            tempfile::Builder::new()
+                .prefix("autocrank-ms-pdf-")
+                .tempdir()
+                .context("failed to create isolated manuscript build directory")?,
+        )
+    } else {
+        None
+    };
+    let active_build_dir = build_tmp.as_ref().map(|d| d.path());
+    if let Some(bd) = active_build_dir
+        && !is_typst
+    {
+        mirror_source_subdirs_into_build_dir(&dir, bd);
+    }
+    let pass_target = PdfPassTarget {
+        dir: &dir,
+        guarded_fname: &guarded_fname,
+        stem,
+        build_dir: active_build_dir,
+    };
     let sb_ctx = CompilerSandboxCtx {
         ws_root: Some(&ws.root),
         override_mode: sandbox_override,
     };
 
-    let (mut ok, mut exit_code, mut combined) = run_pdf_compiler_pass(
-        bin,
-        args,
-        is_typst,
-        &dir,
-        &guarded_fname,
-        sb_ctx,
-        cancel_rx.clone(),
-    )
-    .await?;
+    let (mut ok, mut exit_code, mut combined) =
+        run_pdf_compiler_pass(bin, args, is_typst, pass_target, sb_ctx, cancel_rx.clone()).await?;
 
     if ok && !is_typst {
-        let stem = Path::new(src_name)
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| anyhow!("invalid manuscript stem"))?;
-        if aux_needs_bibtex(&dir, stem) {
+        let aux_dir = active_build_dir.unwrap_or(&dir);
+        if aux_needs_bibtex(&dir, aux_dir, stem) {
             if let Some(bout) = run_bibtex_pass(
                 &ws.root,
                 &dir,
+                active_build_dir,
                 &cmd_parts,
                 stem,
                 sandbox_override,
@@ -354,8 +378,7 @@ pub(crate) async fn compile_manuscript_pdf_with_sandbox(
                         bin,
                         args,
                         false,
-                        &dir,
-                        &guarded_fname,
+                        pass_target,
                         sb_ctx,
                         cancel_rx.clone(),
                     )
@@ -368,12 +391,9 @@ pub(crate) async fn compile_manuscript_pdf_with_sandbox(
                     }
                 }
             }
-        } else if combined.contains("Rerun to get cross-references right")
-            || combined.contains("Label(s) may have changed")
-        {
+        } else if tex_pass_needs_rerun(active_build_dir, stem, &combined) {
             let (pok, pcode, pout) =
-                run_pdf_compiler_pass(bin, args, false, &dir, &guarded_fname, sb_ctx, cancel_rx)
-                    .await?;
+                run_pdf_compiler_pass(bin, args, false, pass_target, sb_ctx, cancel_rx).await?;
             ok = pok;
             exit_code = pcode;
             combined = pout;
@@ -387,12 +407,23 @@ pub(crate) async fn compile_manuscript_pdf_with_sandbox(
         }
         bail!("{}\n\n{}", sum.headline, sum.excerpt);
     }
-    let pdf_path = dir.join("paper.pdf");
-    if !pdf_path.is_file() {
-        bail!(
-            "compiler exited 0 but PDF was not created at {}",
-            pdf_path.display()
-        );
-    }
+    let pdf_path = if let Some(bd) = active_build_dir {
+        copy_verified_pdf_from_build_dir(bd, &dir, stem)?
+    } else {
+        let p = dir.join(format!("{stem}.pdf"));
+        let meta = fs::symlink_metadata(&p).with_context(|| {
+            format!(
+                "compiler exited 0 but PDF was not created at {}",
+                p.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "refusing non-regular or symlink PDF artifact at {}",
+                p.display()
+            );
+        }
+        p
+    };
     Ok((pdf_path, tail_output(&combined, 1500)))
 }

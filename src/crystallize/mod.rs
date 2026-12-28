@@ -187,9 +187,8 @@ pub struct AttachedCheckReceipt {
 
 pub(super) fn ensure_lab_dir_untracked(ws_root: &Path) -> Result<PathBuf> {
     let rel = ".autocrank/lab";
-    let tracked = std::process::Command::new("git")
+    let tracked = crate::git::git_readonly_cmd(ws_root)
         .args(["ls-files", "--error-unmatch", rel])
-        .current_dir(ws_root)
         .output()
         .is_ok_and(|o| o.status.success());
     if tracked {

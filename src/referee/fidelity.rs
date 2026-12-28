@@ -19,7 +19,6 @@ use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
@@ -584,10 +583,8 @@ fn git_log_oids_for_paths(root: &Path, rel_paths: &[String], limit: usize) -> Ve
     if !is_inside_git_work_tree(root) || rel_paths.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args(["log", "-n", &limit.to_string(), "--format=%H", "--"]);
+    let mut cmd = crate::git::git_readonly_cmd(root);
+    cmd.args(["log", "-n", &limit.to_string(), "--format=%H", "--"]);
     for rel in rel_paths {
         let clean = rel.trim_start_matches("./");
         cmd.arg(format!("./{clean}"));

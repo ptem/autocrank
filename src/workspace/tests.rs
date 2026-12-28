@@ -1633,7 +1633,7 @@ Keep [? nested [a, b] interval] too.
 
     // git_head_if_card_prereqs_clean returns Some(head) when clean and None when card is dirty.
     let git = |args: &[&str]| {
-        let st = Command::new("git")
+        let st = std::process::Command::new("git")
             .current_dir(root)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Test")

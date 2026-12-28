@@ -87,6 +87,7 @@ const LEAN_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     "ELAN_TOOLCHAIN",
     "LEAN_PATH",
     "LEAN_SRC_PATH",
+    "LEAN_SYSROOT",
     "LAKE_HOME",
     "LAKE_CACHE_DIR",
     "CC",
@@ -112,8 +113,8 @@ const PDF_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     "OSFONTDIR",
 ];
 
-/// Validated canonical read-only user TeX, Typst, and font cache directories shared between
-/// OS sandbox mounts (`bwrap`/`seatbelt`) and `PdfCompiler` environment derivation.
+/// Validated canonical read-only user TeX, Typst, font, and Lean/elan cache directories shared
+/// between OS sandbox mounts (`bwrap`/`seatbelt`) and `PdfCompiler` / `LeanFormal` env derivation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CompilerCacheDirs {
     pub(crate) ro_binds: Vec<PathBuf>,
@@ -121,6 +122,8 @@ pub(crate) struct CompilerCacheDirs {
     pub(crate) typst_package_cache: Option<PathBuf>,
     pub(crate) typst_package_path: Option<PathBuf>,
     pub(crate) font_dirs: Vec<PathBuf>,
+    pub(crate) elan_home: Option<PathBuf>,
+    pub(crate) lake_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,24 +193,6 @@ fn ensure_subdirs(root: &SandboxEnvRoot, names: &[&str]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Clear the subprocess environment and forward only profile-appropriate non-secret toolchain
-/// variables, scrubbing API keys, tokens, and agent sockets from all checks, evals, parsers,
-/// Lean builds, and compilers.
-pub(crate) fn apply_scrubbed_env(
-    cmd: &mut tokio::process::Command,
-    profile: RunnerEnvProfile,
-    ephemeral_tmp: Option<&Path>,
-) -> Result<()> {
-    let env_root = ephemeral_tmp.map(|p| {
-        if profile == RunnerEnvProfile::RefereeEval {
-            SandboxEnvRoot::InSandbox(p.to_path_buf())
-        } else {
-            SandboxEnvRoot::Host(p.to_path_buf())
-        }
-    });
-    apply_scrubbed_env_target(cmd, profile, env_root.as_ref(), None)
 }
 
 fn append_env_paths(
@@ -310,6 +295,32 @@ pub(crate) fn apply_scrubbed_env_target(
             {
                 if let Some(val) = std::env::var_os(key) {
                     set_str_env(cmd, key, &val);
+                }
+            }
+            // When sandboxed, redirect HOME/TMPDIR/XDG_CACHE_HOME into writable scratch while
+            // pointing ELAN_HOME and LAKE_CACHE_DIR at validated canonical read-only host dirs
+            // so standard `$HOME/.elan` toolchains keep working inside offline sandboxes.
+            if let Some(root) = env_root {
+                ensure_subdirs(root, &["tmp", "home", "cache"])?;
+                let p = root.path();
+                set_str_env(cmd, "TMPDIR", p.join("tmp"));
+                set_str_env(cmd, "HOME", p.join("home"));
+                set_str_env(cmd, "XDG_CACHE_HOME", p.join("cache"));
+                if let Some(caches) = compiler_caches {
+                    if std::env::var_os("ELAN_HOME")
+                        .filter(|v| !v.is_empty())
+                        .is_none()
+                        && let Some(ref dir) = caches.elan_home
+                    {
+                        set_str_env(cmd, "ELAN_HOME", dir);
+                    }
+                    if std::env::var_os("LAKE_CACHE_DIR")
+                        .filter(|v| !v.is_empty())
+                        .is_none()
+                        && let Some(ref dir) = caches.lake_cache_dir
+                    {
+                        set_str_env(cmd, "LAKE_CACHE_DIR", dir);
+                    }
                 }
             }
         }

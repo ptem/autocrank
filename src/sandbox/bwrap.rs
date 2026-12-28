@@ -114,6 +114,79 @@ fn is_under_default_masked_root(p: &Path) -> bool {
         || p.starts_with("/var/tmp/")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_system_root_for_home_mask(p: &Path) -> bool {
+    matches!(
+        p.to_str(),
+        Some(
+            "/" | "/etc"
+                | "/usr"
+                | "/var"
+                | "/nix"
+                | "/opt"
+                | "/bin"
+                | "/sbin"
+                | "/lib"
+                | "/lib64"
+                | "/dev"
+                | "/proc"
+                | "/sys"
+        )
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_safe_custom_home_mask_dir(p: &Path) -> bool {
+    p.is_dir()
+        && !is_under_default_masked_root(p)
+        && !p.starts_with("/run")
+        && !p.starts_with("/var/run")
+        && !is_system_root_for_home_mask(p)
+}
+
+/// Compute additional `tmpfs` mask mountpoints for non-standard `$HOME` directories living
+/// outside Linux `bwrap`'s default masked roots (`/home`, `/root`, `/tmp`, `/var/tmp`).
+/// Never emits a `tmpfs` over `/` or top-level system roots (`/var`, `/usr`, `/etc`, `/nix`, ...);
+/// if `$HOME` points to such a root, falls back to masking existing `HOME_SECRET_SUBPATHS` inside it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn custom_home_mask_paths(home_env: Option<&Path>) -> Vec<PathBuf> {
+    let Some(raw_home) = home_env.filter(|p| !p.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let canon_home = raw_home.canonicalize().ok();
+    if let Some(ref canon) = canon_home {
+        if is_safe_custom_home_mask_dir(canon) {
+            out.push(canon.clone());
+        } else if is_system_root_for_home_mask(canon) {
+            for rel in super::config::HOME_SECRET_SUBPATHS {
+                let sec = canon.join(rel);
+                if let Ok(md) = std::fs::symlink_metadata(&sec)
+                    && md.is_dir()
+                    && !md.file_type().is_symlink()
+                    && !out.contains(&sec)
+                {
+                    out.push(sec);
+                }
+            }
+        }
+    }
+    if let Ok(md) = std::fs::symlink_metadata(raw_home)
+        && md.is_dir()
+        && !md.file_type().is_symlink()
+        && is_safe_custom_home_mask_dir(raw_home)
+        && !out.contains(&raw_home.to_path_buf())
+    {
+        out.push(raw_home.to_path_buf());
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_under_bwrap_masked_root(p: &Path, extra_masked_roots: &[PathBuf]) -> bool {
+    is_under_default_masked_root(p) || extra_masked_roots.iter().any(|m| p.starts_with(m))
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn is_under_seatbelt_system_root(p: &Path) -> bool {
     super::seatbelt::SEATBELT_SYSTEM_RO_ROOTS
@@ -334,18 +407,104 @@ pub(crate) fn collect_compiler_cache_dirs(mask_paths: &[PathBuf]) -> super::env:
     out
 }
 
+/// Discover validated canonical read-only Lean/elan toolchain directories (`ELAN_HOME` / `$HOME/.elan`
+/// and `LAKE_CACHE_DIR` / `$XDG_CACHE_HOME/lake` / `$HOME/.cache/lake`) strictly for
+/// `RunnerEnvProfile::LeanFormal`, never exposing them to `RefereeEval` or `PdfParsers`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn collect_lean_toolchain_dirs(mask_paths: &[PathBuf]) -> super::env::CompilerCacheDirs {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home_canon = home.as_deref().and_then(|p| p.canonicalize().ok());
+    let config_root_canon = crate::fsutil::autocrank_config_root()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+    let validate = |raw: &Path| -> Option<PathBuf> {
+        if !raw.is_dir() {
+            return None;
+        }
+        let canon = raw.canonicalize().ok()?;
+        if is_forbidden_bind_root(
+            &canon,
+            home_canon.as_deref(),
+            config_root_canon.as_deref(),
+            mask_paths,
+        ) {
+            return None;
+        }
+        Some(canon)
+    };
+
+    let mut out = super::env::CompilerCacheDirs::default();
+    let mut record_ro = |p: &Path| {
+        if !out.ro_binds.iter().any(|b| b == p) {
+            out.ro_binds.push(p.to_path_buf());
+        }
+    };
+
+    let elan_env = std::env::var_os("ELAN_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref dir) = elan_env
+        && let Some(canon) = validate(dir)
+    {
+        record_ro(&canon);
+        out.elan_home = Some(canon);
+    } else if let Some(ref h) = home
+        && let Some(canon) = validate(&h.join(".elan"))
+    {
+        record_ro(&canon);
+        out.elan_home = Some(canon);
+    }
+
+    let lake_env = std::env::var_os("LAKE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut lake_cands: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = lake_env {
+        lake_cands.push(dir);
+    }
+    if let Some(xc) = xdg_cache {
+        lake_cands.push(xc.join("lake"));
+    }
+    if let Some(ref h) = home {
+        lake_cands.push(h.join(".cache/lake"));
+    }
+    for cand in lake_cands {
+        if let Some(canon) = validate(&cand) {
+            record_ro(&canon);
+            if out.lake_cache_dir.is_none() {
+                out.lake_cache_dir = Some(canon);
+            }
+        }
+    }
+    out
+}
+
 /// Collect targeted read-only toolchain prefix directories so virtualenvs, pyenv/uv/conda/Sage,
 /// user-local TeX Live/TinyTeX, and symlinked `TMPDIR` test shims keep working without exposing
 /// `$HOME` or workspace cards/notes/evidence.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn collect_toolchain_ro_binds(
     bin: &str,
     mask_paths: &[PathBuf],
     scope: ToolchainScope,
 ) -> Vec<PathBuf> {
-    let home_canon = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|p| p.canonicalize().ok());
+    let home_env = std::env::var_os("HOME").map(PathBuf::from);
+    collect_toolchain_ro_binds_with_home(bin, mask_paths, scope, home_env.as_deref(), &[])
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn collect_toolchain_ro_binds_with_home(
+    bin: &str,
+    mask_paths: &[PathBuf],
+    scope: ToolchainScope,
+    home_env: Option<&Path>,
+    extra_masked_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let home_canon = home_env.and_then(|p| p.canonicalize().ok());
     let config_root_canon = crate::fsutil::autocrank_config_root()
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
     let mut raw_cands: Vec<PathBuf> = Vec::new();
@@ -399,7 +558,7 @@ pub(crate) fn collect_toolchain_ro_binds(
             let needs_bind = match scope {
                 #[cfg(any(target_os = "linux", test))]
                 ToolchainScope::BwrapMaskedTrees => {
-                    is_under_default_masked_root(&cand) || inside_mask
+                    is_under_bwrap_masked_root(&cand, extra_masked_roots) || inside_mask
                 }
                 #[cfg(any(target_os = "macos", test))]
                 ToolchainScope::SeatbeltNonSystem => !is_under_seatbelt_system_root(&cand),
@@ -427,17 +586,27 @@ pub(crate) fn collect_toolchain_ro_binds(
         }
     }
     if let Some(exe) = resolved_exe {
-        maybe_push_standalone_exe_bind(
-            &exe,
-            home_canon.as_deref(),
-            config_root_canon.as_deref(),
+        let ctx = StandaloneExeBindCtx {
+            home_canon: home_canon.as_deref(),
+            config_root_canon: config_root_canon.as_deref(),
             mask_paths,
-            &mask_canons,
+            mask_canons: &mask_canons,
+            extra_masked_roots,
             scope,
-            &mut out,
-        );
+        };
+        maybe_push_standalone_exe_bind(&exe, &ctx, &mut out);
     }
     out
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+struct StandaloneExeBindCtx<'a> {
+    home_canon: Option<&'a Path>,
+    config_root_canon: Option<&'a Path>,
+    mask_paths: &'a [PathBuf],
+    mask_canons: &'a [PathBuf],
+    extra_masked_roots: &'a [PathBuf],
+    scope: ToolchainScope,
 }
 
 /// When a configured executable lives directly inside a forbidden directory bind root (for example
@@ -446,24 +615,27 @@ pub(crate) fn collect_toolchain_ro_binds(
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn maybe_push_standalone_exe_bind(
     exe: &Path,
-    home_canon: Option<&Path>,
-    config_root_canon: Option<&Path>,
-    mask_paths: &[PathBuf],
-    mask_canons: &[PathBuf],
-    scope: ToolchainScope,
+    ctx: &StandaloneExeBindCtx<'_>,
     out: &mut Vec<PathBuf>,
 ) {
-    if !mask_paths.is_empty() || !exe.is_file() {
+    if !ctx.mask_paths.is_empty() || !exe.is_file() {
         return;
     }
     let exe_canon = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-    if is_forbidden_bind_root(&exe_canon, home_canon, config_root_canon, mask_canons) {
+    if is_forbidden_bind_root(
+        &exe_canon,
+        ctx.home_canon,
+        ctx.config_root_canon,
+        ctx.mask_canons,
+    ) {
         return;
     }
     for cand in [exe.to_path_buf(), exe_canon] {
-        let needs_bind = match scope {
+        let needs_bind = match ctx.scope {
             #[cfg(any(target_os = "linux", test))]
-            ToolchainScope::BwrapMaskedTrees => is_under_default_masked_root(&cand),
+            ToolchainScope::BwrapMaskedTrees => {
+                is_under_bwrap_masked_root(&cand, ctx.extra_masked_roots)
+            }
             #[cfg(any(target_os = "macos", test))]
             ToolchainScope::SeatbeltNonSystem => !is_under_seatbelt_system_root(&cand),
         };
@@ -489,6 +661,28 @@ pub(crate) fn build_bwrap_args(
     args: &[String],
     use_size: bool,
 ) -> Vec<OsString> {
+    let home_env = std::env::var_os("HOME").map(PathBuf::from);
+    build_bwrap_args_with_home(
+        spec,
+        extra_ro,
+        extra_rw,
+        bin,
+        args,
+        use_size,
+        home_env.as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_bwrap_args_with_home(
+    spec: &SandboxSpec,
+    extra_ro: &[(PathBuf, PathBuf)],
+    extra_rw: &[(PathBuf, PathBuf)],
+    bin: &str,
+    args: &[String],
+    use_size: bool,
+    home_env: Option<&Path>,
+) -> Vec<OsString> {
     let mut bwrap_args: Vec<OsString> = Vec::new();
     // When `work_tmpfs` lives inside `/tmp` (e.g. `/tmp/work`), size `/tmp` to accommodate it
     // instead of attempting to create a new mountpoint on read-only `/`.
@@ -512,19 +706,31 @@ pub(crate) fn build_bwrap_args(
             push_tmpfs(&mut bwrap_args, mp, TMPFS_MASK_BYTES, use_size);
         }
     }
+    // Mask non-standard `$HOME` directories located outside `/home`/`/root`/`/tmp`/`/var/tmp`
+    // (such as `/users/alice` or `/srv/home/alice`), without ever masking system roots.
+    let custom_home_masks = custom_home_mask_paths(home_env);
+    for hm in &custom_home_masks {
+        push_tmpfs(&mut bwrap_args, hm, TMPFS_MASK_BYTES, use_size);
+    }
     // Mask an explicitly relocated `AUTOCRANK_CONFIG_DIR` / `XDG_CONFIG_HOME` if it sits outside
-    // default masked roots (`/home`, `/root`, `/tmp`, `/var/tmp`).
+    // already-masked roots (`/home`, `/root`, `/tmp`, `/var/tmp`, or custom `$HOME`).
     if let Some(cfg_root) = crate::fsutil::autocrank_config_root()
         && let Ok(cfg_canon) = cfg_root.canonicalize()
         && cfg_canon.is_dir()
-        && !is_under_default_masked_root(&cfg_canon)
+        && !is_under_bwrap_masked_root(&cfg_canon, &custom_home_masks)
         && !cfg_canon.starts_with("/run")
         && !cfg_canon.starts_with("/var/run")
     {
         push_tmpfs(&mut bwrap_args, &cfg_canon, TMPFS_MASK_BYTES, use_size);
     }
 
-    for dir in collect_toolchain_ro_binds(bin, &spec.mask_paths, ToolchainScope::BwrapMaskedTrees) {
+    for dir in collect_toolchain_ro_binds_with_home(
+        bin,
+        &spec.mask_paths,
+        ToolchainScope::BwrapMaskedTrees,
+        home_env,
+        &custom_home_masks,
+    ) {
         bwrap_args.push("--ro-bind".into());
         bwrap_args.push(dir.clone().into_os_string());
         bwrap_args.push(dir.into_os_string());

@@ -13,7 +13,6 @@ use std::path::Path;
 pub(super) use tex::check_shared_proof_file_sibling_drift;
 #[cfg(not(test))]
 use tex::check_shared_proof_file_sibling_drift;
-use tokio::process::Command;
 use tokio::sync::broadcast;
 
 /// Summary of security-sensitive drift between a worktree's `base_sha` and its final `HEAD`.
@@ -1046,10 +1045,8 @@ async fn collapse_worker_direct_commits(ctx: &WorkerCommitCtx<'_>) -> Result<()>
     if head_now == ctx.before_sha {
         return Ok(());
     }
-    let is_anc = Command::new("git")
+    let is_anc = crate::git::git_readonly_tokio_cmd(ctx.wt_dir)
         .args(["merge-base", "--is-ancestor", ctx.before_sha, "HEAD"])
-        .current_dir(ctx.wt_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .status()
         .await
         .is_ok_and(|s| s.success());
@@ -1306,10 +1303,8 @@ async fn revert_stray_worker_paths(
             .chain(parts.stray_rename_targets.iter())
         {
             run_git(ctx.wt_dir, &["reset", "-q", "HEAD", "--", p]).await?;
-            let in_head = Command::new("git")
+            let in_head = crate::git::git_readonly_tokio_cmd(ctx.wt_dir)
                 .args(["cat-file", "-e", &format!("HEAD:{p}")])
-                .current_dir(ctx.wt_dir)
-                .env("GIT_TERMINAL_PROMPT", "0")
                 .output()
                 .await
                 .is_ok_and(|o| o.status.success());

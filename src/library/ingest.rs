@@ -199,6 +199,9 @@ pub(crate) async fn bounded_gunzip_in_ws(
         "gunzip",
         &["-c".to_string()],
     )?;
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
     crate::subprocess::configure_process_group(&mut prepared.command);
     prepared
         .command

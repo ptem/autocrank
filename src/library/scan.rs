@@ -151,6 +151,9 @@ pub(super) async fn try_extract_pdf_pages(
             return PdfTextProbe::SandboxError(format!("{e:#}"));
         }
     };
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
     let outcome = match crate::subprocess::run_command_bounded_with_policy(
         prepared.command,
         None,

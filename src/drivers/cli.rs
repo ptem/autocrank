@@ -182,41 +182,43 @@ pub fn dev_driver_unattended_flag_description(cfg: &DriverConfig) -> Option<&'st
     }
 }
 
-fn apply_gemini_cli_policy(
-    args: &mut Vec<String>,
-    policy_flags: &mut Vec<String>,
-    opts: &InvokeOptions,
-) {
+fn apply_gemini_cli_policy(draft: &mut CliInvocationDraft, opts: &InvokeOptions) {
     if let Some(ref m) = opts.model
         && !m.trim().is_empty()
-        && !has_cli_flag(args, "-m")
-        && !has_cli_flag(args, "--model")
+        && !has_cli_flag(&draft.args, "-m")
+        && !has_cli_flag(&draft.args, "--model")
     {
-        args.push("-m".into());
-        args.push(m.trim().to_string());
+        draft.args.push("-m".into());
+        draft.args.push(m.trim().to_string());
     }
     if opts.role == DriverRole::Referee {
-        if !has_cli_flag(args, "--output-format") {
-            args.push("--output-format".into());
-            args.push("json".into());
-            policy_flags.push("json_output".into());
+        if !has_cli_flag(&draft.args, "--output-format") {
+            draft.args.push("--output-format".into());
+            draft.args.push("json".into());
+            draft.policy_flags.push("json_output".into());
         }
-        if !has_cli_flag(args, "--approval-mode")
-            && !has_cli_flag(args, "--yolo")
-            && !has_cli_flag(args, "-y")
+        if !has_cli_flag(&draft.args, "--approval-mode")
+            && !has_cli_flag(&draft.args, "--yolo")
+            && !has_cli_flag(&draft.args, "-y")
         {
-            args.push("--approval-mode".into());
-            args.push("plan".into());
-            policy_flags.push("approval_mode_plan".into());
+            draft.args.push("--approval-mode".into());
+            draft.args.push("plan".into());
+            draft.policy_flags.push("approval_mode_plan".into());
         }
+        draft
+            .policy_flags
+            .push("read_tools_not_fully_disabled".into());
+        draft.warnings.push(
+            "gemini-cli blind referee runs in an isolated tempdir with workspace env scrubbed, but `--approval-mode plan` cannot fully disable read tools; prefer `claude` or `agy` for strict blind referee isolation.".into(),
+        );
     } else if opts.role == DriverRole::Dev
-        && !has_cli_flag(args, "--approval-mode")
-        && !has_cli_flag(args, "--yolo")
-        && !has_cli_flag(args, "-y")
+        && !has_cli_flag(&draft.args, "--approval-mode")
+        && !has_cli_flag(&draft.args, "--yolo")
+        && !has_cli_flag(&draft.args, "-y")
     {
-        args.push("--approval-mode".into());
-        args.push("yolo".into());
-        policy_flags.push("approval_mode_yolo".into());
+        draft.args.push("--approval-mode".into());
+        draft.args.push("yolo".into());
+        draft.policy_flags.push("approval_mode_yolo".into());
     }
 }
 
@@ -359,6 +361,12 @@ fn apply_codex_cli_policy(draft: &mut CliInvocationDraft, opts: &InvokeOptions) 
             insert_before_trailing_dash(&mut draft.args, &["--skip-git-repo-check".into()]);
             draft.policy_flags.push("skip_git_repo_check".into());
         }
+        draft
+            .policy_flags
+            .push("read_tools_not_fully_disabled".into());
+        draft.warnings.push(
+            "codex-cli blind referee runs in an isolated tempdir with workspace env scrubbed, but `--sandbox read-only` still allows reading host paths if guessed; prefer `claude` or `agy` for strict blind referee isolation.".into(),
+        );
     } else if opts.role == DriverRole::Dev
         && !has_cli_flag(&draft.args, "--sandbox")
         && !has_cli_flag(&draft.args, "-s")
@@ -639,9 +647,7 @@ pub fn prepare_cli_invocation(
     match family {
         CliFamily::Claude => apply_claude_cli_policy(&mut draft, opts, anthropic_api_key_set),
         CliFamily::Codex => apply_codex_cli_policy(&mut draft, opts),
-        CliFamily::Gemini => {
-            apply_gemini_cli_policy(&mut draft.args, &mut draft.policy_flags, opts)
-        }
+        CliFamily::Gemini => apply_gemini_cli_policy(&mut draft, opts),
         CliFamily::Agy => apply_agy_cli_policy(&mut draft, stdin_prompt, opts),
         CliFamily::Custom => {}
     }
@@ -1723,6 +1729,87 @@ where
     String::from_utf8_lossy(&raw_buf).into_owned()
 }
 
+/// Compute ambient environment variable names to strip from `DriverRole::Referee` CLI spawns so
+/// workspace paths, git/direnv/venv state, terminal session metadata, and unrelated provider or
+/// host secrets cannot leak into blind referee subprocesses while preserving active Bedrock/Vertex
+/// credentials when `allow_api_billing == true`.
+pub(crate) fn collect_referee_cli_env_removals<I>(
+    family: CliFamily,
+    opts: &InvokeOptions,
+    ambient_keys: I,
+    bedrock_active: bool,
+    vertex_active: bool,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    if opts.role != DriverRole::Referee {
+        return Vec::new();
+    }
+    const EXACT_SCRUB: &[&str] = &[
+        "OLDPWD",
+        "VIRTUAL_ENV",
+        "POETRY_ACTIVE",
+        "PYTHONPATH",
+        "SHLVL",
+        "TERM_SESSION_ID",
+        "TMUX",
+        "KITTY_WINDOW_ID",
+        "WT_SESSION",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+        "DATABASE_URL",
+        "KUBECONFIG",
+    ];
+    let keep_aws = family == CliFamily::Claude && opts.allow_api_billing && bedrock_active;
+    let keep_claude_vertex = family == CliFamily::Claude && opts.allow_api_billing && vertex_active;
+    let mut out = Vec::new();
+    for key in ambient_keys {
+        if key == super::COOK_WORKER_ENV || key.starts_with("AUTOCRANK_SHIM_") {
+            continue;
+        }
+        let strip_general = EXACT_SCRUB.contains(&key.as_str())
+            || key.starts_with("GIT_")
+            || key.starts_with("DIRENV_")
+            || key.starts_with("AUTOCRANK_")
+            || key.starts_with("CONDA_")
+            || key.starts_with("DOCKER_")
+            || (!keep_aws && key.starts_with("AWS_"));
+        let strip_cross_provider = match family {
+            CliFamily::Claude => {
+                key.starts_with("OPENAI_")
+                    || key.starts_with("CODEX_")
+                    || key.starts_with("AZURE_OPENAI_")
+                    || key.starts_with("GEMINI_")
+                    || (!keep_claude_vertex
+                        && (key.starts_with("GOOGLE_") || key.starts_with("VERTEX_")))
+            }
+            CliFamily::Codex => {
+                key.starts_with("ANTHROPIC_")
+                    || key.starts_with("CLAUDE_")
+                    || key.starts_with("GEMINI_")
+                    || key.starts_with("GOOGLE_")
+                    || key.starts_with("VERTEX_")
+                    || key == "CLOUD_ML_REGION"
+            }
+            CliFamily::Gemini => {
+                key.starts_with("ANTHROPIC_")
+                    || key.starts_with("CLAUDE_")
+                    || key.starts_with("OPENAI_")
+                    || key.starts_with("CODEX_")
+                    || key.starts_with("AZURE_OPENAI_")
+            }
+            CliFamily::Agy | CliFamily::Custom => false,
+        };
+        if strip_general || strip_cross_provider {
+            out.push(key);
+        }
+    }
+    out
+}
+
 pub(super) async fn invoke_cli_driver_streaming(
     params: CliCallParams<'_>,
     log_tx: Option<&broadcast::Sender<String>>,
@@ -1767,6 +1854,20 @@ pub(super) async fn invoke_cli_driver_streaming(
     let mut command = Command::new(&resolved_bin);
     command.args(&prep.args).current_dir(effective_cwd);
     if isolated_dir.is_some() {
+        let bedrock_active = std::env::var("CLAUDE_CODE_USE_BEDROCK")
+            .is_ok_and(|v| !v.trim().is_empty() && v != "0");
+        let vertex_active =
+            std::env::var("CLAUDE_CODE_USE_VERTEX").is_ok_and(|v| !v.trim().is_empty() && v != "0");
+        let ambient_keys = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok());
+        for k in collect_referee_cli_env_removals(
+            family,
+            opts,
+            ambient_keys,
+            bedrock_active,
+            vertex_active,
+        ) {
+            command.env_remove(k);
+        }
         command
             .env("PWD", effective_cwd)
             .env_remove("OLDPWD")

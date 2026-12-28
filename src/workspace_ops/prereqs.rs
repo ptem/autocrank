@@ -6,7 +6,6 @@ use crate::workspace::{
     repo_rel_for_abs_path,
 };
 use std::collections::{BTreeSet, VecDeque};
-use std::process::Command;
 
 /// Policy knobs for `collect_card_prereq_paths`, keeping each caller's prerequisite semantics explicit.
 #[derive(Debug, Clone, Copy, Default)]
@@ -298,10 +297,8 @@ pub fn git_head_if_card_prereqs_clean(
         },
     );
 
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(&ws.root)
-        .args(["status", "--porcelain=v1", "--untracked-files=all", "--"]);
+    let mut cmd = crate::git::git_readonly_cmd(&ws.root);
+    cmd.args(["status", "--porcelain=v1", "--untracked-files=all", "--"]);
     for p in &prereqs.paths {
         cmd.arg(p);
     }

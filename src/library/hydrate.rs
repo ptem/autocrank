@@ -376,6 +376,9 @@ pub async fn render_pdf_pages(
             "pdftoppm",
             &args,
         )?;
+        for notice in &prepared.notices {
+            eprintln!("[autocrank] {notice}");
+        }
         let outcome = crate::subprocess::run_command_bounded(
             prepared.command,
             None,
@@ -571,12 +574,15 @@ pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
         env_root: None,
     };
     let args = vec![path_canon.to_string_lossy().into_owned()];
-    let Ok(command) = prepare_sandboxed_std_command(&sb_spec, &sb_cfg, "pdfinfo", &args) else {
+    let Ok(prepared) = prepare_sandboxed_std_command(&sb_spec, &sb_cfg, "pdfinfo", &args) else {
         // Do not poison PAGE_CACHE on a transient sandbox refusal (e.g. FailClosed without bwrap).
         return None;
     };
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
     let pages = crate::subprocess::run_command_bounded_sync(
-        command,
+        prepared.command,
         std::time::Duration::from_secs(5),
         64 * 1024,
     )

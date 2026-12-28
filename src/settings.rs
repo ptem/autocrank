@@ -1673,6 +1673,32 @@ mod tests {
             verify_or_require_runner_trust(root, "my_lean", &["sh".into()], true).is_ok(),
             "approving workspace commands must approve formal_proof runner `my_lean`"
         );
+
+        // Env-wrapper runners carry `sandbox_wrapper = Some(...)` so `trust show/approve` flags them.
+        proj.runners.insert(
+            "nix_py".into(),
+            vec![
+                "nix".into(),
+                "develop".into(),
+                "--command".into(),
+                "python3".into(),
+            ],
+        );
+        save_project_config(root, &proj).unwrap();
+        let ws_wrap = Workspace::load(root).unwrap();
+        let wrap_rep = inspect_workspace_trust(&ws_wrap);
+        let nix_entry = wrap_rep
+            .entries
+            .iter()
+            .find(|e| e.key == "nix_py")
+            .expect("nix_py entry");
+        assert_eq!(nix_entry.sandbox_wrapper.as_deref(), Some("nix develop"));
+        let plain_entry = wrap_rep
+            .entries
+            .iter()
+            .find(|e| e.key == "my_lean")
+            .expect("my_lean entry");
+        assert_eq!(plain_entry.sandbox_wrapper, None);
     }
 
     #[test]

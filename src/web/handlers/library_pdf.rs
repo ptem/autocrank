@@ -214,6 +214,9 @@ pub async fn library_pdf_page_handler(
                 )
                     .into_response()
             })?;
+            for notice in &prepared.notices {
+                eprintln!("[autocrank] {notice}");
+            }
             let outcome = run_command_bounded(
                 prepared.command,
                 None,

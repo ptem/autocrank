@@ -57,6 +57,13 @@ _SERDE_UNWRAP_RE = re.compile(
     re.DOTALL,
 )
 _HTML_ESCAPER_RE = re.compile(r"\bfn\s+(?:esc|esc_html|html_escape|escape_html)\s*\(")
+_RAW_GIT_COMMAND_RE = re.compile(r'\bCommand::new\s*\(\s*"git"\s*\)')
+_RAW_GIT_ALLOWLIST = frozenset({
+    "src/git.rs",
+    "src/fsutil.rs",
+    "src/workspace/init.rs",
+    "src/test_support.rs",
+})
 _EXPECT_LINT_RE = re.compile(r"#!?\[expect\(([^]]+)\)", re.DOTALL)
 _TEST_FN_RE = re.compile(r"#\[(?:tokio::)?test(?:\([^)]*\))?\]")
 
@@ -88,6 +95,7 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         "strict_loader_unwrap_default": [],
         "serde_unwrap_default": [],
         "duplicate_html_escaper": [],
+        "raw_git_command": [],
         "duplicate_js_globals": [],
         "js_unused_exports": [],
         "js_window_globals": [],
@@ -128,6 +136,9 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         if rel != "src/markdown.rs":
             for m in _HTML_ESCAPER_RE.finditer(comment_stripped):
                 hits["duplicate_html_escaper"].append(f"{rel}:{_line_of(comment_stripped, m.start())}")
+        if rel not in _RAW_GIT_ALLOWLIST:
+            for m in _RAW_GIT_COMMAND_RE.finditer(comment_stripped):
+                hits["raw_git_command"].append(f"{rel}:{_line_of(comment_stripped, m.start())}")
 
     # Also count E2E tests in tests/ for the scorecard
     tests_dir = repo_root / "tests"
