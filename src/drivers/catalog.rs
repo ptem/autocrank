@@ -355,6 +355,29 @@ struct CliCatalogProbeCtx<'a> {
     allow_api_billing: bool,
 }
 
+fn codex_env_auth_status(allow_api_billing: bool) -> Option<String> {
+    if !std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    Some(if allow_api_billing {
+        "CLI ready (OPENAI_API_KEY set)".into()
+    } else {
+        "CLI ready (OPENAI_API_KEY stripped in Subscriptions-only mode)".into()
+    })
+}
+
+fn codex_preset_models() -> Vec<DriverModelInfo> {
+    [
+        ("gpt-5.4", "GPT-5.4", "Flagship reasoning"),
+        ("gpt-5.3-codex", "GPT-5.3 Codex", "Coding & proof scripts"),
+        ("o3", "o3", "Deep math reasoning"),
+        ("o4-mini", "o4-mini", "Fast reasoning"),
+    ]
+    .into_iter()
+    .map(|(id, label, note)| DriverModelInfo::new(id, label, "preset", Some(note.into()), false))
+    .collect()
+}
+
 async fn probe_cli_catalog(
     name: String,
     cmd: Vec<String>,
@@ -450,7 +473,7 @@ async fn probe_cli_catalog(
                                 "ANTHROPIC_API_KEY is exported — `claude` bills API instead of Pro/Max subscription."
                                     .into()
                             } else {
-                                "ANTHROPIC_API_KEY is exported (stripped in Quota-only mode)."
+                                "ANTHROPIC_API_KEY is exported (stripped in Subscriptions-only mode)."
                                     .into()
                             });
                         }
@@ -463,7 +486,8 @@ async fn probe_cli_catalog(
                     } else if ctx.anthropic_key_set {
                         auth_ok = false;
                         auth_status =
-                            "Not logged in (Quota-only mode strips ANTHROPIC_API_KEY)".into();
+                            "Not logged in (Subscriptions-only mode strips ANTHROPIC_API_KEY)"
+                                .into();
                         billing_note = Some(
                             "Run `claude auth login` or enable Allow API keys in Settings.".into(),
                         );
@@ -476,7 +500,8 @@ async fn probe_cli_catalog(
                         "ANTHROPIC_API_KEY is exported — `claude` bills API instead of Pro/Max subscription."
                             .into()
                     } else {
-                        "ANTHROPIC_API_KEY is exported (stripped in Quota-only mode).".into()
+                        "ANTHROPIC_API_KEY is exported (stripped in Subscriptions-only mode)."
+                            .into()
                     });
                 }
                 for (id, label, note) in [
@@ -513,23 +538,10 @@ async fn probe_cli_catalog(
                 }
             }
             CliFamily::Codex => {
-                if std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
-                    auth_status = "CLI ready (OPENAI_API_KEY set)".into();
+                if let Some(st) = codex_env_auth_status(ctx.allow_api_billing) {
+                    auth_status = st;
                 }
-                for (id, label, note) in [
-                    ("gpt-5.4", "GPT-5.4", "Flagship reasoning"),
-                    ("gpt-5.3-codex", "GPT-5.3 Codex", "Coding & proof scripts"),
-                    ("o3", "o3", "Deep math reasoning"),
-                    ("o4-mini", "o4-mini", "Fast reasoning"),
-                ] {
-                    models.push(DriverModelInfo::new(
-                        id,
-                        label,
-                        "preset",
-                        Some(note.into()),
-                        false,
-                    ));
-                }
+                models.extend(codex_preset_models());
             }
             CliFamily::Gemini => {
                 for (id, label, note) in [

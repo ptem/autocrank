@@ -222,7 +222,7 @@ pub struct HydrateRemoteReport {
 /// Fetch any missing remote arXiv / URL PDF blobs (or missing arXiv `tex_dir` caches) across
 /// `library/index.toml` and list remaining local-only PDFs that cannot be downloaded automatically.
 pub async fn hydrate_remote_sources(root: &Path) -> HydrateRemoteReport {
-    hydrate_remote_sources_filtered(root, &[], None, false).await
+    hydrate_remote_sources_filtered(root, &[], None, false, false).await
 }
 
 /// Parse a 1-indexed page selector like `"83"` or `"76-84"` into `(first, last)`.
@@ -528,6 +528,7 @@ pub async fn hydrate_remote_sources_filtered(
     slugs: &[String],
     only: Option<&str>,
     rescan: bool,
+    offline: bool,
 ) -> HydrateRemoteReport {
     let lib = load_library(root);
     let lib_dir = root.join("library");
@@ -561,7 +562,7 @@ pub async fn hydrate_remote_sources_filtered(
                 .map(|p| !p.is_dir())
                 .unwrap_or(true)
         });
-        if missing_pdf || missing_tex {
+        if (missing_pdf || missing_tex) && !offline {
             if let Some(ref aid) = src.arxiv_id {
                 match hydrate_arxiv_source(root, slug, src).await {
                     Ok(()) => rep.hydrated.push((slug.clone(), format!("arXiv:{aid}"))),
@@ -592,6 +593,13 @@ pub async fn hydrate_remote_sources_filtered(
                     src.sha256.clone(),
                 ));
             }
+        } else if missing_pdf
+            && offline
+            && src.arxiv_id.is_none()
+            && src.downloadable_pdf_url().is_none()
+        {
+            rep.missing_local_pdfs
+                .push((slug.clone(), src.citation.clone(), src.sha256.clone()));
         }
         if rescan {
             rescan_hydrated_source(
@@ -649,6 +657,11 @@ async fn rescan_hydrated_source(
                 .is_some()
             {
                 rep.indexed_pdfs.push(slug.to_string());
+                if src.text_index_pending && src.provenance == SourceProvenance::ScannedPdf {
+                    rep.warnings.push(format!(
+                        "`{slug}` local text cache built (tracked `library/index.toml` kept at `scanned_pdf`; run `autocrank source attach --force {slug} <file.pdf>` interactively to promote to `local_pdf`)"
+                    ));
+                }
             }
         } else if !*warned_missing_pdftotext {
             rep.warnings.push(

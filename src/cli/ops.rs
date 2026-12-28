@@ -118,7 +118,9 @@ pub(crate) fn run_next_command(
             signoff.len()
         );
         for (i, s) in signoff.iter().take(10).enumerate() {
-            let tag = if s.is_suspect {
+            let tag = if s.has_erratum {
+                "source erratum"
+            } else if s.is_suspect {
                 "suspect source"
             } else if s.is_abstained {
                 "referee abstained"
@@ -130,20 +132,27 @@ pub(crate) fn run_next_command(
                     .as_deref()
                     .map(|r| format!("reason: {r}"))
                     .unwrap_or_else(|| "human review required".into())
-            } else if s.is_suspect && !s.suspect_excerpts.is_empty() {
-                let total_suspect = s.suspect_excerpts.len();
-                let refs: Vec<String> = s
+            } else if s.is_suspect
+                && (!s.suspect_excerpts.is_empty() || !s.suspect_spools.is_empty())
+            {
+                let mut all_refs: Vec<String> = s
                     .suspect_excerpts
                     .iter()
-                    .take(3)
                     .map(|(src, ex)| format!("{src}#{ex}"))
                     .collect();
-                let suffix = if total_suspect > refs.len() {
+                all_refs.extend(s.suspect_spools.iter().cloned());
+                let total_suspect = all_refs.len();
+                let preview: Vec<&str> = all_refs.iter().take(3).map(String::as_str).collect();
+                let suffix = if total_suspect > preview.len() {
                     ", …"
                 } else {
                     ""
                 };
-                format!("{total_suspect} suspect ({}{suffix})", refs.join(", "))
+                let kind_lbl = if s.has_erratum { "erratum" } else { "suspect" };
+                format!(
+                    "{total_suspect} {kind_lbl} ({}{suffix})",
+                    preview.join(", ")
+                )
             } else {
                 let total_ex = s.direct_excerpts.len();
                 let refs: Vec<String> = s

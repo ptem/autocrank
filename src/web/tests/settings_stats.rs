@@ -1272,7 +1272,7 @@ async fn settings_drivers_section_renders_and_persists_runner_billing() {
     );
     assert!(html.contains("Subscriptions only"));
     assert!(html.contains("Allow API keys"));
-    assert!(html.contains("blocked (quota only)"));
+    assert!(html.contains("blocked (subscriptions only)"));
 
     // Save allow_api_key override on repo scope via JSON form endpoint.
     let r_allow = app

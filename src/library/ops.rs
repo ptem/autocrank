@@ -462,6 +462,20 @@ pub fn attach_transcript_append(
     dest_out.ok_or_else(|| anyhow!("unknown library source `{source_id}`"))
 }
 
+fn escape_bib_ampersands(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_bs = false;
+    for ch in s.chars() {
+        if ch == '&' && !prev_bs {
+            out.push_str("\\&");
+        } else {
+            out.push(ch);
+        }
+        prev_bs = ch == '\\' && !prev_bs;
+    }
+    out
+}
+
 /// Format a clean, macro-expanded BibTeX entry for a library source (for `source list --format bibtex`).
 pub fn format_source_bibtex(slug: &str, src: &LibrarySource) -> String {
     if let Some(ref raw) = src.bibtex
@@ -480,8 +494,9 @@ pub fn format_source_bibtex(slug: &str, src: &LibrarySource) -> String {
         Some(SourceKind::Paper) => "article",
         _ => "misc",
     };
+    let escaped_title = escape_bib_ampersands(&src.citation);
     let mut out = format!("@{entry_type}{{{slug},\n");
-    out.push_str(&format!("  title = {{{}}},\n", src.citation));
+    out.push_str(&format!("  title = {{{escaped_title}}},\n"));
     if let Some(ref doi) = src.doi {
         out.push_str(&format!("  doi = {{{doi}}},\n"));
     }

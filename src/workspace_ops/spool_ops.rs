@@ -1271,6 +1271,60 @@ fn statement_uses_macro(stmt: &str, stem: &str) -> bool {
     false
 }
 
+fn adopt_and_wire_spool_symbols(
+    ws: &Workspace,
+    thread: &str,
+    slug: &str,
+    mount: &str,
+    rewritten_stmt: &str,
+    sc: &crate::spool::SpoolScope,
+    notes_lines: &mut Vec<String>,
+) {
+    let eff_convs = ws.effective_conventions(thread);
+    for sym in sc.symbols.values() {
+        if !statement_uses_macro(rewritten_stmt, &sym.stem) {
+            continue;
+        }
+        if let Some((local_cv, _, _)) = eff_convs.get(&sym.stem) {
+            let local_tex_owned = local_cv
+                .effective_tex_macro(&sym.stem)
+                .map(|(_, e)| e)
+                .unwrap_or_else(|| local_cv.tex.clone().unwrap_or_default());
+            let local_tex = local_tex_owned.trim();
+            let local_def = local_cv.definition.trim();
+            let same_tex = local_tex == sym.tex.trim();
+            let same_def = local_def == sym.definition.trim() || sym.definition.trim().is_empty();
+            if !(same_tex && same_def) {
+                notes_lines.push(format!(
+                    "Notation conflict: `\\{}` already exists locally (`{}`), while `@{mount}` defines it as `{}`. Check the statement above or adopt under an alias.",
+                    sym.stem,
+                    if local_tex.is_empty() { local_def } else { local_tex },
+                    if sym.tex.trim().is_empty() { sym.definition.trim() } else { sym.tex.trim() },
+                ));
+            }
+            let _ = update_claim_link(
+                &ws.root,
+                thread,
+                slug,
+                CardLinkField::Conventions,
+                &sym.stem,
+                true,
+            );
+            continue;
+        }
+        if adopt_spool_symbol(&ws.root, Some(thread), mount, &sym.stem, None).is_ok() {
+            let _ = update_claim_link(
+                &ws.root,
+                thread,
+                slug,
+                CardLinkField::Conventions,
+                &sym.stem,
+                true,
+            );
+        }
+    }
+}
+
 /// Copy a mounted spool item into an editable local card in `thread` (optionally rewiring active
 /// workspace citers from `@<mount>/<item_id>` to `<thread>/<slug>`).
 /// Rewrites `[[@self/<id>` links to `[[@<mount>/<id>`, auto-adopts non-colliding macros used in
@@ -1388,34 +1442,16 @@ pub fn adopt_spool_item_into_thread(
 
     // Auto-adopt non-colliding macros used in the copied statement into the target thread,
     // and note any local macro collision in `## Notes` so nothing fails silently.
-    let eff_convs = ws.effective_conventions(thread);
     if let Some(ref sc) = scope_opt {
-        for sym in sc.symbols.values() {
-            if !statement_uses_macro(&rewritten_stmt, &sym.stem) {
-                continue;
-            }
-            if let Some((local_cv, _, _)) = eff_convs.get(&sym.stem) {
-                let local_tex_owned = local_cv
-                    .effective_tex_macro(&sym.stem)
-                    .map(|(_, e)| e)
-                    .unwrap_or_else(|| local_cv.tex.clone().unwrap_or_default());
-                let local_tex = local_tex_owned.trim();
-                let local_def = local_cv.definition.trim();
-                let same_tex = local_tex == sym.tex.trim();
-                let same_def =
-                    local_def == sym.definition.trim() || sym.definition.trim().is_empty();
-                if !(same_tex && same_def) {
-                    notes_lines.push(format!(
-                        "Notation conflict: `\\{}` already exists locally (`{}`), while `@{mount}` defines it as `{}`. Check the statement above or adopt under an alias.",
-                        sym.stem,
-                        if local_tex.is_empty() { local_def } else { local_tex },
-                        if sym.tex.trim().is_empty() { sym.definition.trim() } else { sym.tex.trim() },
-                    ));
-                }
-                continue;
-            }
-            let _ = adopt_spool_symbol(root, Some(thread), mount, &sym.stem, None);
-        }
+        adopt_and_wire_spool_symbols(
+            &ws,
+            thread,
+            &slug,
+            mount,
+            &rewritten_stmt,
+            sc,
+            &mut notes_lines,
+        );
     }
 
     // Wire ONLY formal `deps` table edges into card sources/deps + pins (do not auto-wire

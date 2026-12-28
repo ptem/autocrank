@@ -402,9 +402,10 @@ async fn check_card_evidence_tampering(
     }
     if base_ev.locked_statement_hash != branch_ev.locked_statement_hash
         || base_ev.locked_interface_hash != branch_ev.locked_interface_hash
+        || base_ev.locked_lean_signatures != branch_ev.locked_lean_signatures
     {
         findings.push(format!(
-            "Unauthorized change to statement lock (`locked_statement_hash` / `locked_interface_hash`) in `{rel}`"
+            "Unauthorized change to statement lock (`locked_statement_hash` / `locked_interface_hash` / `locked_lean_signatures`) in `{rel}`"
         ));
     }
     if human_only_statement_history(&base_ev) != human_only_statement_history(&branch_ev) {

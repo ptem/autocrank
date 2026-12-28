@@ -383,6 +383,9 @@ pub(crate) struct SourceFetchArgs {
     /// Re-run artifact security scans and build missing local PDF text caches on hydrated PDFs
     #[arg(long)]
     pub rescan: bool,
+    /// Skip all remote arXiv/URL network downloads (run only `--from` and `--rescan` offline)
+    #[arg(long)]
+    pub offline: bool,
     /// Emit machine-readable JSON report
     #[arg(long)]
     pub json: bool,
@@ -406,8 +409,14 @@ pub(super) async fn run_source_fetch(root: &Path, args: SourceFetchArgs) -> Resu
             fetched += 1;
         }
     }
-    let rep =
-        hydrate_remote_sources_filtered(root, &args.slugs, args.only.as_deref(), args.rescan).await;
+    let rep = hydrate_remote_sources_filtered(
+        root,
+        &args.slugs,
+        args.only.as_deref(),
+        args.rescan,
+        args.offline,
+    )
+    .await;
     fetched += rep.hydrated.len();
     if args.json {
         println!(

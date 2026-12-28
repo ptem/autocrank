@@ -1448,6 +1448,12 @@ fn build_validated_convention(key: &str, input: ConventionEntryInput<'_>) -> Res
     {
         bail!("convention `{key}` with `--def` also requires `--symbol`, `--tex`, or `--typst`");
     }
+    if clean_tex.is_some() && clean_macro.is_none() && !key.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        bail!(
+            "convention `{key}` sets `--tex`, but TeX control sequence names can only contain ASCII letters (A-Z, a-z); use an alphabetic key or pass `--macro '\\cmd'`"
+        );
+    }
     let cv = Convention {
         symbol: sym.to_string(),
         definition: def.to_string(),
@@ -2029,6 +2035,31 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     Ok(RemoveConventionOutcome { reverted_override })
 }
 
+/// Collect passing `formal_proof` check Lean theorem signatures for a card.
+pub(crate) fn current_formal_lean_signatures(
+    ev: &EvidenceFile,
+    doc: &ClaimDoc,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for spec in &doc.frontmatter.checks {
+        if spec.kind != CheckKind::FormalProof {
+            continue;
+        }
+        if let Some(rec) = ev.checks.get(&spec.id)
+            && rec.kind == CheckKind::FormalProof
+            && rec.passed
+            && let Some(sig) = rec
+                .lean_signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.insert(spec.id.clone(), sig.to_string());
+        }
+    }
+    out
+}
+
 /// Apply a statement lock/unlock transition to `ev` in memory without touching disk.
 /// Returns `(changed, resulting_locked_statement_hash)`.
 pub(crate) fn apply_card_statement_lock_to_evidence(
@@ -2043,7 +2074,9 @@ pub(crate) fn apply_card_statement_lock_to_evidence(
     if unlock {
         let old_sh = ev.locked_statement_hash.take();
         let old_ih = ev.locked_interface_hash.take();
-        if old_sh.is_none() && old_ih.is_none() {
+        let had_lean = !ev.locked_lean_signatures.is_empty();
+        ev.locked_lean_signatures.clear();
+        if old_sh.is_none() && old_ih.is_none() && !had_lean {
             return (false, None);
         }
         let git_sha = resolve_git_sha();
@@ -2058,21 +2091,32 @@ pub(crate) fn apply_card_statement_lock_to_evidence(
         });
         (true, None)
     } else {
+        let cur_lean = current_formal_lean_signatures(ev, doc);
         let sh_same = ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str());
         let ih_same = ev.locked_interface_hash == interface_hash;
-        if sh_same && ih_same {
+        let lean_same = cur_lean.is_empty() || ev.locked_lean_signatures == cur_lean;
+        if sh_same && ih_same && lean_same {
             return (false, Some(cur_sh));
         }
-        // Pure v1 -> v2 lock backfill on an untouched locked statement: populate
-        // `locked_interface_hash` without appending a spurious `StatementAction::Relock`
-        // revision in `autocrank audit`.
-        if sh_same && ev.locked_interface_hash.is_none() && interface_hash.is_some() {
-            ev.locked_interface_hash = interface_hash;
+        // Pure backfill on an untouched locked statement: populate `locked_interface_hash` and/or
+        // `locked_lean_signatures` without appending a spurious `StatementAction::Relock`.
+        let pure_ih_backfill = ev.locked_interface_hash.is_none() && interface_hash.is_some();
+        let pure_lean_backfill = ev.locked_lean_signatures.is_empty() && !cur_lean.is_empty();
+        if sh_same && (ih_same || pure_ih_backfill) && (lean_same || pure_lean_backfill) {
+            if pure_ih_backfill {
+                ev.locked_interface_hash = interface_hash;
+            }
+            if pure_lean_backfill {
+                ev.locked_lean_signatures = cur_lean;
+            }
             return (true, Some(cur_sh));
         }
-        let had_any_lock = ev.locked_statement_hash.is_some() || ev.locked_interface_hash.is_some();
+        let had_any_lock = ev.locked_statement_hash.is_some()
+            || ev.locked_interface_hash.is_some()
+            || !ev.locked_lean_signatures.is_empty();
         let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
         ev.locked_interface_hash = interface_hash;
+        ev.locked_lean_signatures = cur_lean;
         let action = if had_any_lock {
             StatementAction::Relock
         } else {

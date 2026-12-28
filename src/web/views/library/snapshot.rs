@@ -253,11 +253,11 @@ pub fn resolve_source_transcript_on_disk(
     src: &LibrarySource,
 ) -> Option<(String, String)> {
     let lib_dir = ws.root.join("library");
-    let tr_dir = lib_dir.join("transcripts");
+    let tr_dir_canon = lib_dir.join("transcripts").canonicalize().ok()?;
     let default_rel = format!("transcripts/{sid}.md");
     let rel = src.transcript.as_deref().unwrap_or(&default_rel);
     let p = safe_join(&lib_dir, rel).ok()?;
-    if !p.starts_with(&tr_dir) || !p.is_file() {
+    if !p.starts_with(&tr_dir_canon) || !p.is_file() {
         return None;
     }
     if fs::metadata(&p).is_ok_and(|m| m.len() as usize > MAX_TRANSCRIPT_BYTES) {

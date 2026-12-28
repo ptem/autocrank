@@ -4375,10 +4375,12 @@ pub(crate) fn is_direct_eval_interpreter(
     }
     let bin_path = Path::new(trimmed);
     let is_bare = !trimmed.contains('/') && !trimmed.contains('\\');
-    if !is_bare && !bin_path.is_absolute() {
-        return false;
-    }
-    let Some(base) = bin_path.file_name().and_then(|n| n.to_str()) else {
+    let resolved_bin = if !is_bare && !bin_path.is_absolute() {
+        ws_root_canon.join(bin_path)
+    } else {
+        bin_path.to_path_buf()
+    };
+    let Some(base) = resolved_bin.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let lower = base.to_ascii_lowercase();
@@ -4390,7 +4392,7 @@ pub(crate) fn is_direct_eval_interpreter(
     if !name_ok {
         return false;
     }
-    !(bin_path.is_absolute() && exe_is_inside_ws_non_venv(bin_path, ws_root_canon))
+    !(resolved_bin.is_absolute() && exe_is_inside_ws_non_venv(&resolved_bin, ws_root_canon))
 }
 
 fn resolve_referee_eval_cmd(
@@ -4404,18 +4406,27 @@ fn resolve_referee_eval_cmd(
         Some(t) => ws.resolve_runner(t, key),
         None => ws.config.runners.get(key).cloned(),
     };
-    if let Some(cmd) = configured
+    if let Some(mut cmd) = configured
         && crate::settings::verify_or_require_runner_trust(&ws.root, key, &cmd, false).is_ok()
         && is_direct_eval_interpreter(lang, &cmd, ws_root_canon)
     {
-        let bin = &cmd[0];
-        let exists = if Path::new(bin).is_absolute() {
-            Path::new(bin).is_file()
+        let bin = cmd[0].trim();
+        let is_bare = !bin.contains('/') && !bin.contains('\\');
+        if !is_bare && !Path::new(bin).is_absolute() {
+            let abs = ws_root_canon.join(bin);
+            if abs.is_file() {
+                cmd[0] = abs.to_string_lossy().into_owned();
+                return Some(cmd);
+            }
         } else {
-            crate::workspace::find_executable(bin).is_some()
-        };
-        if exists {
-            return Some(cmd);
+            let exists = if Path::new(bin).is_absolute() {
+                Path::new(bin).is_file()
+            } else {
+                crate::workspace::find_executable(bin).is_some()
+            };
+            if exists {
+                return Some(cmd);
+            }
         }
     }
     match lang {
@@ -4545,9 +4556,51 @@ enum CachedProbeValue {
     Sage(Option<RefereeSageRuntime>),
 }
 
-type EvalProbeCache = std::sync::Mutex<
-    std::collections::HashMap<(RefereeEvalLang, Vec<String>, SandboxBackend), CachedProbeValue>,
->;
+const MAX_EVAL_PROBE_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EvalProbeCacheKey {
+    lang: RefereeEvalLang,
+    ws_root: PathBuf,
+    cmd: Vec<String>,
+    backend: SandboxBackend,
+    exe_stamp: Option<(u64, u64, u32)>,
+}
+
+fn eval_probe_cache_key(
+    lang: RefereeEvalLang,
+    ws_root_canon: &Path,
+    cmd: &[String],
+    backend: SandboxBackend,
+) -> EvalProbeCacheKey {
+    let exe_path = cmd.first().and_then(|b| {
+        let p = Path::new(b);
+        if p.is_absolute() {
+            Some(p.to_path_buf())
+        } else {
+            crate::workspace::find_executable(b)
+        }
+    });
+    let exe_stamp = exe_path.and_then(|p| std::fs::metadata(p).ok()).map(|md| {
+        let (secs, nanos) = md
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        (md.len(), secs, nanos)
+    });
+    EvalProbeCacheKey {
+        lang,
+        ws_root: ws_root_canon.to_path_buf(),
+        cmd: cmd.to_vec(),
+        backend,
+        exe_stamp,
+    }
+}
+
+type EvalProbeCache =
+    std::sync::Mutex<std::collections::HashMap<EvalProbeCacheKey, CachedProbeValue>>;
 
 fn eval_probe_cache() -> &'static EvalProbeCache {
     static CACHE: std::sync::OnceLock<EvalProbeCache> = std::sync::OnceLock::new();
@@ -4601,7 +4654,7 @@ async fn probe_python_cached(
     cmd: Vec<String>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Option<RefereePythonRuntime> {
-    let key = (RefereeEvalLang::Python, cmd.clone(), backend);
+    let key = eval_probe_cache_key(RefereeEvalLang::Python, ws_root_canon, &cmd, backend);
     if let Ok(guard) = eval_probe_cache().lock()
         && let Some(CachedProbeValue::Python(hit)) = guard.get(&key)
     {
@@ -4624,17 +4677,16 @@ print(f'AUTOCRANK_PY {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_in
     )
     .await;
     let probed = match res {
-        Ok(RunOutcome::Completed { status, stdout, .. }) => {
-            if status.success() {
-                parse_python_probe_stdout(cmd, &String::from_utf8_lossy(&stdout))
-            } else {
-                None
-            }
+        Ok(RunOutcome::Completed { status, stdout, .. }) if status.success() => {
+            parse_python_probe_stdout(cmd, &String::from_utf8_lossy(&stdout))
         }
-        // Do not permanently cache transient cancellations, timeouts, or spawn errors.
-        Ok(RunOutcome::Cancelled | RunOutcome::TimedOut) | Err(_) => return None,
+        // Do not permanently cache non-zero exits, cancellations, timeouts, or spawn errors.
+        _ => return None,
     };
     if let Ok(mut guard) = eval_probe_cache().lock() {
+        if guard.len() >= MAX_EVAL_PROBE_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
         guard.insert(key, CachedProbeValue::Python(probed.clone()));
     }
     probed
@@ -4646,7 +4698,7 @@ async fn probe_sage_cached(
     cmd: Vec<String>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Option<RefereeSageRuntime> {
-    let key = (RefereeEvalLang::Sage, cmd.clone(), backend);
+    let key = eval_probe_cache_key(RefereeEvalLang::Sage, ws_root_canon, &cmd, backend);
     if let Ok(guard) = eval_probe_cache().lock()
         && let Some(CachedProbeValue::Sage(hit)) = guard.get(&key)
     {
@@ -4665,17 +4717,16 @@ async fn probe_sage_cached(
     )
     .await;
     let probed = match res {
-        Ok(RunOutcome::Completed { status, stdout, .. }) => {
-            if status.success() {
-                parse_sage_probe_stdout(cmd, &String::from_utf8_lossy(&stdout))
-            } else {
-                None
-            }
+        Ok(RunOutcome::Completed { status, stdout, .. }) if status.success() => {
+            parse_sage_probe_stdout(cmd, &String::from_utf8_lossy(&stdout))
         }
-        // Do not permanently cache transient cancellations, timeouts, or spawn errors.
-        Ok(RunOutcome::Cancelled | RunOutcome::TimedOut) | Err(_) => return None,
+        // Do not permanently cache non-zero exits, cancellations, timeouts, or spawn errors.
+        _ => return None,
     };
     if let Ok(mut guard) = eval_probe_cache().lock() {
+        if guard.len() >= MAX_EVAL_PROBE_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
         guard.insert(key, CachedProbeValue::Sage(probed.clone()));
     }
     probed

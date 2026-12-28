@@ -829,8 +829,12 @@ pub use prereqs::{
     compute_open_upstream_previews,
 };
 
+fn is_false_flag(b: &bool) -> bool {
+    !*b
+}
+
 /// Root card awaiting human sign-off (direct draft/OCR/tampered excerpts, scanned PDF source,
-/// or a cited `SRC` excerpt flagged `suspect`).
+/// or a cited `SRC` excerpt or spool item flagged `suspect` / `erratum`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignoffItem {
     pub thread: String,
@@ -838,11 +842,15 @@ pub struct SignoffItem {
     pub title: String,
     pub kind: CardKind,
     pub is_suspect: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub has_erratum: bool,
     #[serde(default)]
     pub is_abstained: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abstain_reason: Option<String>,
     pub suspect_excerpts: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspect_spools: Vec<String>,
     pub direct_excerpts: Vec<(String, String)>,
     pub direct_count: usize,
     /// Number of unique active dependent cards transitively tainted by this root card.
@@ -909,6 +917,23 @@ pub fn compute_signoff_queue_for(
                 .collect();
             suspect_excerpts.sort();
             suspect_excerpts.dedup();
+            let mut suspect_spools: Vec<String> = st
+                .taint_entries
+                .iter()
+                .filter(|t| {
+                    t.category == TaintCategory::SuspectSource
+                        && t.direct
+                        && t.excerpt_ref.is_none()
+                })
+                .filter_map(|t| t.origin.clone())
+                .collect();
+            suspect_spools.sort();
+            suspect_spools.dedup();
+            let has_erratum = st.taint_entries.iter().any(|t| {
+                t.category == TaintCategory::SuspectSource
+                    && t.direct
+                    && t.message.starts_with("erratum on ")
+            });
             let mut direct_excerpts: Vec<(String, String)> = st
                 .taint_entries
                 .iter()
@@ -918,7 +943,7 @@ pub fn compute_signoff_queue_for(
             direct_excerpts.sort();
             direct_excerpts.dedup();
             let direct_count = st.direct_human_signoff_count();
-            let is_suspect = !suspect_excerpts.is_empty();
+            let is_suspect = !suspect_excerpts.is_empty() || !suspect_spools.is_empty();
             let is_abstained =
                 st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint();
             let abstain_reason = if is_abstained {
@@ -939,9 +964,11 @@ pub fn compute_signoff_queue_for(
                 title: doc.frontmatter.title.clone(),
                 kind: doc.frontmatter.kind,
                 is_suspect,
+                has_erratum,
                 is_abstained,
                 abstain_reason,
                 suspect_excerpts,
+                suspect_spools,
                 direct_excerpts,
                 direct_count,
                 dependent_count: count_dependents(&key),

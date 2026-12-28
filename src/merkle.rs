@@ -1675,6 +1675,7 @@ enum LockBreakKind {
     None,
     StatementChanged,
     InterfaceChanged,
+    LeanSignatureChanged,
 }
 
 /// Phase 1 of `derive_card`: validate locks, corrupt evidence, proof_file, conventions,
@@ -1713,6 +1714,20 @@ fn validate_card_references(
                 category: TaintCategory::Structural,
                 kind: TaintKind::StatementLockBroken,
                 message: "statement lock broken".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
+        }
+        LockBreakKind::LeanSignatureChanged => {
+            acc.diagnostics.push(format!(
+                "statement lock broken: pinned Lean theorem signature changed while locked (revert Lean declaration or run `autocrank lock-statement --unlock {} {}`)",
+                key.thread, key.card
+            ));
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::StatementLockBroken,
+                message: "statement lock broken (Lean signature changed)".into(),
                 direct: true,
                 origin: None,
                 excerpt_ref: None,
@@ -2524,18 +2539,46 @@ fn derive_card(
     let short_hash = merkle_hash.chars().take(7).collect::<String>();
 
     let ev = thread.evidence.get(&key.card);
-    let statement_locked =
-        ev.is_some_and(|e| e.locked_statement_hash.is_some() || e.locked_interface_hash.is_some());
+    let statement_locked = ev.is_some_and(|e| {
+        e.locked_statement_hash.is_some()
+            || e.locked_interface_hash.is_some()
+            || !e.locked_lean_signatures.is_empty()
+    });
     let stmt_lock_broken = ev
         .and_then(|e| e.locked_statement_hash.as_deref())
         .is_some_and(|lh| lh != statement_hash);
     let iface_lock_broken = ev
         .and_then(|e| e.locked_interface_hash.as_deref())
         .is_some_and(|lih| lih != interface_hash);
+    let lean_sig_lock_broken = ev.is_some_and(|e| {
+        e.locked_lean_signatures
+            .iter()
+            .any(|(check_id, pinned_sig)| {
+                let spec_present = claim
+                    .frontmatter
+                    .checks
+                    .iter()
+                    .any(|c| c.id == *check_id && c.kind == CheckKind::FormalProof);
+                if !spec_present {
+                    return true;
+                }
+                e.checks.get(check_id).is_some_and(|rec| {
+                    rec.kind == CheckKind::FormalProof
+                        && rec.passed
+                        && rec
+                            .lean_signature
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|cur| cur != pinned_sig.trim())
+                })
+            })
+    });
     let lock_break = if stmt_lock_broken {
         LockBreakKind::StatementChanged
     } else if iface_lock_broken {
         LockBreakKind::InterfaceChanged
+    } else if lean_sig_lock_broken {
+        LockBreakKind::LeanSignatureChanged
     } else {
         LockBreakKind::None
     };
@@ -6162,6 +6205,116 @@ future_card = "c-extra"
             st_after_wrap.taints.iter().any(|t| t.contains("c0")),
             "clean Definition wrapper must still surface nearest pending dep c0: {:?}",
             st_after_wrap.taints
+        );
+    }
+
+    #[test]
+    fn locked_lean_signature_pins_on_lock_and_breaks_when_type_weakens() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "lean-lock", "t1", VerificationMode::Hybrid).unwrap();
+        fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+        let lean_path = root.join("threads/t1/formal/Main.lean");
+        fs::write(
+            &lean_path,
+            "theorem thm_a : ∀ n : Nat, n = n := fun _ => rfl\n",
+        )
+        .unwrap();
+        let spec = CheckSpec {
+            id: "lean1".into(),
+            kind: CheckKind::FormalProof,
+            path: "formal/Main.lean".into(),
+            target: Some("thm_a".into()),
+            module: None,
+            fresh_checker: false,
+            runner: None,
+            description: String::new(),
+        };
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Locked Lean\"\nkind = \"claim\"\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Main.lean\"\ntarget = \"thm_a\"\n+++\n\n## Statement\nFor all $n$, $n = n$.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let ev0 = evaluate_workspace(&ws0);
+        let h0 = ev0.card("t1", "c1").unwrap().merkle_hash.clone();
+        let fsha =
+            crate::lean::compute_check_file_hash(root, &root.join("threads/t1"), &spec).unwrap();
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "lean1".into(),
+                    CheckReceipt {
+                        check_id: "lean1".into(),
+                        kind: CheckKind::FormalProof,
+                        claim_hash: h0.clone(),
+                        file_hash: fsha.clone(),
+                        passed: true,
+                        exit_code: 0,
+                        duration_ms: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        lean_axioms: Some(vec![]),
+                        lean_signature: Some("thm_a : ∀ (n : Nat), n = n".into()),
+                        ran_at: Utc::now(),
+                        lean_import_hashes: BTreeMap::new(),
+                        spec_hash: Some(spec.spec_hash()),
+                        failure_kind: None,
+                    },
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws1, "t1", "c1", false).unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        assert_eq!(
+            ws2.threads["t1"].evidence["c1"]
+                .locked_lean_signatures
+                .get("lean1")
+                .map(String::as_str),
+            Some("thm_a : ∀ (n : Nat), n = n")
+        );
+        let ev2 = evaluate_workspace(&ws2);
+        assert!(ev2.card("t1", "c1").unwrap().statement_locked);
+        assert!(!ev2.card("t1", "c1").unwrap().statement_lock_broken);
+
+        // Weakening the recorded Lean theorem signature breaks the statement lock deterministically.
+        ws2.update_evidence_strict("t1", "c1", |ev| {
+            ev.checks.get_mut("lean1").unwrap().lean_signature = Some("thm_a : True".into());
+            Ok(())
+        })
+        .unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        let ev3 = evaluate_workspace(&ws3);
+        let st3 = ev3.card("t1", "c1").unwrap();
+        assert!(st3.statement_lock_broken);
+        assert!(
+            st3.taints
+                .iter()
+                .any(|t| t.contains("Lean signature changed")),
+            "expected Lean signature lock break taint, got {:?}",
+            st3.taints
+        );
+
+        // Unlocking clears `locked_lean_signatures`.
+        crate::workspace_ops::lock_card_statement(&ws3, "t1", "c1", true).unwrap();
+        let ws4 = Workspace::load(root).unwrap();
+        assert!(
+            ws4.threads["t1"].evidence["c1"]
+                .locked_lean_signatures
+                .is_empty()
+        );
+        assert!(
+            !evaluate_workspace(&ws4)
+                .card("t1", "c1")
+                .unwrap()
+                .statement_locked
         );
     }
 }

@@ -936,6 +936,7 @@ pub fn merge_evidence_3way(
             human_signoff,
             locked_statement_hash,
             locked_interface_hash,
+            locked_lean_signatures,
             extra,
         } = a;
         *checks == c.checks
@@ -947,6 +948,7 @@ pub fn merge_evidence_3way(
             && *human_signoff == c.human_signoff
             && *locked_statement_hash == c.locked_statement_hash
             && *locked_interface_hash == c.locked_interface_hash
+            && *locked_lean_signatures == c.locked_lean_signatures
             && *extra == c.extra
     };
     if let (Some(o), None) = (ours, theirs) {
@@ -1044,25 +1046,40 @@ pub fn merge_evidence_3way(
         MergePick::Diverged(_, _) => None,
     };
 
-    // 4. Merge `(locked_statement_hash, locked_interface_hash)` as one atomic pair so concurrent
-    // unlock + v2 lock upgrade never produces an orphan `(None, Some(ih))` lock state.
-    let b_lock = (&b.locked_statement_hash, &b.locked_interface_hash);
-    let o_lock = (&o.locked_statement_hash, &o.locked_interface_hash);
-    let t_lock = (&t.locked_statement_hash, &t.locked_interface_hash);
-    let (merged_lock_stmt, merged_lock_iface) = if o_lock == t_lock {
+    // 4. Merge `(locked_statement_hash, locked_interface_hash, locked_lean_signatures)` as one
+    // atomic tuple so concurrent unlock + lock upgrade never produces a half-locked state.
+    let b_lock = (
+        &b.locked_statement_hash,
+        &b.locked_interface_hash,
+        &b.locked_lean_signatures,
+    );
+    let o_lock = (
+        &o.locked_statement_hash,
+        &o.locked_interface_hash,
+        &o.locked_lean_signatures,
+    );
+    let t_lock = (
+        &t.locked_statement_hash,
+        &t.locked_interface_hash,
+        &t.locked_lean_signatures,
+    );
+    let (merged_lock_stmt, merged_lock_iface, merged_lock_lean) = if o_lock == t_lock {
         (
             o.locked_statement_hash.clone(),
             o.locked_interface_hash.clone(),
+            o.locked_lean_signatures.clone(),
         )
     } else if o_lock == b_lock {
         (
             t.locked_statement_hash.clone(),
             t.locked_interface_hash.clone(),
+            t.locked_lean_signatures.clone(),
         )
     } else if t_lock == b_lock {
         (
             o.locked_statement_hash.clone(),
             o.locked_interface_hash.clone(),
+            o.locked_lean_signatures.clone(),
         )
     } else {
         return MergeOutcome::Conflict {
@@ -1145,6 +1162,7 @@ pub fn merge_evidence_3way(
         human_signoff: merged_signoff,
         locked_statement_hash: merged_lock_stmt,
         locked_interface_hash: merged_lock_iface,
+        locked_lean_signatures: merged_lock_lean,
         extra: merged_extra,
     })
 }
@@ -2662,6 +2680,7 @@ mod tests {
             human_signoff,
             locked_statement_hash,
             locked_interface_hash,
+            locked_lean_signatures,
             extra,
         } = a;
         *checks == b.checks
@@ -2673,6 +2692,7 @@ mod tests {
             && *human_signoff == b.human_signoff
             && *locked_statement_hash == b.locked_statement_hash
             && *locked_interface_hash == b.locked_interface_hash
+            && *locked_lean_signatures == b.locked_lean_signatures
             && *extra == b.extra
     }
 
@@ -2935,6 +2955,10 @@ mod tests {
                 _ => {}
             }
         }
+        let mut locked_lean_signatures = BTreeMap::new();
+        if locked_statement_hash.is_some() && rng.bool() {
+            locked_lean_signatures.insert("lean1".into(), format!("thm : Nat -> {}", rng.usize(3)));
+        }
         EvidenceFile {
             checks,
             check_failure_history,
@@ -2945,6 +2969,7 @@ mod tests {
             human_signoff,
             locked_statement_hash,
             locked_interface_hash,
+            locked_lean_signatures,
             extra,
         }
     }

@@ -13,40 +13,42 @@ pub fn normalize_arxiv_id(input: &str) -> Option<String> {
     // Strip query / fragment before prefix checks so `.../abs/2412.04241?context=math` works.
     let no_qf = s.split(['?', '#']).next().unwrap_or(s).trim();
     let lower = no_qf.to_ascii_lowercase();
-    let stripped = if let Some(rest) = lower.strip_prefix("https://arxiv.org/abs/") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/abs/") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("https://arxiv.org/pdf/") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/pdf/") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("https://arxiv.org/html/") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/html/") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("https://doi.org/10.48550/arxiv.") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("http://doi.org/10.48550/arxiv.") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("https://dx.doi.org/10.48550/arxiv.") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("http://dx.doi.org/10.48550/arxiv.") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("doi:10.48550/arxiv.") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("10.48550/arxiv.") {
-        &no_qf[no_qf.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("arxiv:") {
-        &no_qf[no_qf.len() - rest.len()..]
+    let (stripped, allow_pdf_suffix) =
+        if let Some(rest) = lower.strip_prefix("https://arxiv.org/abs/") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/abs/") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("https://arxiv.org/pdf/") {
+            (&no_qf[no_qf.len() - rest.len()..], true)
+        } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/pdf/") {
+            (&no_qf[no_qf.len() - rest.len()..], true)
+        } else if let Some(rest) = lower.strip_prefix("https://arxiv.org/html/") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/html/") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("https://doi.org/10.48550/arxiv.") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("http://doi.org/10.48550/arxiv.") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("https://dx.doi.org/10.48550/arxiv.") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("http://dx.doi.org/10.48550/arxiv.") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("doi:10.48550/arxiv.") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("10.48550/arxiv.") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else if let Some(rest) = lower.strip_prefix("arxiv:") {
+            (&no_qf[no_qf.len() - rest.len()..], false)
+        } else {
+            (no_qf, false)
+        };
+    let stripped_pdf = if allow_pdf_suffix {
+        stripped.trim_end_matches(".pdf").trim_end_matches(".PDF")
     } else {
-        no_qf
+        stripped
     };
-    let clean = stripped
-        .trim_end_matches(".pdf")
-        .trim_end_matches(".PDF")
-        .trim_end_matches('/')
-        .trim();
+    let clean = stripped_pdf.trim_end_matches('/').trim();
 
     let is_valid_version_tail = |tail: &str| -> bool {
         if tail.is_empty() {

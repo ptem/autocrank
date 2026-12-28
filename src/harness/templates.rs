@@ -83,7 +83,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    notation in root `conventions.toml` (`autocrank convention add --shared ... [--expanded-tex '<full>']` or `autocrank convention promote <thread> <key>`),
    thread-specific overrides in `threads/<thread>/conventions.toml`, and standing assumptions or discrete `[defaults]` via
    `autocrank convention vocab`, `autocrank convention set-assumptions [--shared|<thread>] ...`, and
-   `autocrank convention set-default [--shared|<thread>] <key> <value>` (standalone Lab `.tex`/`.typ` drafts can opt in to
+   `autocrank convention set-default [--shared|<thread>] <key>=<value>` (standalone Lab `.tex`/`.typ` drafts can opt in to
    a generated `_autocrank_macros.tex` / `_autocrank_macros.typ` sidecar via `\input{{_autocrank_macros}}` or `#import "_autocrank_macros.typ": *`).
    For read-only `.spool` reference packs (`spools.toml`), search across cards, excerpts, and spools with
    `autocrank search "<query>" [--spool <mount>]`, inspect items and 1-2 hop graphs with

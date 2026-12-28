@@ -690,6 +690,8 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> RemoteBrokenLocks {
             "locked_statement_hash",
             "-e",
             "locked_interface_hash",
+            "-e",
+            "locked_lean_signatures",
             git_ref,
             "--",
             ".evidence",
@@ -742,7 +744,10 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> RemoteBrokenLocks {
             let Ok(ev) = serde_json::from_str::<EvidenceFile>(&ev_raw) else {
                 continue;
             };
-            if ev.locked_statement_hash.is_none() && ev.locked_interface_hash.is_none() {
+            if ev.locked_statement_hash.is_none()
+                && ev.locked_interface_hash.is_none()
+                && ev.locked_lean_signatures.is_empty()
+            {
                 continue;
             }
             let card_path = format!("threads/{thread}/cards/{card}.md");

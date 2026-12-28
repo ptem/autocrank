@@ -600,7 +600,7 @@ fn format_ref_block_reason(
     remaining_ctx: usize,
 ) -> String {
     format!(
-        "refusing to remove `{key}`: referenced by {} card(s), {} audit card(s), {} excerpt(s) (pass `--force` to override)",
+        "refusing to remove `{key}`: referenced by {} card(s), {} audit card(s), {} excerpt(s) (unlink referencing cards/excerpts first, or use `autocrank source remove --force` in CLI)",
         impact.citing_cards.len(),
         impact.audited_by_cards.len(),
         remaining_ctx

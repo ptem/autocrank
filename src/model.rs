@@ -1721,6 +1721,10 @@ pub struct EvidenceFile {
     /// locked alongside `locked_statement_hash` to catch semantic convention or DEF flips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_interface_hash: Option<String>,
+    /// Optional map of `formal_proof` check ID -> canonical Lean theorem type signature pinned
+    /// when locking the card's statement, so later Lean type weakening breaks the lock deterministically.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub locked_lean_signatures: BTreeMap<String, String>,
     /// Preserved unknown fields from newer `autocrank` versions for forward-compatible round-trips.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -1751,6 +1755,8 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             locked_statement_hash: Option<String>,
             #[serde(default)]
             locked_interface_hash: Option<String>,
+            #[serde(default)]
+            locked_lean_signatures: BTreeMap<String, String>,
             #[serde(flatten, default)]
             extra: BTreeMap<String, serde_json::Value>,
         }
@@ -1777,6 +1783,7 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             human_signoff: raw.human_signoff,
             locked_statement_hash: raw.locked_statement_hash,
             locked_interface_hash: raw.locked_interface_hash,
+            locked_lean_signatures: raw.locked_lean_signatures,
             extra: raw.extra,
         })
     }

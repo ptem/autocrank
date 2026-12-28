@@ -590,7 +590,7 @@ pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: b
     match driver {
         DriverConfig::Anthropic { api_key_env, .. } => {
             bail!(
-                "refusing metered Anthropic API driver (`{api_key_env}`) while runner billing is set to Quota only. Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+                "refusing metered Anthropic API driver (`{api_key_env}`) while API billing guard is set to Subscriptions only. Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\"."
             );
         }
         DriverConfig::OpenAiCompat {
@@ -598,14 +598,14 @@ pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: b
             ..
         } if !env_name.trim().is_empty() => {
             bail!(
-                "refusing metered API driver (`{env_name}`) while runner billing is set to Quota only. Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+                "refusing metered API driver (`{env_name}`) while API billing guard is set to Subscriptions only. Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\"."
             );
         }
         DriverConfig::OpenAiCompat { base_url, .. } => {
             if !super::is_safe_loopback_billing_url(base_url) {
                 let redacted = super::redact_url_for_display(base_url);
                 bail!(
-                    "refusing non-loopback or parameterized OpenAI-compatible endpoint (`{redacted}`) while runner billing is set to Quota only (only clean loopback endpoints stay allowed). Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+                    "refusing non-loopback or parameterized OpenAI-compatible endpoint (`{redacted}`) while API billing guard is set to Subscriptions only (only clean loopback endpoints stay allowed). Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\"."
                 );
             }
             Ok(())
@@ -615,7 +615,7 @@ pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: b
                 && let Some((path, provider)) = detect_agy_byok_provider()?
             {
                 bail!(
-                    "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing` in an interactive terminal, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\".",
+                    "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing` in an interactive terminal, or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\".",
                     path.display(),
                     path.display()
                 );

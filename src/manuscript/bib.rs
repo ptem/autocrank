@@ -23,7 +23,12 @@ fn escape_bib_raw(raw: &str) -> String {
 
 fn synthesize_bibtex_entry(sid: &str, src: &LibrarySource) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("@misc{{{sid},"));
+    let entry_type = match src.kind {
+        Some(crate::model::SourceKind::Book) => "book",
+        Some(crate::model::SourceKind::Paper) => "article",
+        _ => "misc",
+    };
+    lines.push(format!("@{entry_type}{{{sid},"));
     let title = if src.citation.trim().is_empty() {
         escape_bib_text(sid)
     } else {

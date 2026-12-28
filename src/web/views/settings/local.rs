@@ -478,7 +478,7 @@ fn render_configured_drivers_block(
                         d.status_label
                     )
                 };
-                ("blocked (quota only)".to_string(), "warning", tip)
+                ("blocked (subscriptions only)".to_string(), "warning", tip)
             } else {
                 (d.status_label.clone(), d.status_tone, d.status_label.clone())
             };

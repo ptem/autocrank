@@ -1491,14 +1491,34 @@ impl CookRunCtx<'_> {
             };
         }
 
-        let post_ref_eval = Workspace::load(self.wt_dir).ok().and_then(|w| {
-            let ev = evaluate_workspace(&w);
-            ev.card(step_thread, target_claim).cloned()
-        });
-        let still_missing_formal = post_ref_eval
-            .as_ref()
-            .is_some_and(|st| st.has_direct_missing_formal());
-        let still_failed_check = post_ref_eval.as_ref().is_some_and(|st| st.has_failed_check);
+        let post_ref_eval = match Workspace::load(self.wt_dir) {
+            Ok(w) => {
+                let ev = evaluate_workspace(&w);
+                ev.card(step_thread, target_claim).cloned()
+            }
+            Err(e) => {
+                let msg = format!(
+                    "post-referee workspace reload failed (failing closed instead of promoting PASS): {e:#}"
+                );
+                emit(self.log_tx, format!("[cook] {msg}"));
+                return RefereeStageOutcome::Break {
+                    final_phase: CookPhase::Stopped,
+                    summary: msg,
+                };
+            }
+        };
+        let Some(post_st) = post_ref_eval else {
+            let msg = format!(
+                "post-referee card `{step_thread}/{target_claim}` missing after workspace reload (failing closed)"
+            );
+            emit(self.log_tx, format!("[cook] {msg}"));
+            return RefereeStageOutcome::Break {
+                final_phase: CookPhase::Stopped,
+                summary: msg,
+            };
+        };
+        let still_missing_formal = post_st.has_direct_missing_formal();
+        let still_failed_check = post_st.has_failed_check;
         let (final_phase, summary) = if verdict == RefereeVerdict::Pass
             && !still_missing_formal
             && !still_failed_check

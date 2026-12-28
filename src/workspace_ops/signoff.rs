@@ -160,7 +160,14 @@ pub fn record_human_signoff(
     }
 
     let signed_by = resolve_git_user_name(&ws.root);
+    let doc_ref = td.claims.get(claim);
     ws.update_evidence_strict(thread, claim, |ev| {
+        if ev.locked_statement_hash.is_some()
+            && ev.locked_lean_signatures.is_empty()
+            && let Some(doc) = doc_ref
+        {
+            ev.locked_lean_signatures = crate::workspace::current_formal_lean_signatures(ev, doc);
+        }
         ev.human_signoff = Some(HumanSignoff {
             claim_hash: st.merkle_hash.clone(),
             note: trimmed_note.to_string(),

@@ -154,7 +154,7 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
                         let set = std::env::var(api_key_env).is_ok_and(|v| !v.trim().is_empty());
                         if set && !allow_api_billing {
                             println!(
-                                "  [warn]    {role} = `{name}` ({api_key_env} set, but blocked by Quota-only runner billing; pass --allow-api-billing or switch Settings -> Drivers & Sync -> Runner billing)"
+                                "  [warn]    {role} = `{name}` ({api_key_env} set, but blocked by Subscriptions-only API billing guard; pass --allow-api-billing or switch Settings -> Drivers & Sync -> API billing guard)"
                             );
                         } else if set {
                             println!("  [ok]      {role} = `{name}` ({api_key_env} set)");
@@ -177,7 +177,7 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
                             let set = std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty());
                             if set && !allow_api_billing {
                                 println!(
-                                    "  [warn]    {role} = `{name}` ({env_k} set, but blocked by Quota-only runner billing; pass --allow-api-billing or switch Settings -> Drivers & Sync -> Runner billing)"
+                                    "  [warn]    {role} = `{name}` ({env_k} set, but blocked by Subscriptions-only API billing guard; pass --allow-api-billing or switch Settings -> Drivers & Sync -> API billing guard)"
                                 );
                             } else if set {
                                 println!("  [ok]      {role} = `{name}` ({env_k} set)");

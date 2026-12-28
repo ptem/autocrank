@@ -689,7 +689,7 @@
             var rawSt = row.getAttribute("data-raw-status") || "";
             var rawTone = row.getAttribute("data-raw-tone") || "muted";
             var nextTone = isQuota ? "warning" : rawTone;
-            var nextLbl = isQuota ? "blocked (quota only)" : rawSt;
+            var nextLbl = isQuota ? "blocked (subscriptions only)" : rawSt;
             var nextTip = isQuota
               ? (rawSt === "ready"
                 ? "Blocked while API billing guard is set to Subscriptions only"

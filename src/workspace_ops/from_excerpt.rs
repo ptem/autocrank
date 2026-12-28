@@ -319,6 +319,16 @@ pub fn create_card_from_excerpt(
             "excerpt `{canonical_ae}` is flagged `suspect`; inspect its `## Notes` and confirm exact hypotheses before finalizing"
         ));
     }
+    if let Some(err_note) = ex_doc.frontmatter.erratum_note() {
+        let sup = ex_doc
+            .frontmatter
+            .superseded_by_card()
+            .map(|c| format!(" (superseded by `{c}`)"))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "excerpt `{canonical_ae}` has a recorded erratum{sup}: {err_note}"
+        ));
+    }
 
     let (sources, conventions) = collect_excerpt_prereqs_and_conventions(
         &ws,
@@ -382,6 +392,32 @@ pub fn create_card_from_excerpt(
     let mut notes_body = format!(
         "Auditing ingested excerpt `{canonical_ae}`{pages_note} (`library/excerpts/{source_id}/{ex_slug}.md`)."
     );
+    if let Some(err_note) = ex_doc.frontmatter.erratum_note() {
+        let sup = ex_doc
+            .frontmatter
+            .superseded_by_card()
+            .map(|c| format!(" (superseded by `{c}`)"))
+            .unwrap_or_default();
+        notes_body.push_str(&format!("\n\n### Excerpt erratum{sup}\n\n{err_note}"));
+    }
+    if let Some(sa) = ex_doc
+        .frontmatter
+        .standing_assumptions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        notes_body.push_str(&format!(
+            "\n\n### Excerpt standing assumptions\n\n{}",
+            demote_h2_outside_fences(sa)
+        ));
+    }
+    if !ex_doc.frontmatter.defaults.is_empty() {
+        notes_body.push_str("\n\n### Excerpt ambient defaults\n");
+        for (k, v) in &ex_doc.frontmatter.defaults {
+            notes_body.push_str(&format!("\n- `{k} = {v}`"));
+        }
+    }
     let raw_ex_notes = ex_doc.notes_section.trim();
     if !raw_ex_notes.is_empty() {
         let safe_ex_notes = demote_h2_outside_fences(raw_ex_notes);
