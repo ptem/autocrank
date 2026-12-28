@@ -394,6 +394,7 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
             proof_audit: Some(SubcheckStatus::Pass),
             check_audit: Some(SubcheckStatus::Fail),
             excerpt_coverage: Some(SubcheckStatus::Na),
+            unanchored_quote: false,
         },
     )
     .unwrap();
@@ -409,7 +410,7 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
     let ref_pass = root.join("ref_pass.sh");
     write_exec_script(
         &ref_pass,
-        "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Strengthened check looks solid.\\n'\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Strengthened check looks solid.\\n```\\n'\n",
     );
 
     // 2. A -> B -> A oscillation: step 1 changes proof to State B (gets GAP), step 2 reverts to State A -> must halt BEFORE 2nd referee call!
@@ -427,7 +428,7 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
     write_exec_script(
         &ref_gap,
         &format!(
-            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{rc}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: FAIL\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"State B proof by direct definition.\" still missing step.\\nSUMMARY: Gap.\\n'\n",
+            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{rc}\"\nprintf '```autocrank-verdict\\nVERDICT: GAP\\nPROOF_AUDIT: FAIL\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"State B proof by direct definition.\" still missing step.\\nSUMMARY: Gap.\\n```\\n'\n",
             rc = ref_counter.display()
         ),
     );
@@ -542,12 +543,12 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
     );
     write_exec_script(
         &ref_pass,
-        "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Primary clean.\\n'\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Primary clean.\\n```\\n'\n",
     );
     write_exec_script(
         &so_gap,
         &format!(
-            "#!/bin/sh\ncat > \"{}\"\necho 1 >> \"{}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: GAP\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"multiplying both sides by $n > 0$\" misses edge case.\\nSUMMARY: Second opinion caught gap.\\n'\n",
+            "#!/bin/sh\ncat > \"{}\"\necho 1 >> \"{}\"\nprintf '```autocrank-verdict\\nVERDICT: GAP\\nPROOF_AUDIT: GAP\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"multiplying both sides by $n > 0$\" misses edge case.\\nSUMMARY: Second opinion caught gap.\\n```\\n'\n",
             so_prompt_dump.display(),
             so_called.display()
         ),
@@ -555,7 +556,7 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
     write_exec_script(
         &so_pass,
         &format!(
-            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Second opinion confirmed.\\n'\n",
+            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Second opinion confirmed.\\n```\\n'\n",
             so_called.display()
         ),
     );
@@ -634,6 +635,7 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         }),
         ..Default::default()
     };
@@ -787,7 +789,7 @@ fn cook_halts_immediately_on_referee_abstain_without_retrying() {
     write_exec_script(
         &ref_bin,
         &format!(
-            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf 'VERDICT: ABSTAIN\\nPROOF_AUDIT: ABSTAIN\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: ABSTAIN\\nCRITICAL_ERRORS: none\\nGAPS: none\\nABSTAIN_REASON: Cited external excerpt omits required regularity hypothesis.\\nSUMMARY: Needs human inspection of source.\\n'\n",
+            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf '```autocrank-verdict\\nVERDICT: ABSTAIN\\nPROOF_AUDIT: ABSTAIN\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: ABSTAIN\\nCRITICAL_ERRORS: none\\nGAPS: none\\nABSTAIN_REASON: Cited external excerpt omits required regularity hypothesis.\\nSUMMARY: Needs human inspection of source.\\n```\\n'\n",
             ref_count.display()
         ),
     );
@@ -963,6 +965,7 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
             signed_by: None,
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         }),
         ..EvidenceFile::default()
     };
@@ -1390,7 +1393,7 @@ fn cook_for_walks_cross_thread_prereqs_and_rejects_dead_or_blocked_targets() {
     let ref_script = root.join("mock_ref.sh");
     write_exec_script(
         &ref_script,
-        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nverdict: PASS\\nnotes: Verified cleanly.\\n```\\n'\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nSUMMARY: Verified cleanly.\\n```\\n'\n",
     );
     let dev_script = root.join("mock_dev.sh");
     write_exec_script(&dev_script, "#!/bin/sh\ncat >/dev/null\nexit 0\n");
@@ -1943,12 +1946,12 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
     write_exec_script(&noop_dev, "#!/bin/sh\ncat >/dev/null\n");
     write_exec_script(
         &ref_pass,
-        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Complete.\n```\nEOF\n",
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Complete.\n```\nEOF\n",
     );
     write_exec_script(
         &ref_c1_pass_c2_gap,
         &format!(
-            "#!/bin/sh\nPROMPT=\"$(cat)\"\necho call >> \"{}\"\nif printf '%s' \"$PROMPT\" | grep -q 'Upper Claim'; then\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS:\n- none\nGAPS:\n- Needs extra step.\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Gap on upper claim.\n```\nEOF\nelse\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Base claim verified.\n```\nEOF\nfi\n",
+            "#!/bin/sh\nPROMPT=\"$(cat)\"\necho call >> \"{}\"\nif printf '%s' \"$PROMPT\" | grep -q 'Upper Claim'; then\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: GAP\nPROOF_AUDIT: FAIL\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS:\n- none\nGAPS:\n- Needs extra step.\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Gap on upper claim.\n```\nEOF\nelse\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Base claim verified.\n```\nEOF\nfi\n",
             ref_counter.display()
         ),
     );

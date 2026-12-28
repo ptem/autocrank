@@ -1490,21 +1490,22 @@ mod tests {
                 .any(|b| b.code == "slot_proof_failed")
         );
 
-        // EQUIVALENT + PASS -> quiet when clean.
+        // Conservative same-hash aggregation: EQUIVALENT/PASS on unchanged text keeps WEAKENED/GAP.
+        let mk_manual = |v: &'static str, s: &'static str| ManualSlotRecordInput {
+            verdict_override: Some(v),
+            raw_output: None,
+            summary: Some(s),
+            notes: None,
+            driver: "subagent",
+            model: None,
+            effort: None,
+        };
         record_slot_fidelity(
             &ws,
             &ws_eval,
             &insp_mod,
             stmt_slot,
-            &ManualSlotRecordInput {
-                verdict_override: Some("EQUIVALENT"),
-                raw_output: None,
-                summary: Some("Equivalent."),
-                notes: None,
-                driver: "subagent",
-                model: None,
-                effort: None,
-            },
+            &mk_manual("EQUIVALENT", "Equivalent."),
         )
         .unwrap();
         record_slot_proof_audit(
@@ -1512,23 +1513,80 @@ mod tests {
             &ws_eval,
             &insp_mod,
             proof_slot,
-            &ManualSlotRecordInput {
-                verdict_override: Some("PASS"),
-                raw_output: None,
-                summary: Some("Sound."),
-                notes: None,
-                driver: "subagent",
-                model: None,
-                effort: None,
-            },
+            &mk_manual("PASS", "Sound."),
         )
         .unwrap();
-        let pre_ok = run_manuscript_prechecks_with_slot_evals(
+        let pre_still = run_manuscript_prechecks_with_slot_evals(
             &insp_mod.source_raw,
             &insp_mod.manifest.rel_source_path("paper-one"),
             Some(&ws),
             None,
             Some(&insp_mod),
+            None,
+        );
+        assert!(
+            pre_still
+                .blockers
+                .iter()
+                .any(|b| b.code == "slot_statement_drift")
+                && pre_still
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "slot_proof_failed")
+        );
+
+        // After revising the slot text (changing hashes), EQUIVALENT + PASS clears the blockers.
+        update_slot_block_in_file(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            SlotEditRequest {
+                slot_id: stmt_slot,
+                statement: Some("We have $\\lambda(G) \\ge 0$ for every finite $G$."),
+                proof: None,
+                raw_body: None,
+                expected_source_sha256: None,
+                advance_local_baseline: false,
+            },
+        )
+        .unwrap();
+        update_slot_block_in_file(
+            &ws,
+            &ws_eval,
+            "paper-one",
+            SlotEditRequest {
+                slot_id: proof_slot,
+                statement: None,
+                proof: Some("Follows directly from the character bound and helper lemma."),
+                raw_body: None,
+                expected_source_sha256: None,
+                advance_local_baseline: false,
+            },
+        )
+        .unwrap();
+        let insp_fixed = inspect_manuscript(&ws, &ws_eval, "paper-one").unwrap();
+        record_slot_fidelity(
+            &ws,
+            &ws_eval,
+            &insp_fixed,
+            stmt_slot,
+            &mk_manual("EQUIVALENT", "Equivalent after fix."),
+        )
+        .unwrap();
+        record_slot_proof_audit(
+            &ws,
+            &ws_eval,
+            &insp_fixed,
+            proof_slot,
+            &mk_manual("PASS", "Sound after fix."),
+        )
+        .unwrap();
+        let pre_ok = run_manuscript_prechecks_with_slot_evals(
+            &insp_fixed.source_raw,
+            &insp_fixed.manifest.rel_source_path("paper-one"),
+            Some(&ws),
+            None,
+            Some(&insp_fixed),
             None,
         );
         assert!(

@@ -110,5 +110,6 @@ pub use seam_audit::{
 };
 pub use seam_audit::{
     ManuscriptPrecheckFinding, ManuscriptPrecheckReport, VerifyManuscriptOptions,
-    load_manuscript_receipt, manuscript_char_budget_for_workspace, verify_manuscript_with_options,
+    load_manuscript_receipt, load_manuscript_receipt_strict, manuscript_char_budget_for_workspace,
+    validate_workspace_manuscripts, verify_manuscript_with_options,
 };

@@ -224,43 +224,8 @@ pub fn restamp_legacy_receipts(
                 continue;
             }
             let canon = &post_st.merkle_hash;
-            let matches_old = |h: &str| old_legacies.contains(&h);
             let did_update = ws.update_evidence_strict_if_changed(t_slug, c_id, |next_ev| {
-                let mut changed = false;
-                for rec in next_ev.checks.values_mut() {
-                    if matches_old(&rec.claim_hash) {
-                        rec.claim_hash = canon.clone();
-                        changed = true;
-                    }
-                }
-                let old_ref_fh = next_ev.referee.as_ref().map(|r| r.finding_hash());
-                if let Some(ref mut r) = next_ev.referee
-                    && matches_old(&r.claim_hash)
-                {
-                    r.claim_hash = canon.clone();
-                    changed = true;
-                }
-                for p in &mut next_ev.referee_passes {
-                    if matches_old(&p.claim_hash) {
-                        p.claim_hash = canon.clone();
-                        changed = true;
-                    }
-                }
-                let new_ref_fh = next_ev.referee.as_ref().map(|r| r.finding_hash());
-                if let Some(ref mut h) = next_ev.human_signoff {
-                    if matches_old(&h.claim_hash) {
-                        h.claim_hash = canon.clone();
-                        changed = true;
-                    }
-                    if &h.claim_hash == canon
-                        && let (Some(old_fh), Some(new_fh)) = (&old_ref_fh, &new_ref_fh)
-                        && old_fh != new_fh
-                        && h.waived_referee_gap_hash.as_deref() == Some(old_fh.as_str())
-                    {
-                        h.waived_referee_gap_hash = Some(new_fh.clone());
-                        changed = true;
-                    }
-                }
+                let changed = remap_evidence_legacy_hashes(next_ev, canon, &old_legacies);
                 Ok((changed, changed))
             })?;
             if did_update {
@@ -269,4 +234,59 @@ pub fn restamp_legacy_receipts(
         }
     }
     Ok(updated_cards)
+}
+
+fn remap_evidence_legacy_hashes(
+    next_ev: &mut EvidenceFile,
+    canon: &str,
+    old_legacies: &[&str],
+) -> bool {
+    let matches_old = |h: &str| old_legacies.contains(&h);
+    let mut changed = false;
+    for rec in next_ev.checks.values_mut() {
+        if matches_old(&rec.claim_hash) {
+            rec.claim_hash = canon.to_string();
+            changed = true;
+        }
+    }
+    let mut gap_remap: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut restamp_referee = |r: &mut crate::model::RefereeRecord| {
+        if matches_old(&r.claim_hash) {
+            let old_fh = r.finding_hash();
+            r.claim_hash = canon.to_string();
+            let new_fh = r.finding_hash();
+            if old_fh != new_fh {
+                gap_remap.insert(old_fh, new_fh);
+            }
+            changed = true;
+        }
+    };
+    if let Some(ref mut r) = next_ev.referee {
+        restamp_referee(r);
+    }
+    for p in &mut next_ev.referee_passes {
+        restamp_referee(p);
+    }
+    if let Some(ref mut h) = next_ev.human_signoff {
+        if matches_old(&h.claim_hash) {
+            h.claim_hash = canon.to_string();
+            changed = true;
+        }
+        if h.claim_hash == canon && !gap_remap.is_empty() {
+            if let Some(ref mut wh) = h.waived_referee_gap_hash
+                && let Some(new_fh) = gap_remap.get(wh.as_str())
+            {
+                *wh = new_fh.clone();
+                changed = true;
+            }
+            for wh in &mut h.waived_referee_gap_hashes {
+                if let Some(new_fh) = gap_remap.get(wh.as_str()) {
+                    *wh = new_fh.clone();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }

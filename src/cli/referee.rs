@@ -5,9 +5,9 @@ use crate::model::RefereeVerdict;
 use crate::prechecks::run_referee_prechecks;
 use crate::referee::{
     FidelityExecOptions, FidelityExecResult, FidelityTarget, ManualRefereeSubchecks,
-    RefereeExecOptions, RefereeExecResult, RefereePrep, execute_fidelity_pass,
-    execute_prepared_referee_pass, parse_referee_output_detailed, prepare_fidelity_pass,
-    prepare_referee_pass, record_manual_referee_pass_with_subchecks,
+    RefereeExecOptions, RefereeExecResult, RefereePrep, check_manual_referee_unanchored,
+    execute_fidelity_pass, execute_prepared_referee_pass, parse_referee_output_strict,
+    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass_with_subchecks,
 };
 use crate::workspace::Workspace;
 use anyhow::{Result, anyhow, bail};
@@ -160,30 +160,39 @@ pub(crate) async fn run_referee_command(
                     buf
                 }
             };
-            let (v, parsed_notes, proof_audit, check_audit, excerpt_coverage) = match verdict {
-                Some(vs) => {
-                    let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
-                        anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL | ABSTAIN)")
-                    })?;
-                    let trimmed = raw_notes.trim().to_string();
-                    if parsed_v == RefereeVerdict::Abstain && trimmed.is_empty() {
-                        bail!(
-                            "`--verdict ABSTAIN` requires a concrete non-empty reason in `--notes` or stdin"
-                        );
+            let (v, parsed_notes, proof_audit, check_audit, excerpt_coverage, unanchored_quote) =
+                match verdict {
+                    Some(vs) => {
+                        let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
+                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL | ABSTAIN)")
+                        })?;
+                        crate::referee::validate_manual_referee_input(
+                            &ws, &thread, &claim, parsed_v, &reviewer,
+                        )?;
+                        if parsed_v == RefereeVerdict::Pass {
+                            crate::cli::require_human_tty("referee record --verdict PASS")?;
+                        }
+                        let trimmed = raw_notes.trim().to_string();
+                        if parsed_v == RefereeVerdict::Abstain && trimmed.is_empty() {
+                            bail!(
+                                "`--verdict ABSTAIN` requires a concrete non-empty reason in `--notes` or stdin"
+                            );
+                        }
+                        (parsed_v, trimmed, None, None, None, false)
                     }
-                    (parsed_v, trimmed, None, None, None)
-                }
-                None => {
-                    let p = parse_referee_output_detailed(&raw_notes)?;
-                    (
-                        p.verdict,
-                        p.notes,
-                        p.proof_audit,
-                        p.check_audit,
-                        p.excerpt_coverage,
-                    )
-                }
-            };
+                    None => {
+                        let p = parse_referee_output_strict(&raw_notes)?;
+                        let unanchored = check_manual_referee_unanchored(&ws, &thread, &claim, &p);
+                        (
+                            p.verdict,
+                            p.notes,
+                            p.proof_audit,
+                            p.check_audit,
+                            p.excerpt_coverage,
+                            unanchored,
+                        )
+                    }
+                };
             let rec = record_manual_referee_pass_with_subchecks(
                 &ws,
                 &thread,
@@ -195,6 +204,7 @@ pub(crate) async fn run_referee_command(
                     proof_audit,
                     check_audit,
                     excerpt_coverage,
+                    unanchored_quote,
                 },
             )?;
             let pass_note = if rec.pass_count > 1 {

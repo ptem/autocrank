@@ -2384,6 +2384,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             human_signoff: Some(HumanSignoff {
                 claim_hash: hash_abst,
@@ -2392,6 +2393,7 @@ mod tests {
                 signed_by: None,
                 had_override_warnings: vec![],
                 waived_referee_gap_hash: None,
+                waived_referee_gap_hashes: Vec::new(),
             }),
             ..Default::default()
         };
@@ -2610,6 +2612,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h_v2,
@@ -2618,6 +2621,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -2660,6 +2664,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h_cm,
@@ -2668,6 +2673,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },

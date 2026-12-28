@@ -20,8 +20,8 @@ use crate::manuscript::{
     ManuscriptVerdict, SeedTarget, VerifyManuscriptOptions, WORKSPACE_MANUSCRIPT_NAMESPACE,
     compile_manuscript_pdf_with_sandbox, create_manuscript_with_options, evaluate_all_slot_audits,
     export_manuscript_bib, export_manuscript_to_gerby_with_backing, inspect_manuscript,
-    list_manuscripts, load_manuscript_receipt, load_manuscript_slot_receipts, load_paper_manifest,
-    run_manuscript_prechecks_with_slot_evals, sync_manuscript_files,
+    list_manuscripts, load_manuscript_receipt_strict, load_manuscript_slot_receipts,
+    load_paper_manifest, run_manuscript_prechecks_with_slot_evals, sync_manuscript_files,
     verify_manuscript_with_options,
 };
 use crate::merkle::{evaluate_workspace, sha256_file};
@@ -590,7 +590,7 @@ pub(crate) async fn run_manuscript_command(
             let ws = Workspace::load(&root)?;
             let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
             let cur_hash = sha256_file(&res.abs_path);
-            match load_manuscript_receipt(&root, &res.namespace, &res.rel_path) {
+            match load_manuscript_receipt_strict(&root, &res.namespace, &res.rel_path)? {
                 None => {
                     println!(
                         "No manuscript verification receipt recorded for `{}`.",

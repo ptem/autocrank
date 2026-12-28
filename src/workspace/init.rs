@@ -224,7 +224,10 @@ pub fn init_workspace(
 }
 
 pub fn is_reserved_thread_slug(slug: &str) -> bool {
-    matches!(slug, "_excerpts" | "_manuscripts" | "_workspace" | "_slots")
+    matches!(
+        slug,
+        "_excerpts" | "_manuscripts" | "_workspace" | "_slots" | "_spools"
+    )
 }
 
 /// Initialize an `autocrank` math research repository with full CLI ergonomics

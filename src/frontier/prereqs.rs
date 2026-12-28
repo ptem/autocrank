@@ -103,6 +103,9 @@ pub fn compute_open_upstream_previews(
         for (c_id, doc) in &td.claims {
             intern(CardKey::new(t_slug, c_id), &mut keys, &mut key_to_idx);
             for raw in &doc.frontmatter.deps {
+                if crate::identifiers::parse_spool_ref(raw).is_some() {
+                    continue;
+                }
                 let (dt, dc) = parse_card_ref(t_slug, raw);
                 intern(CardKey::new(dt, dc), &mut keys, &mut key_to_idx);
             }
@@ -126,6 +129,12 @@ pub fn compute_open_upstream_previews(
                     is_open_seed[i] = true;
                 }
                 for raw in &doc.frontmatter.deps {
+                    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                        if !super::is_spool_dep_ready(ws, mount, item_id) {
+                            is_open_seed[i] = true;
+                        }
+                        continue;
+                    }
                     let (dt, dc) = parse_card_ref(&k.thread, raw);
                     let dk = CardKey::new(dt, dc);
                     if let Some(&u) = key_to_idx.get(&dk)

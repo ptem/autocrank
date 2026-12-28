@@ -248,21 +248,213 @@ pub fn load_manuscript_receipt(
     thread_slug: &str,
     rel_path: &str,
 ) -> Option<ManuscriptVerifyReceipt> {
+    load_manuscript_receipt_strict(root, thread_slug, rel_path)
+        .ok()
+        .flatten()
+}
+
+/// Strictly load `.evidence/_manuscripts/...` (or legacy) receipt, returning `Err` if a receipt
+/// file exists on disk and is corrupt, unreadable, oversized, or a symlink.
+pub fn load_manuscript_receipt_strict(
+    root: &Path,
+    thread_slug: &str,
+    rel_path: &str,
+) -> Result<Option<ManuscriptVerifyReceipt>> {
+    const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
     let p = manuscript_receipt_path(root, thread_slug, rel_path);
-    if let Ok(txt) = fs::read_to_string(&p)
-        && let Ok(rec) = serde_json::from_str::<ManuscriptVerifyReceipt>(&txt)
-    {
-        return Some(rec);
+    if fs::symlink_metadata(&p).is_ok() {
+        let raw = crate::fsutil::read_regular_file_bounded(&p, MAX_RECEIPT_BYTES)
+            .with_context(|| format!("read manuscript receipt {}", p.display()))?;
+        let rec = serde_json::from_slice::<ManuscriptVerifyReceipt>(&raw)
+            .with_context(|| format!("parse corrupt manuscript receipt {}", p.display()))?;
+        return Ok(Some(rec));
     }
     if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
-        return None;
+        return Ok(None);
     }
     let legacy = legacy_manuscript_receipt_path(root, thread_slug, rel_path);
-    let txt = fs::read_to_string(legacy).ok()?;
-    let rec: ManuscriptVerifyReceipt = serde_json::from_str(&txt).ok()?;
+    if fs::symlink_metadata(&legacy).is_err() {
+        return Ok(None);
+    }
+    let raw = crate::fsutil::read_regular_file_bounded(&legacy, MAX_RECEIPT_BYTES)
+        .with_context(|| format!("read legacy manuscript receipt {}", legacy.display()))?;
+    let rec = serde_json::from_slice::<ManuscriptVerifyReceipt>(&raw).with_context(|| {
+        format!(
+            "parse corrupt legacy manuscript receipt {}",
+            legacy.display()
+        )
+    })?;
     let norm_want = rel_path.trim_start_matches("./");
     let norm_have = rec.rel_path.trim_start_matches("./");
-    (norm_have == norm_want).then_some(rec)
+    Ok((norm_have == norm_want).then_some(rec))
+}
+
+/// Strictly validate all workspace manuscript manifests (`manuscripts/*/paper.toml`, `stash.toml`)
+/// and all CLI-owned manuscript audit receipts under `.evidence/_manuscripts/**/*.json`.
+/// Returns a deterministic sorted list of error messages (empty when all manifests and receipts are valid).
+pub fn validate_workspace_manuscripts(root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    validate_manuscript_manifests(root, &mut errors);
+    validate_manuscript_receipts(root, &mut errors);
+    errors.sort();
+    errors
+}
+
+fn validate_manuscript_manifests(root: &Path, errors: &mut Vec<String>) {
+    let ms_base = root.join("manuscripts");
+    let Ok(md) = fs::symlink_metadata(&ms_base) else {
+        return;
+    };
+    if md.file_type().is_symlink() {
+        errors.push("manuscripts: symlinked directory is not allowed".into());
+        return;
+    }
+    if !md.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&ms_base) else {
+        return;
+    };
+    let mut slugs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if ft.is_symlink() {
+            errors.push(format!(
+                "manuscripts/{name}: symlinked manuscript entry is not allowed"
+            ));
+            continue;
+        }
+        if ft.is_dir() && crate::manuscript::validate_manuscript_slug(&name).is_ok() {
+            slugs.push(name);
+        }
+    }
+    slugs.sort();
+    for slug in slugs {
+        let dir = ms_base.join(&slug);
+        if fs::symlink_metadata(dir.join("paper.toml")).is_ok()
+            && let Err(e) = crate::manuscript::load_paper_manifest(root, &slug)
+        {
+            errors.push(format!("manuscripts/{slug}/paper.toml: {e:#}"));
+        }
+        if fs::symlink_metadata(dir.join("stash.toml")).is_ok()
+            && let Err(e) = crate::manuscript::load_prose_stash(root, &slug)
+        {
+            errors.push(format!("manuscripts/{slug}/stash.toml: {e:#}"));
+        }
+    }
+}
+
+fn validate_manuscript_receipt_file(
+    rel: &str,
+    path: &Path,
+    is_slot_receipt: bool,
+    errors: &mut Vec<String>,
+) {
+    const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
+    let raw = match crate::fsutil::read_regular_file_bounded(path, MAX_RECEIPT_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(format!("{rel}: {e:#}"));
+            return;
+        }
+    };
+    if is_slot_receipt {
+        if let Err(e) =
+            serde_json::from_slice::<crate::manuscript::ManuscriptSlotReceiptsFile>(&raw)
+        {
+            errors.push(format!("{rel}: corrupt manuscript slot receipt JSON ({e})"));
+        }
+    } else if let Err(e) = serde_json::from_slice::<ManuscriptVerifyReceipt>(&raw) {
+        errors.push(format!(
+            "{rel}: corrupt manuscript verify receipt JSON ({e})"
+        ));
+    }
+}
+
+fn validate_manuscript_receipts(root: &Path, errors: &mut Vec<String>) {
+    let ev_ms_root = root.join(".evidence").join("_manuscripts");
+    let Ok(md) = fs::symlink_metadata(&ev_ms_root) else {
+        return;
+    };
+    if md.file_type().is_symlink() {
+        errors.push(".evidence/_manuscripts: symlinked directory is not allowed".into());
+        return;
+    }
+    if !md.is_dir() {
+        return;
+    }
+    let Ok(ns_entries) = fs::read_dir(&ev_ms_root) else {
+        return;
+    };
+    let mut ns_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in ns_entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            errors.push(format!(
+                ".evidence/_manuscripts/{name}: symlinked receipt entry is not allowed"
+            ));
+            continue;
+        }
+        if ft.is_dir() {
+            ns_dirs.push((name, entry.path()));
+        } else if !ft.is_dir()
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            validate_manuscript_receipt_file(
+                &format!(".evidence/_manuscripts/{name}"),
+                &entry.path(),
+                false,
+                errors,
+            );
+        }
+    }
+    ns_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (ns, ns_path) in ns_dirs {
+        let Ok(files) = fs::read_dir(&ns_path) else {
+            continue;
+        };
+        let mut fnames: Vec<(String, PathBuf)> = Vec::new();
+        for f in files.flatten() {
+            let fname = f.file_name().to_string_lossy().to_string();
+            let Ok(ft) = f.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                errors.push(format!(
+                    ".evidence/_manuscripts/{ns}/{fname}: symlinked receipt is not allowed"
+                ));
+                continue;
+            }
+            if !ft.is_dir()
+                && f.path()
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                fnames.push((fname, f.path()));
+            }
+        }
+        fnames.sort_by(|a, b| a.0.cmp(&b.0));
+        for (fname, fpath) in fnames {
+            validate_manuscript_receipt_file(
+                &format!(".evidence/_manuscripts/{ns}/{fname}"),
+                &fpath,
+                ns == "_slots",
+                errors,
+            );
+        }
+    }
 }
 
 pub fn save_manuscript_receipt(

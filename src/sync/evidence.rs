@@ -112,6 +112,39 @@ pub(super) struct CardEvRename {
     pub(super) old_ev: String,
     pub(super) new_ev: String,
     pub(super) ours_renamed: bool,
+    /// `true` when the renaming side also created a fresh unrelated card/receipt at `old_ev`.
+    pub(super) old_ev_reused: bool,
+}
+
+fn extract_evidence_identity_hashes(ev: &EvidenceFile) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut push = |s: &str| {
+        if !s.is_empty() {
+            ids.insert(s.to_string());
+        }
+    };
+    if let Some(ref r) = ev.referee {
+        push(&r.claim_hash);
+    }
+    for p in &ev.referee_passes {
+        push(&p.claim_hash);
+    }
+    for h in &ev.referee_history {
+        push(&h.claim_hash);
+    }
+    for c in ev.checks.values() {
+        push(&c.claim_hash);
+    }
+    if let Some(ref hs) = ev.human_signoff {
+        push(&hs.claim_hash);
+    }
+    if let Some(ref ls) = ev.locked_statement_hash {
+        push(ls);
+    }
+    if let Some(ref li) = ev.locked_interface_hash {
+        push(li);
+    }
+    ids
 }
 
 fn card_ev_path_from_card_rel(card_rel: &str) -> Option<String> {
@@ -176,7 +209,7 @@ pub(super) async fn detect_card_ev_renames(
             continue;
         }
         let mut side_from_cards: BTreeMap<String, String> = BTreeMap::new();
-        let mut side_from_ev_r100: Vec<(String, String)> = Vec::new();
+        let mut side_from_ev_r100: BTreeMap<String, String> = BTreeMap::new();
         let mut toks = out.stdout.split('\0').filter(|s| !s.is_empty());
         while let Some(status) = toks.next() {
             if !status.starts_with('R') {
@@ -197,23 +230,32 @@ pub(super) async fn detect_card_ev_renames(
                 && is_card_ev_rel(new_p)
                 && old_p != new_p
             {
-                side_from_ev_r100.push((old_p.to_string(), new_p.to_string()));
+                side_from_ev_r100.insert(old_p.to_string(), new_p.to_string());
             }
         }
-        for (old_ev, new_ev) in &side_from_cards {
+        let mut matched_old: BTreeSet<String> = BTreeSet::new();
+        let mut matched_new: BTreeSet<String> = BTreeSet::new();
+        // Priority 1: exact `R100` receipt moves beat fuzzy `R<100` card markdown similarity
+        // (preventing boilerplate overlap during chained moves from swapping card receipts).
+        for (old_ev, new_ev) in side_from_ev_r100 {
+            matched_old.insert(old_ev.clone());
+            matched_new.insert(new_ev.clone());
             by_old
                 .entry(old_ev.clone())
                 .or_default()
                 .push(CardEvRename {
-                    old_ev: old_ev.clone(),
-                    new_ev: new_ev.clone(),
+                    old_ev,
+                    new_ev,
                     ours_renamed,
+                    old_ev_reused: false,
                 });
         }
-        // Fall back to exact `R100` receipt moves when card markdown files shared too much
-        // boilerplate for Git to flag a rewrite on `threads/*/cards/*.md` (chained moves/swaps).
-        for (old_ev, new_ev) in side_from_ev_r100 {
-            if !side_from_cards.contains_key(&old_ev) {
+        // Priority 2: card markdown renames whose source and destination do not collide with
+        // an exact `R100` receipt move.
+        for (old_ev, new_ev) in side_from_cards {
+            if !matched_old.contains(&old_ev) && !matched_new.contains(&new_ev) {
+                matched_old.insert(old_ev.clone());
+                matched_new.insert(new_ev.clone());
                 by_old
                     .entry(old_ev.clone())
                     .or_default()
@@ -221,11 +263,153 @@ pub(super) async fn detect_card_ev_renames(
                         old_ev,
                         new_ev,
                         ours_renamed,
+                        old_ev_reused: false,
+                    });
+            }
+        }
+
+        // Priority 3: receipt-identity fallback for move + slug reuse, where Git reports
+        // `M` on `old_ev` (new card reusing the old slug) + `A` on `new_ev` (moved card).
+        for (old_ev, new_ev, old_ev_reused) in detect_reused_slug_renames_for_side(
+            root,
+            mb,
+            side_ref,
+            &range,
+            &matched_old,
+            &matched_new,
+        )
+        .await
+        {
+            if !matched_old.contains(&old_ev) && !matched_new.contains(&new_ev) {
+                matched_old.insert(old_ev.clone());
+                matched_new.insert(new_ev.clone());
+                by_old
+                    .entry(old_ev.clone())
+                    .or_default()
+                    .push(CardEvRename {
+                        old_ev,
+                        new_ev,
+                        ours_renamed,
+                        old_ev_reused,
                     });
             }
         }
     }
     by_old
+}
+
+async fn detect_reused_slug_renames_for_side(
+    root: &Path,
+    mb: &str,
+    side_ref: &str,
+    range: &str,
+    matched_old: &BTreeSet<String>,
+    matched_new: &BTreeSet<String>,
+) -> Vec<(String, String, bool)> {
+    let Ok(ev_diff) = run_git_raw(
+        root,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            range,
+            "--",
+            ".evidence/",
+        ],
+        None,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !ev_diff.success() {
+        return Vec::new();
+    }
+    let mut cand_old: Vec<(String, bool)> = Vec::new();
+    let mut cand_new: Vec<String> = Vec::new();
+    let mut ev_toks = ev_diff.stdout.split('\0').filter(|s| !s.is_empty());
+    while let Some(st) = ev_toks.next() {
+        let Some(p) = ev_toks.next() else {
+            break;
+        };
+        if !is_card_ev_rel(p) {
+            continue;
+        }
+        if (st == "M" || st == "D") && !matched_old.contains(p) {
+            cand_old.push((p.to_string(), st == "M"));
+        } else if st == "A" && !matched_new.contains(p) {
+            cand_new.push(p.to_string());
+        }
+    }
+    if cand_old.is_empty() || cand_new.is_empty() {
+        return Vec::new();
+    }
+    let root_buf = root.to_path_buf();
+    let mb_str = mb.to_string();
+    let side_str = side_ref.to_string();
+    tokio::task::spawn_blocking(move || {
+        match_evidence_renames_by_identity(&root_buf, &mb_str, &side_str, &cand_old, &cand_new)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn match_evidence_renames_by_identity(
+    root: &Path,
+    mb: &str,
+    side_ref: &str,
+    cand_old: &[(String, bool)],
+    cand_new: &[String],
+) -> Vec<(String, String, bool)> {
+    let mut reader = crate::git::GitBatchReader::new(root);
+    let mut new_ids: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for np in cand_new {
+        if let Some(txt) = reader.read_repo_blob_utf8(side_ref, np)
+            && let Ok(ev) = serde_json::from_str::<EvidenceFile>(&txt)
+        {
+            let ids = extract_evidence_identity_hashes(&ev);
+            if !ids.is_empty() {
+                new_ids.push((np.clone(), ids));
+            }
+        }
+    }
+    let mut proposals: Vec<(String, String, bool)> = Vec::new();
+    for (op, side_still_has_old) in cand_old {
+        let Some(base_txt) = reader.read_repo_blob_utf8(mb, op) else {
+            continue;
+        };
+        let Ok(base_ev) = serde_json::from_str::<EvidenceFile>(&base_txt) else {
+            continue;
+        };
+        let base_ids = extract_evidence_identity_hashes(&base_ev);
+        if base_ids.is_empty() {
+            continue;
+        }
+        if *side_still_has_old
+            && let Some(side_old_txt) = reader.read_repo_blob_utf8(side_ref, op)
+            && let Ok(side_old_ev) = serde_json::from_str::<EvidenceFile>(&side_old_txt)
+            && !extract_evidence_identity_hashes(&side_old_ev).is_disjoint(&base_ids)
+        {
+            continue;
+        }
+        let hits: Vec<&str> = new_ids
+            .iter()
+            .filter(|(_, nids)| !nids.is_disjoint(&base_ids))
+            .map(|(np, _)| np.as_str())
+            .collect();
+        if hits.len() == 1 {
+            proposals.push((op.clone(), hits[0].to_string(), *side_still_has_old));
+        }
+    }
+    let mut dst_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, np, _) in &proposals {
+        *dst_counts.entry(np.clone()).or_insert(0) += 1;
+    }
+    proposals
+        .into_iter()
+        .filter(|(_, np, _)| dst_counts.get(np.as_str()).copied() == Some(1))
+        .collect()
 }
 
 async fn read_merge_base_blob_oids(
@@ -271,7 +455,17 @@ async fn read_merge_base_blob_oids(
 enum EvidenceReadSpec {
     StageOids(UnmergedStageOids),
     CardRename(CardEvRename),
-    BothRenamed { old_ev: String, new_ev: String },
+    BothRenamed {
+        old_ev: String,
+        new_ev: String,
+    },
+    /// Old path reused by a brand-new card on the renaming side while the moved card's receipt
+    /// is merged at `new_ev`: keep the reusing side's receipt iff the peer only touched the moved
+    /// card's receipt; conflict if both sides created unrelated receipts at `path`.
+    KeepReusedOld {
+        ours_reused: bool,
+        path: String,
+    },
     Path(String),
 }
 
@@ -312,6 +506,7 @@ fn plan_evidence_work(
         .collect();
     let mut skip_paths: BTreeSet<String> = BTreeSet::new();
     let mut paired_new: BTreeMap<String, (EvidenceReadSpec, Option<String>)> = BTreeMap::new();
+    let mut reused_old_work: Vec<PlannedEvidenceItem> = Vec::new();
 
     for (path, kind) in deferred_evidence {
         if *kind != StructuredFileKind::CardEvidenceJson {
@@ -341,8 +536,11 @@ fn plan_evidence_work(
         if resolved_evidence.contains(&rename.new_ev) {
             continue;
         }
-        // Never remove `path` if another moved card is landing on `path` (chained move or swap).
-        let rm_old_on_clean = (!all_new_evs.contains(path.as_str())).then(|| path.clone());
+        // Never remove `path` if another moved card is landing on `path` (chained move/swap)
+        // or if the renaming side reused `path` for a brand-new card.
+        let any_reused = cands.iter().any(|c| c.old_ev_reused);
+        let rm_old_on_clean =
+            (!all_new_evs.contains(path.as_str()) && !any_reused).then(|| path.clone());
         let both_renamed =
             cands.iter().any(|c| c.ours_renamed) && cands.iter().any(|c| !c.ours_renamed);
         if both_renamed {
@@ -356,7 +554,33 @@ fn plan_evidence_work(
                     rm_old_on_clean,
                 ),
             );
+            if any_reused {
+                // Both sides moved `path -> new_ev`, and at least one side reused `path` for a
+                // fresh card: fall through to a normal 3-way merge on `path` (no old receipt
+                // contamination since both sides have their own `path` or deleted it).
+                reused_old_work.push(PlannedEvidenceItem {
+                    path: path.clone(),
+                    kind: StructuredFileKind::CardEvidenceJson,
+                    spec: stage_oids
+                        .get(path)
+                        .cloned()
+                        .map(EvidenceReadSpec::StageOids)
+                        .unwrap_or_else(|| EvidenceReadSpec::Path(path.clone())),
+                    rm_old_on_clean: None,
+                });
+            }
             continue;
+        }
+        if rename.old_ev_reused {
+            reused_old_work.push(PlannedEvidenceItem {
+                path: path.clone(),
+                kind: StructuredFileKind::CardEvidenceJson,
+                spec: EvidenceReadSpec::KeepReusedOld {
+                    ours_reused: rename.ours_renamed,
+                    path: path.clone(),
+                },
+                rm_old_on_clean: None,
+            });
         }
         let cross_side_incoming = if rename.ours_renamed {
             theirs_new_evs.contains(path.as_str())
@@ -457,7 +681,97 @@ fn plan_evidence_work(
             });
         }
     }
+    for item in reused_old_work {
+        if !resolved_evidence.contains(&item.path) && seen_paths.insert(item.path.clone()) {
+            work.push(item);
+        }
+    }
     work
+}
+
+fn merge_reused_old_evidence(
+    path: &str,
+    base: Option<&EvidenceFile>,
+    ours: Option<&EvidenceFile>,
+    theirs: Option<&EvidenceFile>,
+    ours_reused: bool,
+) -> MergeOutcome<EvidenceFile> {
+    let (reusing, peer) = if ours_reused {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let base_ids = base
+        .map(extract_evidence_identity_hashes)
+        .unwrap_or_default();
+    let peer_matches_moved = peer.is_none()
+        || (!base_ids.is_empty()
+            && peer.is_some_and(|pe| !extract_evidence_identity_hashes(pe).is_disjoint(&base_ids)));
+    match (reusing, peer_matches_moved) {
+        (Some(reused_ev), true) => MergeOutcome::Clean(reused_ev.clone()),
+        (None, true) => MergeOutcome::Deleted,
+        _ => MergeOutcome::Conflict {
+            reasons: vec![format!(
+                "reused slug receipt `{path}` conflicts with an unrelated receipt on the opposite branch"
+            )],
+        },
+    }
+}
+
+type PlannedEvidenceRow = (String, StructuredFileKind, Option<String>, Option<bool>);
+type EvidenceBlobTriple = (Option<String>, Option<String>, Option<String>);
+
+fn read_planned_evidence_blobs(
+    root: &Path,
+    mb_opt: Option<&str>,
+    target_ref: &str,
+    work: Vec<PlannedEvidenceItem>,
+) -> (Vec<PlannedEvidenceRow>, Vec<EvidenceBlobTriple>) {
+    let mut reader = crate::git::GitBatchReader::new(root);
+    let mut items = Vec::with_capacity(work.len());
+    let mut blobs = Vec::with_capacity(work.len());
+    for w in work {
+        let keep_reused_ours = match &w.spec {
+            EvidenceReadSpec::KeepReusedOld { ours_reused, .. } => Some(*ours_reused),
+            _ => None,
+        };
+        let triple = match w.spec {
+            EvidenceReadSpec::StageOids((s1, s2, s3)) => (
+                s1.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
+                s2.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
+                s3.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
+            ),
+            EvidenceReadSpec::CardRename(ren) => {
+                let b = mb_opt.and_then(|mb| reader.read_repo_blob_utf8(mb, &ren.old_ev));
+                let (o, t) = if ren.ours_renamed {
+                    (
+                        reader.read_repo_blob_utf8("HEAD", &ren.new_ev),
+                        reader.read_repo_blob_utf8(target_ref, &ren.old_ev),
+                    )
+                } else {
+                    (
+                        reader.read_repo_blob_utf8("HEAD", &ren.old_ev),
+                        reader.read_repo_blob_utf8(target_ref, &ren.new_ev),
+                    )
+                };
+                (b, o, t)
+            }
+            EvidenceReadSpec::BothRenamed { old_ev, new_ev } => (
+                mb_opt.and_then(|mb| reader.read_repo_blob_utf8(mb, &old_ev)),
+                reader.read_repo_blob_utf8("HEAD", &new_ev),
+                reader.read_repo_blob_utf8(target_ref, &new_ev),
+            ),
+            EvidenceReadSpec::KeepReusedOld { path: p, .. } | EvidenceReadSpec::Path(p) => {
+                let b = mb_opt.and_then(|mb| reader.read_repo_blob_utf8(mb, &p));
+                let o = reader.read_repo_blob_utf8("HEAD", &p);
+                let t = reader.read_repo_blob_utf8(target_ref, &p);
+                (b, o, t)
+            }
+        };
+        items.push((w.path, w.kind, w.rm_old_on_clean, keep_reused_ours));
+        blobs.push(triple);
+    }
+    (items, blobs)
 }
 
 pub(crate) async fn resolve_deferred_evidence(
@@ -503,60 +817,14 @@ pub(crate) async fn resolve_deferred_evidence(
     let mb_opt = merge_base.map(str::to_string);
     let tr_str = target_ref.to_string();
     let (items, triple_blobs) = tokio::task::spawn_blocking(move || {
-        let mut reader = crate::git::GitBatchReader::new(&root_buf);
-        let mut items = Vec::with_capacity(work.len());
-        let mut blobs = Vec::with_capacity(work.len());
-        for w in work {
-            let triple = match w.spec {
-                EvidenceReadSpec::StageOids((s1, s2, s3)) => (
-                    s1.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
-                    s2.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
-                    s3.as_deref().and_then(|oid| reader.read_oid_utf8(oid)),
-                ),
-                EvidenceReadSpec::CardRename(ren) => {
-                    let b = mb_opt
-                        .as_deref()
-                        .and_then(|mb| reader.read_repo_blob_utf8(mb, &ren.old_ev));
-                    let (o, t) = if ren.ours_renamed {
-                        (
-                            reader.read_repo_blob_utf8("HEAD", &ren.new_ev),
-                            reader.read_repo_blob_utf8(&tr_str, &ren.old_ev),
-                        )
-                    } else {
-                        (
-                            reader.read_repo_blob_utf8("HEAD", &ren.old_ev),
-                            reader.read_repo_blob_utf8(&tr_str, &ren.new_ev),
-                        )
-                    };
-                    (b, o, t)
-                }
-                EvidenceReadSpec::BothRenamed { old_ev, new_ev } => (
-                    mb_opt
-                        .as_deref()
-                        .and_then(|mb| reader.read_repo_blob_utf8(mb, &old_ev)),
-                    reader.read_repo_blob_utf8("HEAD", &new_ev),
-                    reader.read_repo_blob_utf8(&tr_str, &new_ev),
-                ),
-                EvidenceReadSpec::Path(p) => {
-                    let b = mb_opt
-                        .as_deref()
-                        .and_then(|mb| reader.read_repo_blob_utf8(mb, &p));
-                    let o = reader.read_repo_blob_utf8("HEAD", &p);
-                    let t = reader.read_repo_blob_utf8(&tr_str, &p);
-                    (b, o, t)
-                }
-            };
-            items.push((w.path, w.kind, w.rm_old_on_clean));
-            blobs.push(triple);
-        }
-        (items, blobs)
+        read_planned_evidence_blobs(&root_buf, mb_opt.as_deref(), &tr_str, work)
     })
     .await?;
 
     let ws_post = Workspace::load(root).ok();
     let eval_post = ws_post.as_ref().map(evaluate_workspace_with_all_legacy);
 
-    for ((path, kind, rm_old_on_clean), (base_txt, ours_txt, theirs_txt)) in
+    for ((path, kind, rm_old_on_clean, keep_reused_ours), (base_txt, ours_txt, theirs_txt)) in
         items.iter().zip(triple_blobs)
     {
         let full = safe_join(root, path)?;
@@ -572,6 +840,26 @@ pub(crate) async fn resolve_deferred_evidence(
                 ) else {
                     continue;
                 };
+
+                if let Some(ours_reused) = *keep_reused_ours {
+                    let outcome = merge_reused_old_evidence(
+                        path,
+                        b.as_ref(),
+                        o.as_ref(),
+                        t.as_ref(),
+                        ours_reused,
+                    );
+                    apply_json_merge_outcome(
+                        &mut sink,
+                        &full,
+                        path,
+                        outcome,
+                        ours_txt.is_some(),
+                        theirs_txt.is_some(),
+                        None,
+                    )?;
+                    continue;
+                }
 
                 let h =
                     extract_card_hashes_for_evidence(path, ws_post.as_ref(), eval_post.as_ref());

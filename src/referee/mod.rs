@@ -709,12 +709,15 @@ pub(crate) struct ParsedFencedFields {
     pub scalars: BTreeMap<String, Vec<String>>,
     pub sections: BTreeMap<String, Vec<String>>,
     pub stray_after_verdict: Vec<String>,
+    pub used_fence: bool,
+    pub had_unclosed_fence: bool,
 }
 
-/// Extract the last top-level fenced block matching any tag in `fence_tags` (falling back
+/// Extract the last closed top-level fenced block matching any tag in `fence_tags` (falling back
 /// strictly to non-fenced prose lines when no top-level verdict fence exists, so nested fences
-/// inside ```` ````markdown ```` or other code blocks can never be parsed as verdicts) and parse
-/// `KEY: value` headers + continuation lines into canonical sections.
+/// inside ```` ````markdown ```` or other code blocks can never be parsed as verdicts, and
+/// rejecting truncated/unclosed verdict fences) and parse `KEY: value` headers + continuation lines
+/// into canonical sections.
 ///
 /// - `scalar_keys`: single-line header keys (e.g. `PROOF_AUDIT`) stored in `scalars`.
 /// - `section_aliases`: `(header_key, canonical_section)` pairs for multiline sections.
@@ -729,15 +732,28 @@ pub(crate) fn parse_fenced_fields(
 ) -> ParsedFencedFields {
     let scanned = scan_top_level_blocks(text, fence_tags);
     let owned_prose: String;
+    let mut used_fence = false;
+    let mut had_unclosed_fence = false;
     let block: &str = if let Some(found) = fence_tags.iter().find_map(|tag| {
         scanned
             .fences
             .iter()
             .rev()
-            .find(|f| f.info.eq_ignore_ascii_case(tag))
+            .find(|f| f.closed && f.info.eq_ignore_ascii_case(tag))
             .map(|f| f.body)
     }) {
+        used_fence = true;
         found
+    } else if scanned.fences.iter().any(|f| {
+        !f.closed
+            && fence_tags
+                .iter()
+                .any(|tag| f.info.eq_ignore_ascii_case(tag))
+    }) {
+        // A verdict fence opened but never closed (truncated output): fail closed without
+        // falling back to prose lines.
+        had_unclosed_fence = true;
+        ""
     } else {
         owned_prose = scanned.prose_lines.concat();
         owned_prose.as_str()
@@ -817,6 +833,8 @@ pub(crate) fn parse_fenced_fields(
         scalars,
         sections,
         stray_after_verdict,
+        used_fence,
+        had_unclosed_fence,
     }
 }
 
@@ -841,7 +859,23 @@ pub(crate) fn parse_unique_verdict<V: Copy + PartialEq + std::fmt::Display>(
     verdict.ok_or_else(|| anyhow!("{missing_msg}"))
 }
 
+#[cfg(test)]
 pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> {
+    parse_referee_output_detailed_inner(text, false, true)
+}
+
+/// Strict blind-referee parser for automated driver outputs and piped `referee record` stdin:
+/// requires a closed top-level `autocrank-verdict` fence (no unfenced prose fallback) and
+/// requires all structured sub-checks plus a non-empty `SUMMARY` for `VERDICT: PASS`.
+pub fn parse_referee_output_strict(text: &str) -> Result<ParsedRefereeOutput> {
+    parse_referee_output_detailed_inner(text, true, true)
+}
+
+fn parse_referee_output_detailed_inner(
+    text: &str,
+    require_fence: bool,
+    require_subchecks_on_fenced_pass: bool,
+) -> Result<ParsedRefereeOutput> {
     let mut parsed_fields = parse_fenced_fields(
         text,
         &["autocrank-verdict"],
@@ -855,6 +889,15 @@ pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> 
         ],
         false,
     );
+
+    if parsed_fields.had_unclosed_fence {
+        bail!("unclosed/truncated `autocrank-verdict` fence in referee output");
+    }
+    if require_fence && !parsed_fields.used_fence {
+        bail!(
+            "missing closed ```autocrank-verdict fence in referee output (unfenced prose verdicts are rejected)"
+        );
+    }
 
     let mut verdict = parse_unique_verdict(
         &parsed_fields.verdicts,
@@ -962,6 +1005,30 @@ pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> 
 
     if verdict == RefereeVerdict::Abstain && !has_abstain_reason {
         bail!("`VERDICT: ABSTAIN` requires a concrete non-empty `ABSTAIN_REASON:`");
+    }
+    if verdict == RefereeVerdict::Pass
+        && require_subchecks_on_fenced_pass
+        && parsed_fields.used_fence
+    {
+        let mut missing = Vec::new();
+        if proof_audit.is_none() {
+            missing.push("PROOF_AUDIT");
+        }
+        if check_audit.is_none() {
+            missing.push("CHECK_AUDIT");
+        }
+        if excerpt_coverage.is_none() {
+            missing.push("EXCERPT_COVERAGE");
+        }
+        if !missing.is_empty() {
+            bail!(
+                "fenced `VERDICT: PASS` is missing required sub-check(s): {}",
+                missing.join(", ")
+            );
+        }
+        if summary_lines.iter().all(|l| l.trim().is_empty()) {
+            bail!("fenced `VERDICT: PASS` requires a non-empty `SUMMARY:`");
+        }
     }
 
     let mut parts = Vec::new();

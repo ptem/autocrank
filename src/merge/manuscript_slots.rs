@@ -180,7 +180,9 @@ fn merge_fidelity_record_3way(
         return Ok(ours.cloned());
     }
     let (Some(o), Some(t)) = (ours, theirs) else {
-        return Ok(ours.or(theirs).cloned());
+        // Delete-vs-modify conservatism: drop deleted passing/non-blocking attestations,
+        // but preserve any surviving blocking drift finding.
+        return Ok(ours.or(theirs).filter(|r| r.verdict.is_blocking()).cloned());
     };
     let empty_extra = BTreeMap::new();
     let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);
@@ -232,7 +234,9 @@ fn merge_proof_record_3way(
         return Ok(ours.cloned());
     }
     let (Some(o), Some(t)) = (ours, theirs) else {
-        return Ok(ours.or(theirs).cloned());
+        // Delete-vs-modify conservatism: drop deleted passing/non-blocking attestations,
+        // but preserve any surviving blocking proof-audit failure.
+        return Ok(ours.or(theirs).filter(|r| r.verdict.is_blocking()).cloned());
     };
     let empty_extra = BTreeMap::new();
     let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);
@@ -286,7 +290,19 @@ fn merge_slot_evidence_3way(
         return Ok(ours.cloned());
     }
     let (Some(o), Some(t)) = (ours, theirs) else {
-        return Ok(ours.or(theirs).cloned());
+        // Delete-vs-modify conservatism: drop deleted slot evidence when non-blocking,
+        // but preserve it if either statement or proof audit holds a blocking finding.
+        return Ok(ours
+            .or(theirs)
+            .filter(|s| {
+                s.statement_fidelity
+                    .as_ref()
+                    .is_some_and(|r| r.verdict.is_blocking())
+                    || s.proof_audit
+                        .as_ref()
+                        .is_some_and(|r| r.verdict.is_blocking())
+            })
+            .cloned());
     };
     let empty_extra = BTreeMap::new();
     let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);

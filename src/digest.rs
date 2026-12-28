@@ -213,6 +213,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: good_hash,
@@ -221,6 +222,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: Vec::new(),
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -246,6 +248,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -337,6 +340,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: t_hash,
@@ -345,6 +349,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: Vec::new(),
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -371,6 +376,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },

@@ -22,6 +22,7 @@ pub const AUDIT_SCHEMA_VERSION: u32 = 1;
 pub enum FamilyCoverage {
     CrossFamily { families: Vec<String> },
     SingleFamily { family: String },
+    Manual,
     UnknownFamily,
     None,
 }
@@ -33,6 +34,7 @@ impl FamilyCoverage {
                 format!("cross-family ({})", families.join(", "))
             }
             FamilyCoverage::SingleFamily { family } => format!("single-family ({family})"),
+            FamilyCoverage::Manual => "manual".to_string(),
             FamilyCoverage::UnknownFamily => "family unknown".to_string(),
             FamilyCoverage::None => "none".to_string(),
         }
@@ -87,6 +89,7 @@ pub fn summarize_card_referee_audit(
             .is_some_and(|r| r.verdict == RefereeVerdict::Pass && !r.is_precheck());
 
     let mut current_pass_count = 0usize;
+    let mut all_current_passes_manual = true;
     let mut families: BTreeSet<String> = BTreeSet::new();
     if governing_pass {
         let matching_passes: Vec<&RefereeRecord> = current_passes
@@ -112,6 +115,9 @@ pub fn summarize_card_referee_audit(
                 continue;
             }
             current_pass_count += 1;
+            if p.effective_provenance() != RefereeProvenance::Manual {
+                all_current_passes_manual = false;
+            }
             if let Some(fam) = resolve_record_model_family(
                 p.model_family.as_deref(),
                 p.driver.as_deref(),
@@ -131,6 +137,8 @@ pub fn summarize_card_referee_audit(
         }
     } else if let Some(only) = families.into_iter().next() {
         FamilyCoverage::SingleFamily { family: only }
+    } else if all_current_passes_manual {
+        FamilyCoverage::Manual
     } else {
         FamilyCoverage::UnknownFamily
     };
@@ -1036,6 +1044,11 @@ fn collect_integrity_and_parse_errors(
     }
     for err in crate::workspace_ops::validate_thread_configs(ws, thread_filter).0 {
         integrity_set.insert(sanitize_audit_text(ws, &err));
+    }
+    if thread_filter.is_none() {
+        for err in crate::manuscript::validate_workspace_manuscripts(&ws.root) {
+            integrity_set.insert(sanitize_audit_text(ws, &err));
+        }
     }
 
     // Active cards depending on Parked/Superseded/Abandoned cards, plus broken Definitions/Examples.
@@ -2258,6 +2271,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             },
             &[],
             Some("oldstmt0000".into()),
@@ -2280,6 +2294,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             },
             &st1.all_legacy_hashes(),
             Some(st1.statement_hash.clone()),
@@ -2416,6 +2431,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let pass_stale = RefereeRecord {
             verdict: RefereeVerdict::Pass,
@@ -2433,6 +2449,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let ev = EvidenceFile {
             referee: Some(pass_cur.clone()),
@@ -2824,6 +2841,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -2869,6 +2887,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -3045,6 +3064,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let chks_one = BTreeMap::from([("c1".into(), "sha1".into())]);
         let ev_removed = EvidenceFile {
@@ -3174,6 +3194,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let p_oai = RefereeRecord {
             reviewer: "r2".into(),

@@ -246,7 +246,7 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     let mock_pass = root.join("mock-ref-pass.sh");
     write_exec_script(
         &mock_pass,
-        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: All steps and hypotheses verified.\n```\nEOF\n",
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: All steps and hypotheses verified.\n```\nEOF\n",
     );
     write_e2e_drivers(
         root,
@@ -1255,21 +1255,11 @@ fn e2e_next_for_prereqs_priority_and_source_edit_cli() {
         "audit --json must expose per-card interface_hash: {aud_cards:?}"
     );
 
-    // 3. Record a referee receipt on `main/leaf`, then test `source edit` dependent-card guard
-    let rc = run_ac(
+    // 3. Record a referee receipt on `main/leaf` via fenced stdin, then test `source edit` dependent-card guard
+    let rc = run_ac_stdin(
         root,
-        &[
-            "referee",
-            "record",
-            "main",
-            "leaf",
-            "--verdict",
-            "PASS",
-            "--reviewer",
-            "e2e-ref",
-            "--notes",
-            "Verified.",
-        ],
+        &["referee", "record", "main", "leaf", "--reviewer", "e2e-ref"],
+        "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: PASS\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Verified.\n```\n",
     );
     assert!(
         rc.status.success(),

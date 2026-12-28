@@ -275,7 +275,17 @@ pub struct SlotAuditEvidence {
 
 impl SlotAuditEvidence {
     pub fn record_fidelity(&mut self, rec: SlotFidelityRecord) {
-        if let Some(prev) = self.statement_fidelity.replace(rec)
+        let keep_existing = self.statement_fidelity.as_ref().is_some_and(|prev| {
+            prev.card_merkle_hash == rec.card_merkle_hash
+                && prev.slot_stmt_sha12 == rec.slot_stmt_sha12
+                && prev.preceding_defs_sha12 == rec.preceding_defs_sha12
+                && prev.verdict.severity() > rec.verdict.severity()
+        });
+        if keep_existing {
+            if !self.statement_history.iter().any(|h| h == &rec) {
+                self.statement_history.push(rec);
+            }
+        } else if let Some(prev) = self.statement_fidelity.replace(rec)
             && !self.statement_history.iter().any(|h| h == &prev)
         {
             self.statement_history.push(prev);
@@ -287,7 +297,19 @@ impl SlotAuditEvidence {
     }
 
     pub fn record_proof(&mut self, rec: SlotProofAuditRecord) {
-        if let Some(prev) = self.proof_audit.replace(rec)
+        let keep_existing = self.proof_audit.as_ref().is_some_and(|prev| {
+            prev.card_merkle_hash == rec.card_merkle_hash
+                && prev.backing_merkle_hashes == rec.backing_merkle_hashes
+                && prev.slot_stmt_sha12 == rec.slot_stmt_sha12
+                && prev.slot_proof_sha12 == rec.slot_proof_sha12
+                && prev.preceding_defs_sha12 == rec.preceding_defs_sha12
+                && prev.verdict.severity() > rec.verdict.severity()
+        });
+        if keep_existing {
+            if !self.proof_history.iter().any(|h| h == &rec) {
+                self.proof_history.push(rec);
+            }
+        } else if let Some(prev) = self.proof_audit.replace(rec)
             && !self.proof_history.iter().any(|h| h == &prev)
         {
             self.proof_history.push(prev);

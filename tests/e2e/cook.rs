@@ -43,7 +43,7 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
     let ref_ok = root.join("mock-ref-ok.sh");
     write_exec_script(
         &ref_ok,
-        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Clean proof.\n```\nEOF\n",
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Clean proof.\n```\nEOF\n",
     );
     write_e2e_drivers(
         root,

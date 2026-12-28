@@ -794,7 +794,10 @@ fn pick_human_signoff(
         .then_with(|| t.note.cmp(&o.note))
         .then_with(|| t.had_override_warnings.cmp(&o.had_override_warnings))
         .then_with(|| t.waived_referee_gap_hash.cmp(&o.waived_referee_gap_hash))
-    {
+        .then_with(|| {
+            t.waived_referee_gap_hashes
+                .cmp(&o.waived_referee_gap_hashes)
+        }) {
         std::cmp::Ordering::Greater => t.clone(),
         _ => o.clone(),
     }
@@ -942,11 +945,25 @@ pub fn merge_evidence_3way(
         if card_deleted || base.is_some_and(|bv| ev_eq(o, bv)) {
             return MergeOutcome::Deleted;
         }
+        if base.is_some() {
+            return MergeOutcome::Conflict {
+                reasons: vec![
+                    "evidence receipt was deleted on one branch and modified on the other".into(),
+                ],
+            };
+        }
         return MergeOutcome::Clean(o.clone());
     }
     if let (None, Some(t)) = (ours, theirs) {
         if card_deleted || base.is_some_and(|bv| ev_eq(t, bv)) {
             return MergeOutcome::Deleted;
+        }
+        if base.is_some() {
+            return MergeOutcome::Conflict {
+                reasons: vec![
+                    "evidence receipt was deleted on one branch and modified on the other".into(),
+                ],
+            };
         }
         return MergeOutcome::Clean(t.clone());
     }
@@ -979,7 +996,11 @@ pub fn merge_evidence_3way(
                 );
             }
             MergePick::Diverged(ov, tv) => {
-                if let Some(r) = ov.or(tv) {
+                // Delete-vs-modify conservatism: drop revoked passing receipts (`None`), but
+                // preserve any surviving failing check receipt so live counterexamples are never lost.
+                if let Some(r) = ov.or(tv)
+                    && !r.passed
+                {
                     merged_checks.insert((*cid).clone(), r.clone());
                 }
             }
@@ -1011,7 +1032,8 @@ pub fn merge_evidence_3way(
             current_merkle_hash,
             legacy_merkle_hashes,
         )),
-        MergePick::Diverged(oh, th) => oh.or(th).cloned(),
+        // Delete-vs-modify conservatism: a revoked `human_signoff` is never resurrected.
+        MergePick::Diverged(_, _) => None,
     };
 
     // 4. Merge `(locked_statement_hash, locked_interface_hash)` as one atomic pair so concurrent
@@ -1146,9 +1168,11 @@ pub fn merge_manuscript_3way(
         };
     }
     let (Some(o), Some(t)) = (ours, theirs) else {
+        // Delete-vs-modify conservatism: never resurrect a deleted passing receipt,
+        // while preserving any surviving non-Pass (failing/needs-revision) audit receipt.
         return match ours.or(theirs) {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
+            Some(v) if v.verdict != ManuscriptVerdict::Pass => MergeOutcome::Clean(v.clone()),
+            _ => MergeOutcome::Deleted,
         };
     };
 
@@ -1311,6 +1335,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         });
 
         let mut theirs = EvidenceFile::default();
@@ -1333,6 +1358,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         });
 
         let MergeOutcome::Clean(merged) = merge_evidence_3way(
@@ -1376,6 +1402,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             ..Default::default()
         };
@@ -1650,12 +1677,21 @@ mod tests {
         assert_eq!(m_ot.referee_history, m_to.referee_history);
         assert_eq!(m_ot.statement_history, m_to.statement_history);
 
-        // Modify/delete check: adding statement_history on ours vs deleting on theirs MUST NOT delete.
+        // Modify/delete check: adding statement_history on ours vs deleting on theirs MUST conflict
+        // (never silently resurrect a deleted receipt file nor drop modified history).
         let base = EvidenceFile::default();
-        let MergeOutcome::Clean(kept) =
-            merge_evidence_3way(Some(&base), Some(&ours), None, &ev_ctx)
+        assert!(matches!(
+            merge_evidence_3way(Some(&base), Some(&ours), None, &ev_ctx),
+            MergeOutcome::Conflict { .. }
+        ));
+        assert!(matches!(
+            merge_evidence_3way(Some(&base), None, Some(&ours), &ev_ctx),
+            MergeOutcome::Conflict { .. }
+        ));
+        // One-sided creation (`base == None`) remains a clean merge.
+        let MergeOutcome::Clean(kept) = merge_evidence_3way(None, Some(&ours), None, &ev_ctx)
         else {
-            panic!("expected modified history to survive remote deletion");
+            panic!("expected one-sided evidence creation to merge cleanly");
         };
         assert_eq!(kept.statement_history, vec![s1]);
     }
@@ -1756,12 +1792,13 @@ mod tests {
         assert_eq!(m_del_chk.check_failure_history.len(), 1);
 
         let base_empty = EvidenceFile::default();
-        let MergeOutcome::Clean(m_keep_file) =
-            merge_evidence_3way(Some(&base_empty), Some(&restamp_side), None, &claim_ctx)
-        else {
-            panic!("expected added check_failure_history to survive remote file deletion");
-        };
-        assert_eq!(m_keep_file.check_failure_history.len(), 1);
+        assert!(
+            matches!(
+                merge_evidence_3way(Some(&base_empty), Some(&restamp_side), None, &claim_ctx),
+                MergeOutcome::Conflict { .. }
+            ),
+            "delete-vs-modify of evidence file must pause as conflict rather than silently dropping or resurrecting"
+        );
     }
 
     #[test]
@@ -1779,6 +1816,7 @@ mod tests {
                 signed_by: who.map(String::from),
                 had_override_warnings: Vec::new(),
                 waived_referee_gap_hash: None,
+                waived_referee_gap_hashes: Vec::new(),
             }),
             ..Default::default()
         };
@@ -1891,6 +1929,7 @@ mod tests {
             check_audit,
             excerpt_coverage: Some(SubcheckStatus::Na),
             eval_runs: Vec::new(),
+            provenance: None,
         };
 
         // 1. Check-only GAP on old check hash is superseded by newer PASS on new check hash (commutatively)
@@ -2000,6 +2039,7 @@ mod tests {
             check_audit,
             excerpt_coverage: Some(SubcheckStatus::Na),
             eval_runs: Vec::new(),
+            provenance: None,
         };
 
         // 1. Check-only GAP on CURRENT F1 at t0 MUST survive newer PASS on STALE F0 at t0+10.
@@ -2320,6 +2360,7 @@ mod tests {
             excerpt_coverage: None,
             check_file_hashes: BTreeMap::new(),
             eval_runs: Vec::new(),
+            provenance: None,
         }
     }
 
@@ -2356,6 +2397,7 @@ mod tests {
             note: "note-a".into(),
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
             signed_by: Some("alice".into()),
         });
 
@@ -2375,6 +2417,7 @@ mod tests {
             note: "note-b".into(),
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
             signed_by: Some("bob".into()),
         });
 
@@ -2749,6 +2792,7 @@ mod tests {
             check_audit: *rng.pick(&subchecks),
             excerpt_coverage: *rng.pick(&subchecks),
             eval_runs,
+            provenance: None,
         }
     }
 
@@ -2818,6 +2862,7 @@ mod tests {
                     _ => vec!["w2".into()],
                 },
                 waived_referee_gap_hash: (*rng.pick(&[None, Some("G1")])).map(str::to_string),
+                waived_referee_gap_hashes: Vec::new(),
             })
         } else {
             None
@@ -3300,6 +3345,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         for i in 0..6 {
             let mut r_other = r_base.clone();
@@ -3330,6 +3376,7 @@ mod tests {
             signed_by: Some("alice".into()),
             had_override_warnings: vec!["w1".into()],
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         };
         let mut h_b = h_a.clone();
         h_b.had_override_warnings = vec!["w2".into()];

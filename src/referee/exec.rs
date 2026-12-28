@@ -3,9 +3,9 @@ use super::eval::{
     RefereeEvalLoopParams, run_referee_eval_loop,
 };
 use super::{
-    AuditCorpus, ContextBudgetReport, MAX_QUOTE_RETRY_CORPUS_BYTES, QUOTE_RETRY_MAX_SECS,
-    QUOTE_RETRY_MIN_REMAINING_SECS, TruncatedPacketItem, compose_referee_packet_with_budget,
-    parse_referee_output_detailed, verify_anchored_quotes,
+    AuditCorpus, ContextBudgetReport, MAX_QUOTE_RETRY_CORPUS_BYTES, ParsedRefereeOutput,
+    QUOTE_RETRY_MAX_SECS, QUOTE_RETRY_MIN_REMAINING_SECS, TruncatedPacketItem,
+    compose_referee_packet_with_budget, parse_referee_output_strict, verify_anchored_quotes,
 };
 use crate::drivers::{
     DriverConfig, DriverInvocation, DriverRole, InvokeOptions, infer_model_family,
@@ -403,7 +403,7 @@ async fn finalize_referee_invocation_with_retry(
     retry_opts.system_prompt = None;
     retry_opts.allow_prompt_caching = false;
 
-    if let Ok(parsed1) = parse_referee_output_detailed(&inv.text) {
+    if let Ok(parsed1) = parse_referee_output_strict(&inv.text) {
         let Some(c) = corpus.filter(|c| !c.is_empty()) else {
             return Ok(RefereeInvokeResult::Parsed {
                 verdict: parsed1.verdict,
@@ -451,8 +451,11 @@ async fn finalize_referee_invocation_with_retry(
             });
         };
 
-        let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
-        let ref_lines = c.render_reference_snippet(MAX_QUOTE_RETRY_CORPUS_BYTES);
+        let prior = fence_markdown_block("text", &truncate_head_and_tail(&inv.text, 2000, 6000));
+        let ref_lines = fence_markdown_block(
+            "text",
+            &c.render_reference_snippet(MAX_QUOTE_RETRY_CORPUS_BYTES),
+        );
         let quote_repair_prompt = format!(
             "Your previous referee verdict (`{v1}`) lacked verified anchored quotes from the blind packet for its `CRITICAL_ERRORS`/`GAPS` findings.\n\
              Re-emit ONLY the exact fenced `autocrank-verdict` block below, grounding EVERY non-empty item in `CRITICAL_ERRORS` and `GAPS` with its exact `[SECTION:LINE]` anchor and a verbatim `\"quoted snippet\"` copied from the anchored packet lines below.\n\
@@ -485,7 +488,7 @@ async fn finalize_referee_invocation_with_retry(
             Ok(Ok(retry_inv)) => {
                 let retry_text = retry_inv.text.clone();
                 merge_retry_invocation(&mut inv, retry_inv);
-                if let Ok(parsed2) = parse_referee_output_detailed(&retry_text) {
+                if let Ok(parsed2) = parse_referee_output_strict(&retry_text) {
                     if parsed2.verdict.severity() < parsed1.verdict.severity() {
                         inv.policy_flags
                             .push("quote_retry_downgrade_blocked".into());
@@ -586,7 +589,7 @@ async fn finalize_referee_invocation_with_retry(
              Using the packet and any scratchpad outputs above, emit ONLY your final fenced `autocrank-verdict` block now.\n"
         )
     } else {
-        let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
+        let prior = fence_markdown_block("text", &truncate_head_and_tail(&inv.text, 2000, 6000));
         format!(
             "Your previous referee audit omitted the required `autocrank-verdict` block (or omitted `ABSTAIN_REASON:` for `VERDICT: ABSTAIN`). \
              Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings, and preserve `[SECTION:LINE] \"verbatim quote\"` anchors on every item in `CRITICAL_ERRORS` and `GAPS`):\n\
@@ -633,7 +636,7 @@ async fn finalize_referee_invocation_with_retry(
     };
     let retry_text = retry_inv.text.clone();
     merge_retry_invocation(&mut inv, retry_inv);
-    if let Ok(parsed2) = parse_referee_output_detailed(&retry_text) {
+    if let Ok(parsed2) = parse_referee_output_strict(&retry_text) {
         // Shared 1-retry budget: never fire a third call for quote repair after `parse_retry`.
         let unanchored_quote = corpus
             .filter(|c| !c.is_empty())
@@ -889,12 +892,30 @@ pub(super) async fn persist_referee_record(
     })
 }
 
-/// Optional sub-check verdicts preserved when recording a parsed manual referee verdict.
+/// Optional sub-check verdicts and anchor flag preserved when recording a parsed manual referee verdict.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ManualRefereeSubchecks {
     pub proof_audit: Option<SubcheckStatus>,
     pub check_audit: Option<SubcheckStatus>,
     pub excerpt_coverage: Option<SubcheckStatus>,
+    pub unanchored_quote: bool,
+}
+
+/// Verify `[SECTION:LINE]` anchors in a parsed fenced manual referee verdict against the card's
+/// freshly built blind packet corpus. Returns `true` when anchors are missing/unverified.
+pub fn check_manual_referee_unanchored(
+    ws: &Workspace,
+    thread: &str,
+    claim: &str,
+    parsed: &ParsedRefereeOutput,
+) -> bool {
+    if !matches!(parsed.verdict, RefereeVerdict::Gap | RefereeVerdict::Fail) {
+        return false;
+    }
+    let Ok((_, corpus, _)) = compose_referee_packet_with_budget(ws, thread, claim, None) else {
+        return false;
+    };
+    !corpus.is_empty() && !verify_anchored_quotes(parsed, &corpus)
 }
 
 /// Record a manual or external referee verdict against the card's current Merkle hash.
@@ -978,6 +999,7 @@ pub fn record_manual_referee_pass_with_subchecks(
         proof_audit,
         check_audit,
         excerpt_coverage,
+        unanchored_quote,
     } = subchecks;
     let (snapshot, _) = snapshot_target(ws, thread, claim)?;
     let (governing_verdict, pass_count) = ws.update_evidence_strict(thread, claim, |ev| {
@@ -998,11 +1020,12 @@ pub fn record_manual_referee_pass_with_subchecks(
                 notes,
                 recorded_at: Utc::now(),
                 check_file_hashes: snapshot.check_file_hashes,
-                unanchored_quote: false,
+                unanchored_quote,
                 proof_audit,
                 check_audit,
                 excerpt_coverage,
                 eval_runs: Vec::new(),
+                provenance: Some(RefereeProvenance::Manual),
             },
             &legacy_refs,
             Some(snapshot.statement_hash),
@@ -1064,6 +1087,7 @@ pub async fn prepare_referee_pass_with_diff_base(
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: Some(RefereeProvenance::DeterministicPrecheck),
         };
         let recorded =
             persist_referee_record(&ws.root, &snapshot, rec, evidence_lock, false).await?;
@@ -1337,6 +1361,7 @@ pub async fn execute_prepared_referee_pass(
     if eval_runtime_unavailable {
         inv.policy_flags.push("eval_runtime_unavailable".into());
     }
+    reject_if_referee_tool_call_detected(prepared, opts, &inv)?;
 
     let outcome_str = verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(
@@ -1373,6 +1398,7 @@ pub async fn execute_prepared_referee_pass(
         check_audit,
         excerpt_coverage,
         eval_runs: eval_runs.clone(),
+        provenance: Some(RefereeProvenance::IsolatedCli),
     };
     let recorded = persist_referee_record(
         opts.ws_root,
@@ -1400,4 +1426,37 @@ pub async fn execute_prepared_referee_pass(
         changed_during_run: recorded.changed_during_run,
         skipped_clobber: recorded.skipped_clobber,
     })))
+}
+
+fn reject_if_referee_tool_call_detected(
+    prepared: &PreparedRefereePass,
+    opts: &RefereeExecOptions<'_>,
+    inv: &DriverInvocation,
+) -> Result<()> {
+    if !inv
+        .policy_flags
+        .iter()
+        .any(|f| f == "referee_tool_call_detected")
+    {
+        return Ok(());
+    }
+    let ledger_entry = crate::ledger::build_ledger_entry(
+        crate::ledger::LedgerEntryInput {
+            task_type: "referee",
+            role: "referee",
+            thread: &prepared.snapshot.thread,
+            card: Some(&prepared.snapshot.claim),
+            claim_hash_before: Some(&prepared.snapshot.claim_hash),
+            claim_hash_after: Some(&prepared.snapshot.claim_hash),
+            driver: opts.driver_name,
+            effort: Some(opts.effort.as_str()),
+            raw_outcome: "policy_breach",
+        },
+        inv,
+    );
+    crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
+    bail!(
+        "blind referee driver `{}` invoked external tool(s) during a blind audit (`referee_tool_call_detected`); refusing to record verdict into `.evidence/`",
+        opts.driver_name
+    );
 }

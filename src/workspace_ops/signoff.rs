@@ -63,33 +63,52 @@ pub fn record_human_signoff(
         .load_evidence_strict(thread, claim)
         .map_err(|e| HumanSignoffError::Conflict(e.to_string()))?
         .unwrap_or_default();
+    let cur_passes: Vec<&RefereeRecord> = ev_existing
+        .all_referee_passes()
+        .into_iter()
+        .filter(|r| st.matches_receipt_hash(&r.claim_hash))
+        .collect();
     let cur_ref = ev_existing
         .referee
         .as_ref()
         .filter(|r| st.matches_receipt_hash(&r.claim_hash));
 
     // `FAIL` is never waivable or signable on the current revision.
-    if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Fail) {
+    if cur_passes.iter().any(|r| r.verdict == RefereeVerdict::Fail) {
         return Err(HumanSignoffError::Validation(
             "cannot sign off on a FAIL referee verdict; fix the error first".into(),
         ));
     }
 
+    let mut cur_gap_hashes: Vec<String> = cur_passes
+        .iter()
+        .filter(|r| r.verdict == RefereeVerdict::Gap)
+        .map(|r| r.finding_hash())
+        .collect();
+    cur_gap_hashes.sort();
+    cur_gap_hashes.dedup();
+
     let trimmed_note = note.trim();
-    let waived_referee_gap_hash = if waive_gap {
+    let (waived_referee_gap_hash, waived_referee_gap_hashes) = if waive_gap {
         match cur_ref {
             Some(r) if r.verdict == RefereeVerdict::Abstain => {
                 return Err(HumanSignoffError::Validation(
                     "cannot waive an ABSTAIN verdict with `--waive-gap`; sign off directly with a written note explaining your human verification".into(),
                 ));
             }
-            Some(r) if r.verdict == RefereeVerdict::Gap => {
+            Some(r) if r.verdict == RefereeVerdict::Gap && !cur_gap_hashes.is_empty() => {
                 if trimmed_note.is_empty() {
                     return Err(HumanSignoffError::Validation(
                         "a written reason is required to waive an open referee gap".into(),
                     ));
                 }
-                Some(r.finding_hash())
+                let primary = r.finding_hash();
+                let extras = if cur_gap_hashes.len() > 1 {
+                    cur_gap_hashes
+                } else {
+                    Vec::new()
+                };
+                (Some(primary), extras)
             }
             _ => {
                 return Err(HumanSignoffError::Validation(format!(
@@ -99,7 +118,7 @@ pub fn record_human_signoff(
             }
         }
     } else {
-        None
+        (None, Vec::new())
     };
 
     let mut warnings: Vec<String> = Vec::new();
@@ -149,6 +168,7 @@ pub fn record_human_signoff(
             signed_by: signed_by.clone(),
             had_override_warnings: warnings,
             waived_referee_gap_hash,
+            waived_referee_gap_hashes,
         });
         Ok(())
     })

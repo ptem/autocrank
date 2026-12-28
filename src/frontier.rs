@@ -311,6 +311,9 @@ fn is_upstream_tree_ready(
 
     let deps_ok = self_ok
         && doc.frontmatter.deps.iter().all(|raw| {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                return is_spool_dep_ready(ws, mount, item_id);
+            }
             let (dt, dc) = parse_card_ref(&key.thread, raw);
             is_upstream_tree_ready(ws, eval, &CardKey::new(dt, dc), memo, visiting)
         });
@@ -318,6 +321,38 @@ fn is_upstream_tree_ready(
     visiting.remove(key);
     memo.insert(key.clone(), deps_ok);
     deps_ok
+}
+
+/// True when an `@<mount>/<id>` spool dependency is mounted, pinned cleanly, not suspect,
+/// and not from a corpus-only or non-dep-kind item.
+pub(crate) fn is_spool_dep_ready(ws: &Workspace, mount: &str, item_id: &str) -> bool {
+    if ws.spools.corrupt_pins.contains(mount) {
+        return false;
+    }
+    let Some(mount_cfg) = ws.spools.get_mount(mount) else {
+        return false;
+    };
+    let Some(pins_file) = ws.spools.pins.get(mount) else {
+        return false;
+    };
+    if pins_file.spool_file_sha256 != mount_cfg.file_sha256 {
+        return false;
+    }
+    let Some(pin) = pins_file.pins.get(item_id) else {
+        return false;
+    };
+    if mount_cfg.kind.eq_ignore_ascii_case("corpus")
+        || !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind)
+    {
+        return false;
+    }
+    if pins_file.suspect.contains_key(item_id) {
+        return false;
+    }
+    matches!(
+        pin.state.as_str(),
+        "formal" | "verified" | "pass" | "ok" | "corpus"
+    )
 }
 
 struct FrontierItemCtx<'a> {
@@ -409,6 +444,9 @@ fn classify_broken_card(
         });
     }
     if let Some(mdep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        if crate::identifiers::parse_spool_ref(raw).is_some() {
+            return None;
+        }
         let (dt, dc) = parse_card_ref(t_slug, raw);
         let exists = ws
             .threads
@@ -619,6 +657,9 @@ pub fn compute_next_frontier_for(
                 classify_passed_claim_followup(t_slug, c_id, st)
             } else {
                 let unblocked = doc.frontmatter.deps.iter().all(|raw| {
+                    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                        return is_spool_dep_ready(ws, mount, item_id);
+                    }
                     let (dt, dc) = parse_card_ref(t_slug, raw);
                     let mut visiting = BTreeSet::new();
                     is_upstream_tree_ready(
@@ -721,6 +762,9 @@ pub fn check_card_cookable(
         ));
     }
     if let Some(mdep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        if crate::identifiers::parse_spool_ref(raw).is_some() {
+            return None;
+        }
         let (dt, dc) = parse_card_ref(thread, raw);
         ws.card(dt, dc)
             .is_none()
@@ -1137,6 +1181,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             ..Default::default()
         };

@@ -1607,6 +1607,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let gap_fh = gap_rec.finding_hash();
         let pass_rec = RefereeRecord {
@@ -1625,6 +1626,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let mut w_ev = EvidenceFile::default();
         w_ev.record_referee_pass(gap_rec);
@@ -1636,6 +1638,7 @@ mod tests {
             signed_by: None,
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: Some(gap_fh),
+            waived_referee_gap_hashes: Vec::new(),
         });
         ws1.save_evidence("t2", "c-waived", &w_ev).unwrap();
 

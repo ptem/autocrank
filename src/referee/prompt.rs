@@ -2017,9 +2017,19 @@ fn render_target_checks_and_history(
 ) {
     let ev_opt = ctx.thread.evidence.get(cid);
     let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
-    if !claim.frontmatter.checks.is_empty() {
+    let visible_checks: Vec<&CheckSpec> = claim
+        .frontmatter
+        .checks
+        .iter()
+        .filter(|spec| {
+            // Proof-free Stage 1 falsification must never leak Lean `formal_proof` sources or
+            // passing formal proof receipts.
+            !(ctx.role == PromptRole::TriageS1 && spec.kind == CheckKind::FormalProof)
+        })
+        .collect();
+    if !visible_checks.is_empty() {
         out.push_str("### Bound checks & receipts\n");
-        for spec in &claim.frontmatter.checks {
+        for spec in visible_checks {
             let rec_opt = ev_opt.and_then(|e| e.checks.get(&spec.id));
             render_single_check_receipt(
                 ctx,
@@ -2188,7 +2198,11 @@ fn render_role_instructions(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &m
     }
 }
 
-pub(super) fn render_packet_truncation_notice(budget: &ContextBudgetReport, out: &mut String) {
+pub(super) fn render_packet_truncation_notice(
+    role: PromptRole,
+    budget: &ContextBudgetReport,
+    out: &mut String,
+) {
     if budget.is_empty() {
         return;
     }
@@ -2201,25 +2215,49 @@ pub(super) fn render_packet_truncation_notice(budget: &ContextBudgetReport, out:
         .iter()
         .any(TruncatedPacketItem::is_external_citation);
     out.push_str("### Packet truncation notice\n");
-    match (has_checks, has_excerpts) {
-        (true, true) => {
-            out.push_str(
-                "The following check and source excerpt/spool artifacts exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
-                 If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN`; \
-                 if verifying an external citation depends on omitted excerpt or spool text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
-            );
+    if role == PromptRole::TriageS1 {
+        match (has_checks, has_excerpts) {
+            (true, true) => {
+                out.push_str(
+                    "The following check and source excerpt/spool artifacts exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
+                     If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN`; \
+                     if evaluating `## Statement` depends on omitted excerpt or spool definitions, mark `VERDICT: ABSTAIN` with an explicit `ABSTAIN_REASON:` instead of guessing:\n",
+                );
+            }
+            (false, true) => {
+                out.push_str(
+                    "The following source excerpts or spool citations exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
+                     If evaluating `## Statement` depends on omitted excerpt or spool definitions, mark `VERDICT: ABSTAIN` with an explicit `ABSTAIN_REASON:` instead of guessing:\n",
+                );
+            }
+            _ => {
+                out.push_str(
+                    "The following check artifacts exceeded the packet byte budget and were truncated. \
+                     If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN` instead of guessing:\n",
+                );
+            }
         }
-        (false, true) => {
-            out.push_str(
-                "The following source excerpts or spool citations exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
-                 If verifying an external citation depends on omitted excerpt or spool text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
-            );
-        }
-        _ => {
-            out.push_str(
-                "The following check artifacts exceeded the packet byte budget and were truncated. \
-                 If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN` instead of guessing:\n",
-            );
+    } else {
+        match (has_checks, has_excerpts) {
+            (true, true) => {
+                out.push_str(
+                    "The following check and source excerpt/spool artifacts exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
+                     If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN`; \
+                     if verifying an external citation depends on omitted excerpt or spool text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
+                );
+            }
+            (false, true) => {
+                out.push_str(
+                    "The following source excerpts or spool citations exceeded the packet budget (or were unhydrated locally) and were truncated or omitted. \
+                     If verifying an external citation depends on omitted excerpt or spool text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
+                );
+            }
+            _ => {
+                out.push_str(
+                    "The following check artifacts exceeded the packet byte budget and were truncated. \
+                     If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN` instead of guessing:\n",
+                );
+            }
         }
     }
     for item in &budget.truncated_items {
@@ -2331,7 +2369,7 @@ fn compose_prompt_with_corpus(
     }
 
     if role.is_blind_card_audit() {
-        render_packet_truncation_notice(&budget, &mut out);
+        render_packet_truncation_notice(role, &budget, &mut out);
     }
     render_role_instructions(&ctx, claim_id, &mut out);
     Ok((out, corpus, budget))

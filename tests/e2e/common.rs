@@ -60,6 +60,22 @@ pub(super) fn run_ac(root: &Path, args: &[&str]) -> Output {
         .expect("failed to execute autocrank binary")
 }
 
+pub(super) fn run_ac_stdin(root: &Path, args: &[&str], stdin_data: &str) -> Output {
+    let mut child = ac_cmd(root)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn autocrank binary");
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(stdin_data.as_bytes()).unwrap();
+    }
+    child
+        .wait_with_output()
+        .expect("failed to wait for autocrank binary")
+}
+
 pub(super) fn run_ac_with_env(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = ac_cmd(root);
     cmd.args(args);

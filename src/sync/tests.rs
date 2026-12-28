@@ -717,6 +717,7 @@ fn sync_conflict_resume_merges_both_changed_evidence_history() {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             },
             Some("SA".into()),
             None,
@@ -2185,6 +2186,7 @@ fn record_test_referee(
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     };
     let mut ev = ws.load_evidence(thread, slug);
     ev.append_referee_history(&rec, None, None);
@@ -3118,6 +3120,9 @@ fn sync_deleted_card_drops_orphan_receipt_skips_on_parse_error_and_unwinds_preme
                 SyncOutcome::Conflicts { .. }
             ));
             resolve_sync_conflict(&alice, "threads/main/cards/c1.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            resolve_sync_conflict(&alice, ".evidence/main/c1.json", ConflictSide::Mine)
                 .await
                 .unwrap();
             fs::write(

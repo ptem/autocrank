@@ -451,6 +451,7 @@ fn fix_prompt_prepacks_check_sources_and_all_non_pass_referee_reports_without_fr
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Gap,
@@ -468,6 +469,7 @@ fn fix_prompt_prepacks_check_sources_and_all_non_pass_referee_reports_without_fr
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -649,7 +651,7 @@ fn stale_referee_pass_does_not_clobber_newer_revision_receipt() {
     let script = dir.path().join("pass_h1.sh");
     write_exec_script(
         &script,
-        "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: H1 looked fine.\\n'\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: H1 looked fine.\\n```\\n'\n",
     );
     let drv = DriverConfig::Cli {
         cmd: vec![script.to_string_lossy().to_string()],
@@ -907,6 +909,7 @@ fn skipped_clobber_and_manual_record_preserve_referee_history_and_prereq_git_sha
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     };
     let sum_h1 = rt
         .block_on(persist_referee_record(root, &snap_h1, rec_h1, None, true))
@@ -1197,7 +1200,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
     let drv1 = mk_drv(
         "drv1.sh",
         &format!(
-            "#!/bin/sh\nif [ ! -f \"{s}\" ]; then\n  cat >/dev/null\n  echo 1 > \"{s}\"\n  printf 'VERDICT: GAP\\nGAPS: Missing sign justification.\\nSUMMARY: Gap.\\n'\nelse\n  cat > \"{dump}\"\n  printf 'VERDICT: GAP\\nGAPS: [P:1] \"Multiplying both sides of $n \\\\ge 1$\" misses sign.\\nSUMMARY: Anchored gap.\\n'\nfi\n",
+            "#!/bin/sh\nif [ ! -f \"{s}\" ]; then\n  cat >/dev/null\n  echo 1 > \"{s}\"\n  printf '```autocrank-verdict\\nVERDICT: GAP\\nGAPS: Missing sign justification.\\nSUMMARY: Gap.\\n```\\n'\nelse\n  cat > \"{dump}\"\n  printf '```autocrank-verdict\\nVERDICT: GAP\\nGAPS: [P:1] \"Multiplying both sides of $n \\\\ge 1$\" misses sign.\\nSUMMARY: Anchored gap.\\n```\\n'\nfi\n",
             s = s1.display(),
             dump = p2_dump.display(),
         ),
@@ -1238,7 +1241,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
     let drv2 = mk_drv(
         "drv2.sh",
         &format!(
-            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf 'VERDICT: GAP\\nGAPS: Unanchored gap finding.\\nSUMMARY: Call 1 gap.\\n'\nelse\n  printf 'VERDICT: PASS\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Actually fine.\\n'\nfi\n",
+            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf '```autocrank-verdict\\nVERDICT: GAP\\nGAPS: Unanchored gap finding.\\nSUMMARY: Call 1 gap.\\n```\\n'\nelse\n  printf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Actually fine.\\n```\\n'\nfi\n",
             s = s2.display(),
         ),
     );
@@ -1276,7 +1279,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
     let drv3 = mk_drv(
         "drv3.sh",
         &format!(
-            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf 'VERDICT: FAIL\\nCRITICAL_ERRORS: Unanchored counterexample.\\nSUMMARY: Call 1 fail.\\n'\nelse\n  printf 'VERDICT: ABSTAIN\\nABSTAIN_REASON: Not sure.\\nSUMMARY: Downgraded.\\n'\nfi\n",
+            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf '```autocrank-verdict\\nVERDICT: FAIL\\nCRITICAL_ERRORS: Unanchored counterexample.\\nSUMMARY: Call 1 fail.\\n```\\n'\nelse\n  printf '```autocrank-verdict\\nVERDICT: ABSTAIN\\nABSTAIN_REASON: Not sure.\\nSUMMARY: Downgraded.\\n```\\n'\nfi\n",
             s = s3.display(),
         ),
     );
@@ -1312,7 +1315,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
     let drv4 = mk_drv(
         "drv4.sh",
         &format!(
-            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf 'VERDICT: GAP\\nGAPS: Missing lemma.\\nSUMMARY: Call 1 preserved.\\n'\nelse\n  echo 'provider error' >&2\n  exit 1\nfi\n",
+            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf '```autocrank-verdict\\nVERDICT: GAP\\nGAPS: Missing lemma.\\nSUMMARY: Call 1 preserved.\\n```\\n'\nelse\n  echo 'provider error' >&2\n  exit 1\nfi\n",
             s = s4.display(),
         ),
     );
@@ -1350,7 +1353,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
     let drv5 = mk_drv(
         "drv5.sh",
         &format!(
-            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{s}\"\nCNT=$(wc -l < \"{s}\")\nif [ \"$CNT\" -eq 1 ]; then\n  echo 'No structured block.'\nelse\n  printf 'VERDICT: GAP\\nGAPS: Unanchored after parse retry.\\nSUMMARY: Call 2.\\n'\nfi\n",
+            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{s}\"\nCNT=$(wc -l < \"{s}\")\nif [ \"$CNT\" -eq 1 ]; then\n  echo 'No structured block.'\nelse\n  printf '```autocrank-verdict\\nVERDICT: GAP\\nGAPS: Unanchored after parse retry.\\nSUMMARY: Call 2.\\n```\\n'\nfi\n",
             s = s5.display(),
         ),
     );
@@ -1818,6 +1821,7 @@ fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_m
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         },
         &[],
         Some(st0.statement_hash.clone()),
@@ -2092,6 +2096,7 @@ fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_sha
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             human_signoff: Some(HumanSignoff {
                 claim_hash: h1,
@@ -2100,6 +2105,7 @@ fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_sha
                 signed_by: None,
                 had_override_warnings: vec![],
                 waived_referee_gap_hash: None,
+                waived_referee_gap_hashes: Vec::new(),
             }),
             ..Default::default()
         },
@@ -2126,6 +2132,7 @@ fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_sha
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             human_signoff: Some(HumanSignoff {
                 claim_hash: h2,
@@ -2134,6 +2141,7 @@ fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_sha
                 signed_by: None,
                 had_override_warnings: vec![],
                 waived_referee_gap_hash: None,
+                waived_referee_gap_hashes: Vec::new(),
             }),
             ..Default::default()
         },
@@ -2280,6 +2288,7 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         check_audit: Some(SubcheckStatus::Pass),
         excerpt_coverage: Some(SubcheckStatus::Na),
         eval_runs: Vec::new(),
+        provenance: None,
     };
     let sum_f2 = rt
         .block_on(persist_referee_record(root, &snap_f2, rec_f2, None, true))
@@ -2302,6 +2311,7 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         check_audit: Some(SubcheckStatus::Fail),
         excerpt_coverage: Some(SubcheckStatus::Na),
         eval_runs: Vec::new(),
+        provenance: None,
     };
     let sum_f1 = rt
         .block_on(persist_referee_record(root, &snap_f1, rec_f1, None, true))
@@ -2904,7 +2914,7 @@ fn spool_truncation_and_unhydrated_spool_classify_as_excerpt_coverage_abstain() 
     budget.record("unhydrated_spool", "@nlab/monad", 0, 0);
 
     let mut notice = String::new();
-    super::prompt::render_packet_truncation_notice(&budget, &mut notice);
+    super::prompt::render_packet_truncation_notice(PromptRole::Referee, &budget, &mut notice);
     assert!(
         notice.contains("EXCERPT_COVERAGE: ABSTAIN"),
         "spool truncations must instruct EXCERPT_COVERAGE: ABSTAIN:\n{notice}"
@@ -3284,4 +3294,53 @@ natural_numbers = "from_1\n### Injected Default Heading"
     assert!(triage_prompt.contains("flagged spool: @ext"));
     assert!(triage_prompt.contains("[FLAGGED SPOOL:"));
     assert!(triage_prompt.contains("[FLAGGED SOURCE:"));
+}
+
+#[test]
+fn strict_referee_parser_rejects_unclosed_fences_missing_subchecks_and_triage_hides_formal_proof() {
+    // 1. Unclosed fence must fail closed in both detailed and strict parsers.
+    let unclosed = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Truncated";
+    assert!(parse_referee_output_detailed(unclosed).is_err());
+    assert!(parse_referee_output_strict(unclosed).is_err());
+
+    // 2. Fenced PASS missing sub-checks or SUMMARY must fail closed.
+    let missing_sc = "```autocrank-verdict\nVERDICT: PASS\nSUMMARY: Minimal block.\n```";
+    assert!(parse_referee_output_detailed(missing_sc).is_err());
+    assert!(parse_referee_output_strict(missing_sc).is_err());
+
+    let empty_summary = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY:\n```";
+    assert!(parse_referee_output_strict(empty_summary).is_err());
+
+    // 3. Unfenced prose PASS rejected by strict parser (automated `referee run` / piped `referee record`).
+    let unfenced = "VERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Unfenced.";
+    assert!(parse_referee_output_strict(unfenced).is_err());
+
+    // 4. TriageS1 truncation notice must never ask for nonexistent `EXCERPT_COVERAGE: ABSTAIN`.
+    let mut budget = ContextBudgetReport::default();
+    budget.record("spool_item", "@stacks/001A", 120, 900);
+    let mut notice = String::new();
+    super::prompt::render_packet_truncation_notice(PromptRole::TriageS1, &budget, &mut notice);
+    assert!(notice.contains("VERDICT: ABSTAIN"));
+    assert!(!notice.contains("EXCERPT_COVERAGE: ABSTAIN"));
+
+    // 5. Proof-free TriageS1 must exclude Lean `formal_proof` check sources and receipts.
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "triage-lean", "main", VerificationMode::Hybrid).unwrap();
+    fs::create_dir_all(root.join("threads/main/formal")).unwrap();
+    fs::write(
+        root.join("threads/main/formal/SecretProof.lean"),
+        "theorem secret_proof : True := trivial -- SECRET_LEAN_PROOF_BODY\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Lean Claim\"\nkind = \"claim\"\n\n[[checks]]\nid = \"lean-check\"\nkind = \"formal_proof\"\npath = \"formal/SecretProof.lean\"\ntarget = \"secret_proof\"\n+++\n\n## Statement\nTrue holds.\n\n## Proof\nSECRET_PROSE_PROOF\n",
+    )
+    .unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let (triage_prompt, _, _) = compose_triage_s1_packet_with_budget(&ws, "main", "c1").unwrap();
+    assert!(!triage_prompt.contains("SECRET_PROSE_PROOF"));
+    assert!(!triage_prompt.contains("SECRET_LEAN_PROOF_BODY"));
+    assert!(!triage_prompt.contains("lean-check"));
 }

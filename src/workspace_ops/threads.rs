@@ -650,6 +650,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             });
             Ok((true, ()))
         })

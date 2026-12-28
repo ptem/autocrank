@@ -96,6 +96,9 @@ cat >/dev/null
 cat <<'EOF'
 ```autocrank-verdict
 VERDICT: PASS
+PROOF_AUDIT: PASS
+CHECK_AUDIT: PASS
+EXCERPT_COVERAGE: N/A
 CRITICAL_ERRORS:
 - none
 GAPS:
@@ -235,6 +238,9 @@ cat >/dev/null
 cat <<'EOF'
 ```autocrank-verdict
 VERDICT: PASS
+PROOF_AUDIT: PASS
+CHECK_AUDIT: PASS
+EXCERPT_COVERAGE: N/A
 CRITICAL_ERRORS:
 - none
 GAPS:
@@ -1021,6 +1027,7 @@ async fn land_branch_runs_semantic_evidence_merge_even_when_git_text_merges_clea
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &br_ev).unwrap();
     run_git_raw(root, &["add", ".evidence"]).await.unwrap();
@@ -1092,6 +1099,7 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -1104,7 +1112,7 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
     );
     write_exec_script(
         &ref_sh,
-        "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Clean.\\n'\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Clean.\\n```\\n'\n",
     );
     write_exec_script(
         &so_429,
@@ -1419,6 +1427,7 @@ async fn preflight_blocks_missing_identity_and_land_guards_dirty_worktree_and_ta
             signed_by: None,
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         }),
         ..Default::default()
     };
@@ -1550,6 +1559,9 @@ cat >/dev/null
 cat <<'EOF'
 ```autocrank-verdict
 VERDICT: PASS
+PROOF_AUDIT: PASS
+CHECK_AUDIT: PASS
+EXCERPT_COVERAGE: N/A
 CRITICAL_ERRORS:
 - none
 GAPS:
@@ -1935,6 +1947,9 @@ sleep 0.4
 cat <<'EOF'
 ```autocrank-verdict
 VERDICT: PASS
+PROOF_AUDIT: PASS
+CHECK_AUDIT: N/A
+EXCERPT_COVERAGE: N/A
 CRITICAL_ERRORS:
 - none
 GAPS:

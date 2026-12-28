@@ -90,6 +90,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -429,6 +430,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
             }),
             ..Default::default()
         },
@@ -454,6 +456,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
             }),
             ..Default::default()
         },
@@ -526,6 +529,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             ..Default::default()
         },
@@ -636,6 +640,7 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Gap,
@@ -653,6 +658,7 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -733,6 +739,7 @@ provenance = "abstract_only"
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -796,6 +803,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Pass,
@@ -813,6 +821,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -840,6 +849,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -865,6 +875,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ev_unk.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Pass,
@@ -882,6 +893,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev_unk).unwrap();
     let html3 = app.get_ok("/t/t1/c/c1/modal").await;
@@ -936,6 +948,7 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -1029,6 +1042,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws0.save_evidence("t1", "c1", &ev_rec).unwrap();
     crate::workspace_ops::lock_card_statement(&ws0, "t1", "c1", false).unwrap();
@@ -1805,6 +1819,7 @@ async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             ..Default::default()
         },
@@ -1840,6 +1855,7 @@ async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             ..Default::default()
         },
@@ -1890,6 +1906,7 @@ async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             }),
             ..Default::default()
         },
@@ -2394,6 +2411,7 @@ async fn workbench_referee_report_renders_markdown_subchecks_and_modal_safely() 
             stderr_tail: String::new(),
             sandbox: "bwrap".into(),
         }],
+        provenance: Some(crate::model::RefereeProvenance::IsolatedCli),
     };
     let hist_cur = crate::model::RefereeHistoryEntry::from_record(&rec, None, None);
     assert!(

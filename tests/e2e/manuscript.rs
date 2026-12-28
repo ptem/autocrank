@@ -203,20 +203,17 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
             && String::from_utf8_lossy(&rec_forged.stderr).contains("driver:"),
         "manual referee record must reject reserved `driver:` prefix"
     );
-    let rec = run_ac(
+    let rec = run_ac_stdin(
         root,
         &[
             "referee",
             "record",
             "main",
             "c1",
-            "--verdict",
-            "PASS",
             "--reviewer",
             "manual-referee",
-            "--notes",
-            "Verified.",
         ],
+        "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: PASS\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Verified.\n```\n",
     );
     assert!(
         rec.status.success(),

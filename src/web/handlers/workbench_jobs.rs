@@ -4,9 +4,9 @@ use crate::markdown::{escape_html, render_markdown_with_deps, render_markdown_wi
 use crate::model::*;
 use crate::referee::{
     FidelityExecOptions, FidelityExecResult, ManualRefereeSubchecks, RefereeExecOptions,
-    RefereeExecResult, RefereePrep, execute_fidelity_pass, execute_prepared_referee_pass,
-    parse_referee_output_detailed, prepare_fidelity_pass, prepare_referee_pass,
-    record_manual_referee_pass_with_subchecks,
+    RefereeExecResult, RefereePrep, check_manual_referee_unanchored, execute_fidelity_pass,
+    execute_prepared_referee_pass, parse_referee_output_strict, prepare_fidelity_pass,
+    prepare_referee_pass, record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::{BoundCheckOptions, BoundCheckOutcome, run_bound_check_with_options};
 use crate::web::http::{
@@ -701,17 +701,19 @@ pub async fn record_referee_handler(
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     let card_url = format!("/t/{thread}/c/{claim}");
-    let (verdict, notes, proof_audit, check_audit, excerpt_coverage) =
+    let (verdict, notes, proof_audit, check_audit, excerpt_coverage, unanchored_quote) =
         if form.verdict.eq_ignore_ascii_case("AUTO") {
-            let p = parse_referee_output_detailed(&form.notes).map_err(|e| {
+            let p = parse_referee_output_strict(&form.notes).map_err(|e| {
                 card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string())
             })?;
+            let unanchored = check_manual_referee_unanchored(&ws, &thread, &claim, &p);
             (
                 p.verdict,
                 p.notes,
                 p.proof_audit,
                 p.check_audit,
                 p.excerpt_coverage,
+                unanchored,
             )
         } else {
             let Some(v) = RefereeVerdict::parse(&form.verdict) else {
@@ -731,7 +733,7 @@ pub async fn record_referee_handler(
                     "An ABSTAIN verdict requires a concrete written reason.",
                 ));
             }
-            (v, trimmed, None, None, None)
+            (v, trimmed, None, None, None, false)
         };
 
     let reviewer_trimmed = form.reviewer.trim().to_string();
@@ -761,6 +763,7 @@ pub async fn record_referee_handler(
             proof_audit,
             check_audit,
             excerpt_coverage,
+            unanchored_quote,
         },
     )
     .map_err(|e| {

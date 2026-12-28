@@ -180,6 +180,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws.save_evidence("t1", "c1", &ev1).unwrap();
 
@@ -200,6 +201,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         check_audit: None,
         excerpt_coverage: None,
         eval_runs: Vec::new(),
+        provenance: None,
     });
     ws.save_evidence("t2", "c2", &ev2).unwrap();
 
@@ -525,7 +527,7 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
         .await;
     assert_eq!(reserved_driver.status(), StatusCode::BAD_REQUEST);
 
-    let auto_notes = "VERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: NA\nEXCERPT_COVERAGE: NA\nNOTES: Sound argument.";
+    let auto_notes = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: NA\nEXCERPT_COVERAGE: NA\nSUMMARY: Sound argument.\n```";
     let rec_ok = app
         .post_form(
             "/t/t1/c/c1/referee",
@@ -654,6 +656,7 @@ async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii
             excerpt_coverage: None,
             check_file_hashes: Default::default(),
             eval_runs: Vec::new(),
+            provenance: None,
         }),
         check_failure_history: vec![crate::model::CheckFailureEntry {
             check_id: "c1".into(),

@@ -1095,6 +1095,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         });
         ws2.save_evidence("t1", "c-formal", &ev).unwrap();
         let ws3 = Workspace::load(root).unwrap();

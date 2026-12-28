@@ -3,6 +3,7 @@ use super::{
     ManuscriptPrecheckFinding, ManuscriptPrecheckReport, manuscript_char_budget_for_workspace,
 };
 use crate::library::detect_llm_chat_artifact_line;
+use crate::model::{CardKind, EpistemicState};
 pub use crate::tex_scan::extract_document_body;
 use crate::tex_scan::{extract_document_body_with_line_offset, strip_tex_comment_line};
 use crate::workspace::{ThreadData, Workspace};
@@ -288,41 +289,119 @@ pub fn run_manuscript_prechecks_with_slot_evals(
     check_citations_and_sources(raw, body, body_start_line, rel_path, ws, td, &mut report);
 
     if let Some(ms_insp) = insp {
-        let has_any_item = ms_insp.manifest.sections.iter().any(|sec| {
-            !sec.items.is_empty() || sec.subsections.iter().any(|sub| !sub.items.is_empty())
-        });
-        if ms_insp.manifest.sections.is_empty() || !has_any_item {
-            report.blockers.push(ManuscriptPrecheckFinding {
-                code: "empty_outline".into(),
-                message: "Manuscript outline has no sections or items; add a section and place cards or prose before verification.".into(),
-            });
-        }
-        for (slot_id, target) in &ms_insp.unplaced_wikilinks {
-            report.warnings.push(ManuscriptPrecheckFinding {
-                code: "unplaced_wikilink".into(),
-                message: format!(
-                    "Slot `{slot_id}` references unplaced non-backing card `{target}` via wikilink; place it, attach it as `backing`, or rewrite the link."
-                ),
-            });
-        }
-        if let Some(evals) = slot_evals {
-            append_slot_audit_findings_from_evals(evals, &mut report);
-        } else if let Some(w) = ws {
-            append_slot_audit_precheck_findings(w, ms_insp, &mut report);
-        }
+        append_managed_manuscript_precheck_findings(ws, ms_insp, slot_evals, &mut report);
     }
 
     report
 }
 
+fn append_managed_manuscript_precheck_findings(
+    ws: Option<&Workspace>,
+    ms_insp: &super::sync::ManuscriptInspection,
+    slot_evals: Option<&BTreeMap<String, super::slot_audit::SlotAuditEval>>,
+    report: &mut ManuscriptPrecheckReport,
+) {
+    let has_any_item = ms_insp.manifest.sections.iter().any(|sec| {
+        !sec.items.is_empty() || sec.subsections.iter().any(|sub| !sub.items.is_empty())
+    });
+    if ms_insp.manifest.sections.is_empty() || !has_any_item {
+        report.blockers.push(ManuscriptPrecheckFinding {
+            code: "empty_outline".into(),
+            message: "Manuscript outline has no sections or items; add a section and place cards or prose before verification.".into(),
+        });
+    }
+    for (slot_id, target) in &ms_insp.unplaced_wikilinks {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "unplaced_wikilink".into(),
+            message: format!(
+                "Slot `{slot_id}` references unplaced non-backing card `{target}` via wikilink; place it, attach it as `backing`, or rewrite the link."
+            ),
+        });
+    }
+    if let Some(w) = ws {
+        let ws_eval = crate::merkle::evaluate_workspace(w);
+        append_placed_card_epistemic_findings(w, &ws_eval, ms_insp, report);
+        if let Err(e) = super::seam_audit::load_manuscript_receipt_strict(
+            &w.root,
+            super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
+            &ms_insp.manifest.rel_source_path(&ms_insp.slug),
+        ) {
+            report.blockers.push(ManuscriptPrecheckFinding {
+                code: "corrupt_manuscript_receipt".into(),
+                message: format!("Manuscript verification receipt is corrupt: {e:#}"),
+            });
+        }
+        if let Some(evals) = slot_evals {
+            append_slot_audit_findings_from_evals(evals, report);
+        } else {
+            append_slot_audit_precheck_findings(w, &ws_eval, ms_insp, report);
+        }
+    } else if let Some(evals) = slot_evals {
+        append_slot_audit_findings_from_evals(evals, report);
+    }
+}
+
+fn append_placed_card_epistemic_findings(
+    ws: &Workspace,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
+    ms_insp: &super::sync::ManuscriptInspection,
+    report: &mut ManuscriptPrecheckReport,
+) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for slot in ms_insp.slots.values() {
+        if !seen.insert(slot.card_ref.clone()) {
+            continue;
+        }
+        let Some((t_slug, c_id)) = slot.card_ref.split_once('/') else {
+            continue;
+        };
+        let Some(doc) = ws.card(t_slug, c_id) else {
+            continue;
+        };
+        let Some(st) = ws_eval.card(t_slug, c_id) else {
+            continue;
+        };
+        if let Some(reason) = st.blocker_reason() {
+            report.blockers.push(ManuscriptPrecheckFinding {
+                code: "placed_card_blocked".into(),
+                message: format!(
+                    "Placed card `{}/{}` has an epistemic blocker ({}): {reason}",
+                    t_slug, c_id, st.label
+                ),
+            });
+            continue;
+        }
+        if doc.frontmatter.kind == CardKind::Claim && !st.is_clean_green {
+            let has_open_gap = st.state == EpistemicState::RefereeGap && !st.referee_gap_waived;
+            if has_open_gap
+                || matches!(
+                    st.state,
+                    EpistemicState::Untested
+                        | EpistemicState::NeedsReferee
+                        | EpistemicState::Stale
+                        | EpistemicState::RefereeAbstain
+                )
+            {
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "placed_card_unverified".into(),
+                    message: format!(
+                        "Placed claim `{}/{}` is not yet cleanly verified ({}).",
+                        t_slug, c_id, st.label
+                    ),
+                });
+            }
+        }
+    }
+}
+
 fn append_slot_audit_precheck_findings(
     ws: &Workspace,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
     ms_insp: &super::sync::ManuscriptInspection,
     report: &mut ManuscriptPrecheckReport,
 ) {
     use super::slot_audit::{evaluate_all_slot_audits, load_manuscript_slot_receipts_strict};
 
-    let ws_eval = crate::merkle::evaluate_workspace(ws);
     let receipts = match load_manuscript_slot_receipts_strict(&ws.root, &ms_insp.slug) {
         Ok(r) => r,
         Err(e) => {
@@ -336,7 +415,7 @@ fn append_slot_audit_precheck_findings(
             return;
         }
     };
-    let evals = evaluate_all_slot_audits(ws, &ws_eval, ms_insp, &receipts);
+    let evals = evaluate_all_slot_audits(ws, ws_eval, ms_insp, &receipts);
     append_slot_audit_findings_from_evals(&evals, report);
 }
 

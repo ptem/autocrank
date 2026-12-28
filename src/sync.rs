@@ -431,7 +431,34 @@ pub(crate) fn check_structural_gate(
     }
     let (thread_cfg_errors, _) = crate::workspace_ops::validate_thread_configs(&ws, None);
     hard_errors.extend(thread_cfg_errors);
-    hard_errors.extend(validate_manuscript_tomls(root));
+    hard_errors.extend(crate::manuscript::validate_workspace_manuscripts(root));
+    for (ts, td) in &ws.threads {
+        if td.config.status != crate::model::ThreadStatus::Settled {
+            continue;
+        }
+        let Some(te) = eval.threads.get(ts) else {
+            continue;
+        };
+        for (cid, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != crate::model::Lifecycle::Active
+                || doc.frontmatter.kind == crate::model::CardKind::DeadEnd
+            {
+                continue;
+            }
+            let Some(st) = te.states.get(cid) else {
+                continue;
+            };
+            if st.state == EpistemicState::Falsified || st.has_failed_check {
+                hard_errors.push(format!(
+                    "settled thread `{ts}` contains falsified/failing card `{ts}/{cid}` (reopen thread or fix failure)"
+                ));
+            } else if st.has_suspect_taint() {
+                hard_errors.push(format!(
+                    "settled thread `{ts}` contains card `{ts}/{cid}` with suspect source taint"
+                ));
+            }
+        }
+    }
     let mut local_broken_locks = Vec::new();
     for (ts, te) in &eval.threads {
         for (cid, st) in &te.states {
@@ -472,42 +499,6 @@ pub(crate) fn check_structural_gate(
         }
     }
     (hard_errors, local_broken_locks)
-}
-
-fn validate_manuscript_tomls(root: &Path) -> Vec<String> {
-    let mut errors = Vec::new();
-    let base = root.join("manuscripts");
-    let Ok(entries) = fs::read_dir(&base) else {
-        return errors;
-    };
-    let mut slugs = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() || !ft.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with('.') && crate::manuscript::validate_manuscript_slug(&name).is_ok() {
-            slugs.push(name);
-        }
-    }
-    slugs.sort();
-    for slug in slugs {
-        let dir = base.join(&slug);
-        if dir.join("paper.toml").is_file()
-            && let Err(e) = crate::manuscript::load_paper_manifest(root, &slug)
-        {
-            errors.push(format!("manuscripts/{slug}/paper.toml: {e:#}"));
-        }
-        if dir.join("stash.toml").is_file()
-            && let Err(e) = crate::manuscript::load_prose_stash(root, &slug)
-        {
-            errors.push(format!("manuscripts/{slug}/stash.toml: {e:#}"));
-        }
-    }
-    errors
 }
 
 fn parse_optional_toml_blob<T: serde::de::DeserializeOwned + Default>(

@@ -298,6 +298,42 @@ pub(crate) fn run_check_command(
         eprintln!("[ERROR] {err}");
         total_errors += 1;
     }
+    if thread.is_none() {
+        for err in crate::manuscript::validate_workspace_manuscripts(&root) {
+            eprintln!("[ERROR] {err}");
+            total_errors += 1;
+        }
+    }
+    for (slug, td) in &ws.threads {
+        if let Some(ref tf) = thread
+            && tf != slug
+        {
+            continue;
+        }
+        if td.config.status != crate::model::ThreadStatus::Settled {
+            continue;
+        }
+        let te = &ws_eval.threads[slug];
+        for (cid, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != crate::model::Lifecycle::Active
+                || doc.frontmatter.kind == crate::model::CardKind::DeadEnd
+            {
+                continue;
+            }
+            let st = &te.states[cid];
+            if st.state == crate::model::EpistemicState::Falsified || st.has_failed_check {
+                eprintln!(
+                    "[ERROR] settled thread `{slug}` contains falsified/failing card `{slug}/{cid}` (reopen thread or fix failure)"
+                );
+                total_errors += 1;
+            } else if st.has_suspect_taint() {
+                eprintln!(
+                    "[ERROR] settled thread `{slug}` contains card `{slug}/{cid}` with suspect source taint"
+                );
+                total_errors += 1;
+            }
+        }
+    }
     let mut lint = ThreadLintWarnings::default();
 
     if thread.is_none() {

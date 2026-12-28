@@ -1598,6 +1598,30 @@ fn validate_spool_ref_taints(
             excerpt_ref: None,
         });
     }
+    if !matches!(
+        pin.state.as_str(),
+        "formal" | "verified" | "pass" | "ok" | "corpus"
+    ) {
+        let (category, message) = if pin.state == "unverified" {
+            (
+                TaintCategory::Caveat,
+                format!("unverified spool item: {ref_disp}"),
+            )
+        } else {
+            (
+                TaintCategory::Structural,
+                format!("invalid spool item state `{}` on {ref_disp}", pin.state),
+            )
+        };
+        acc.push_taint(TaintEntry {
+            category,
+            kind: TaintKind::UpstreamStatus,
+            message,
+            direct: false,
+            origin: Some(ref_disp.clone()),
+            excerpt_ref: None,
+        });
+    }
     for ut in &pin.taints {
         let cat = match ut.category.to_ascii_lowercase().as_str() {
             "structural" => TaintCategory::Structural,
@@ -2163,15 +2187,25 @@ fn evaluate_card_evidence(
             excerpt_ref: None,
         });
     }
+    let current_gap_passes: Vec<&RefereeRecord> = ev
+        .map(|e| {
+            e.all_referee_passes()
+                .into_iter()
+                .filter(|p| p.verdict == RefereeVerdict::Gap && matches_receipt(&p.claim_hash))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_current_gap = !current_gap_passes.is_empty();
     let referee_gap_waived = kind == CardKind::Claim
         && human_current
         && referee_current
-        && referee.is_some_and(|r| {
-            r.verdict == RefereeVerdict::Gap
-                && human.is_some_and(|h| {
-                    !h.note.trim().is_empty()
-                        && h.waived_referee_gap_hash.as_deref() == Some(r.finding_hash().as_str())
-                })
+        && referee_verdict == Some(RefereeVerdict::Gap)
+        && has_current_gap
+        && human.is_some_and(|h| {
+            !h.note.trim().is_empty()
+                && current_gap_passes
+                    .iter()
+                    .all(|g| h.waives_gap_hash(&g.finding_hash()))
         });
     if kind == CardKind::Claim
         && human_current
@@ -2627,6 +2661,7 @@ mod tests {
                         signed_by: None,
                         had_override_warnings: vec![],
                         waived_referee_gap_hash: None,
+                        waived_referee_gap_hashes: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -2707,6 +2742,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -2784,6 +2820,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 referee_passes: Vec::new(),
                 human_signoff: Some(HumanSignoff {
@@ -2793,6 +2830,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 locked_statement_hash: None,
                 ..Default::default()
@@ -2883,6 +2921,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -2981,6 +3020,7 @@ mod tests {
                         signed_by: None,
                         had_override_warnings: vec![],
                         waived_referee_gap_hash: None,
+                        waived_referee_gap_hashes: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -3216,6 +3256,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -3250,6 +3291,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h1,
@@ -3258,6 +3300,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: Vec::new(),
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3288,6 +3331,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let gap_fp = gap_rec.finding_hash();
         ws3.save_evidence(
@@ -3302,6 +3346,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec!["waived referee gap".into()],
                     waived_referee_gap_hash: Some(gap_fp.clone()),
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3335,6 +3380,7 @@ mod tests {
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: st4.merkle_hash.clone(),
@@ -3343,6 +3389,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec!["waived referee gap".into()],
                     waived_referee_gap_hash: Some(gap_fp.clone()),
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3372,6 +3419,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let fail_fp = fail_rec.finding_hash();
         ws5.save_evidence(
@@ -3386,6 +3434,7 @@ mod tests {
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: Some(fail_fp),
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3607,6 +3656,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         });
         ev_gap.human_signoff = Some(HumanSignoff {
             claim_hash: h_a4,
@@ -3615,6 +3665,7 @@ mod tests {
             signed_by: None,
             had_override_warnings: vec![],
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         });
         ws3.save_evidence("t1", "our-a4", &ev_gap).unwrap();
         let ws6 = Workspace::load(dir.path()).unwrap();
@@ -3670,6 +3721,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         });
         ws0.save_evidence("t1", "lem1", &ev).unwrap();
 
@@ -3704,6 +3756,7 @@ mod tests {
             signed_by: None,
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         });
         ws1.save_evidence("t1", "lem1", &ev).unwrap();
         let ws2 = Workspace::load(root).unwrap();
@@ -4024,6 +4077,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         });
         ev.human_signoff = Some(HumanSignoff {
             claim_hash: pinned1_hash.clone(),
@@ -4032,6 +4086,7 @@ mod tests {
             signed_at: Utc::now(),
             had_override_warnings: vec![],
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         });
         ws1.save_evidence("t1", "pinned", &ev).unwrap();
         let ws1b = Workspace::load(root).unwrap();
@@ -4153,6 +4208,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let mk_human = |hash: &str| HumanSignoff {
             claim_hash: hash.into(),
@@ -4161,6 +4217,7 @@ mod tests {
             signed_by: None,
             had_override_warnings: Vec::new(),
             waived_referee_gap_hash: None,
+            waived_referee_gap_hashes: Vec::new(),
         };
 
         // 1. Stale human_signoff + current referee PASS -> RefereedPass (human_stale stays true)
@@ -4347,6 +4404,7 @@ Formal.
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -4400,6 +4458,7 @@ Formal.
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -4520,6 +4579,7 @@ Formal.
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -4567,6 +4627,7 @@ Formal.
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 ..Default::default()
             },
@@ -4810,6 +4871,7 @@ Formal.
             check_audit: None,
             excerpt_coverage: None,
             eval_runs: Vec::new(),
+            provenance: None,
         };
         let old_fh = leg_ref.finding_hash();
         ws_w0
@@ -4825,6 +4887,7 @@ Formal.
                         signed_by: None,
                         had_override_warnings: vec!["waived referee gap".into()],
                         waived_referee_gap_hash: Some(old_fh),
+                        waived_referee_gap_hashes: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -4911,6 +4974,7 @@ Formal.
                         signed_by: None,
                         had_override_warnings: vec![],
                         waived_referee_gap_hash: None,
+                        waived_referee_gap_hashes: Vec::new(),
                     }),
                     ..Default::default()
                 },
@@ -5095,6 +5159,7 @@ Formal.
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h_mod,
@@ -5103,6 +5168,7 @@ Formal.
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -5375,6 +5441,7 @@ Formal.
                 check_audit: None,
                 excerpt_coverage: None,
                 eval_runs: Vec::new(),
+                provenance: None,
             };
 
         // Stamp a FAIL verdict under `extra_legacy_hashes[0]`.
@@ -5531,6 +5598,7 @@ Formal.
                     signed_by: None,
                     had_override_warnings: vec![],
                     waived_referee_gap_hash: None,
+                    waived_referee_gap_hashes: Vec::new(),
                 }),
                 ..Default::default()
             };
@@ -5551,6 +5619,7 @@ Formal.
                     check_audit: None,
                     excerpt_coverage: None,
                     eval_runs: Vec::new(),
+                    provenance: None,
                 },
                 &[],
                 None,

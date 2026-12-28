@@ -247,18 +247,32 @@ fn render_eval_continuation_prompt(
     out
 }
 
+fn sanitize_eval_lang_tag(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "text".to_string()
+    } else {
+        clean
+    }
+}
+
 fn unknown_lang_error_output(
     lang_raw: &str,
     code: &str,
     runtime: &RefereeEvalRuntime,
 ) -> RefereeEvalSnippetOutput {
+    let safe_lang = sanitize_eval_lang_tag(lang_raw);
     let msg = format!(
-        "unsupported or unavailable eval language `{lang_raw}` (available: {})",
+        "unsupported or unavailable eval language `{safe_lang}` (available: {})",
         runtime.available_langs_csv()
     );
     RefereeEvalSnippetOutput {
         record: RefereeEvalRun {
-            lang: lang_raw.to_string(),
+            lang: safe_lang,
             code: code.chars().take(1024).collect(),
             exit_code: None,
             timed_out: false,

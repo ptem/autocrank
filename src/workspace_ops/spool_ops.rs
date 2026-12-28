@@ -1082,6 +1082,9 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                 continue;
             }
             let st = &te.states[cid];
+            if let Some(reason) = st.blocker_reason() {
+                bail!("refusing to pack `{th}/{cid}`: {reason}");
+            }
             let blocking_taints: Vec<&str> = st
                 .taint_entries
                 .iter()
