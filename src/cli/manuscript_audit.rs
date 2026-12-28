@@ -85,7 +85,7 @@ async fn run_manuscript_slot_audit_command(
     let ws_eval = evaluate_workspace(&ws);
     let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
     let eff = crate::settings::load_effective_settings(&ws);
-    let allow_api = eff.effective_allow_api_billing(args.allow_api_billing);
+    let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, args.allow_api_billing)?;
     let drv_name = resolve_driver_name(args.driver, eff.default_referee_driver);
     let drivers = load_drivers(&ws.root)?;
     let drv_cfg = drivers

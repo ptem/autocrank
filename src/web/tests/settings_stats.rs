@@ -1281,6 +1281,19 @@ async fn settings_drivers_section_renders_and_persists_runner_billing() {
         Some(crate::settings::DriverBillingMode::AllowApiKey)
     );
 
+    // Invalid non-empty driver_billing value must return HTTP 400 and preserve existing override.
+    let r_bad = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=drivers&driver_billing=quota-only-typo",
+        )
+        .await;
+    assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        crate::settings::load_repo_settings(root).driver_billing,
+        Some(crate::settings::DriverBillingMode::AllowApiKey)
+    );
+
     // Resetting driver_billing to inherit clears the repo override and removes it from overridden_keys.
     let r_inh = app
         .post_form_json(

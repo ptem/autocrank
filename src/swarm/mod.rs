@@ -275,6 +275,8 @@ struct SwarmRunInternal {
     referee_driver: String,
     referee_model: Option<String>,
     referee_effort: EffortLevel,
+    allow_api_billing: bool,
+    pinned_drivers: Option<crate::drivers::DriversFile>,
     cancel_tx: watch::Sender<bool>,
     cards: Vec<SwarmCardRuntime>,
 }
@@ -356,6 +358,9 @@ struct WaveCardTask {
     thread: String,
     card: String,
     max_steps: usize,
+    allow_api_billing: bool,
+    pinned_drivers: crate::drivers::DriversFile,
+    pinned_referee_eval: (bool, u8),
     cfg: SwarmConfig,
     sem: Arc<Semaphore>,
     sync_lock: Arc<AsyncMutex<()>>,
@@ -622,12 +627,18 @@ impl SwarmManager {
         &self,
         ws_root: &Path,
         cfg: &SwarmConfig,
-    ) -> Result<DriverConfig> {
-        let allow_api_billing = Workspace::load(ws_root)
+    ) -> Result<(DriverConfig, crate::drivers::DriversFile, bool, (bool, u8))> {
+        let (allow_api_billing, pinned_referee_eval) = Workspace::load(ws_root)
             .map(|ws| {
-                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
+                let eff = crate::settings::load_effective_settings(&ws);
+                let en = eff.referee_eval != crate::settings::RefereeEvalMode::Off
+                    && eff.referee_eval_max_rounds > 0;
+                (
+                    eff.effective_allow_api_billing(false),
+                    (en, eff.referee_eval_max_rounds),
+                )
             })
-            .unwrap_or(false);
+            .unwrap_or((false, (false, 0)));
         let drivers = load_drivers(ws_root)?;
         let dev_drv = drivers
             .drivers
@@ -703,7 +714,7 @@ impl SwarmManager {
             if let DriverConfig::Cli { cmd, .. } = drv_cfg
                 && let Some(bin) = cmd.first()
                 && !anthropic_key_effective
-                && let Some(st) = probe_claude_cli_auth(bin).await
+                && let Some(st) = probe_claude_cli_auth(bin, allow_api_billing).await
                 && !st.logged_in
             {
                 bail!(
@@ -739,7 +750,12 @@ impl SwarmManager {
                 so_model_norm.unwrap_or("default model")
             );
         }
-        Ok(dev_drv.clone())
+        Ok((
+            dev_drv.clone(),
+            drivers,
+            allow_api_billing,
+            pinned_referee_eval,
+        ))
     }
 
     async fn validate_and_preflight_wave_targets(
@@ -1093,11 +1109,6 @@ impl SwarmManager {
             });
         });
 
-        let allow_api_billing = Workspace::load(&task.ws_root)
-            .map(|ws| {
-                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
-            })
-            .unwrap_or(false);
         let opts = CookOptions {
             thread: task.thread.clone(),
             claim: Some(task.card.clone()),
@@ -1113,7 +1124,7 @@ impl SwarmManager {
             second_opinion_driver: task.cfg.second_opinion_driver.clone(),
             second_opinion_model: task.cfg.second_opinion_model.clone(),
             second_opinion_effort: task.cfg.second_opinion_effort,
-            allow_api_billing,
+            allow_api_billing: task.allow_api_billing,
         };
 
         self.update_card(&task.run_id, &task.thread, &task.card, |c| {
@@ -1143,6 +1154,8 @@ impl SwarmManager {
                 worktree_cb: Some(worktree_cb),
                 cancel_rx: Some(task.cancel_rx.clone()),
                 sync_lock: Some(Arc::clone(&task.sync_lock)),
+                pinned_drivers: Some(task.pinned_drivers.clone()),
+                pinned_referee_eval: Some(task.pinned_referee_eval),
             },
         )
         .await;
@@ -1292,7 +1305,8 @@ impl SwarmManager {
             bail!("Select at least one card to cook.");
         }
 
-        let dev_drv = self.validate_wave_drivers(&ws_root, &cfg).await?;
+        let (dev_drv, pinned_drivers, allow_api_billing, pinned_referee_eval) =
+            self.validate_wave_drivers(&ws_root, &cfg).await?;
         let (persist_unattended_consent, dedup_targets) = self
             .validate_and_preflight_wave_targets(&ws_root, &dev_drv, &cfg, grant_unattended_consent)
             .await?;
@@ -1365,6 +1379,8 @@ impl SwarmManager {
                 referee_driver: cfg.referee_driver.clone(),
                 referee_model: cfg.referee_model.clone(),
                 referee_effort: cfg.referee_effort,
+                allow_api_billing,
+                pinned_drivers: Some(pinned_drivers.clone()),
                 cancel_tx,
                 cards,
             };
@@ -1396,6 +1412,9 @@ impl SwarmManager {
                     thread: target.thread,
                     card: target.card,
                     max_steps,
+                    allow_api_billing,
+                    pinned_drivers: pinned_drivers.clone(),
+                    pinned_referee_eval,
                     cfg: cfg.clone(),
                     sem: Arc::clone(&sem),
                     sync_lock: Arc::clone(&sync_lock),
@@ -1461,7 +1480,16 @@ impl SwarmManager {
             model: model_override,
             effort: effort_override,
         } = overrides;
-        let (branch, worktree, base_sha, wave_drv, wave_model, wave_eff) = {
+        let (
+            branch,
+            worktree,
+            base_sha,
+            wave_drv,
+            wave_model,
+            wave_eff,
+            wave_allow_api_billing,
+            wave_drivers,
+        ) = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard.as_mut().ok_or_else(|| anyhow!("No Cook run found"))?;
             if run.id != run_id {
@@ -1470,6 +1498,8 @@ impl SwarmManager {
             let wave_drv = run.referee_driver.clone();
             let wave_model = run.referee_model.clone();
             let wave_eff = run.referee_effort;
+            let wave_allow_api_billing = run.allow_api_billing;
+            let wave_drivers = run.pinned_drivers.clone();
             let c = run
                 .find_card_mut(thread, card)
                 .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in Cook run"))?;
@@ -1504,6 +1534,8 @@ impl SwarmManager {
                 wave_drv,
                 wave_model,
                 wave_eff,
+                wave_allow_api_billing,
+                wave_drivers,
             )
         };
 
@@ -1576,6 +1608,7 @@ impl SwarmManager {
 
         let ws_cfg = Workspace::load(ws_root)?;
         let eff_settings = crate::settings::load_effective_settings(&ws_cfg);
+        let live_allow_api_billing = eff_settings.effective_allow_api_billing(false);
         let driver_name = driver_override
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
@@ -1591,7 +1624,10 @@ impl SwarmManager {
             .filter(|s| !s.trim().is_empty())
             .or(wave_model);
         let effort = effort_override.unwrap_or(wave_eff);
-        let drivers = crate::drivers::load_drivers(ws_root)?;
+        let drivers = match wave_drivers {
+            Some(d) => d,
+            None => crate::drivers::load_drivers(ws_root)?,
+        };
         let drv = drivers
             .drivers
             .get(&driver_name)
@@ -1617,11 +1653,6 @@ impl SwarmManager {
             }
         });
 
-        let allow_api_billing = Workspace::load(ws_root)
-            .map(|ws| {
-                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
-            })
-            .unwrap_or(false);
         let exec_opts = crate::referee::FidelityExecOptions {
             ws_root,
             ledger_root: ws_root,
@@ -1634,7 +1665,8 @@ impl SwarmManager {
             cancel_rx: Some(self.shutdown_rx.clone()),
             evidence_lock: None,
             persist_evidence: false,
-            allow_api_billing,
+            // Prevent mid-wave escalation (false -> true) while honoring human revocation (true -> false).
+            allow_api_billing: wave_allow_api_billing && live_allow_api_billing,
         };
         let res = crate::referee::execute_fidelity_pass(&prepared, &exec_opts).await;
         drop(fid_tx);

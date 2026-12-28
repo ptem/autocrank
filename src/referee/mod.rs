@@ -451,53 +451,144 @@ pub(super) fn is_empty_finding_field(lines: &[String]) -> bool {
     crate::model::is_none_like(&joined)
 }
 
-/// Extract the body of the LAST line-anchored fenced block matching `` ```<tag> `` (or longer
-/// backtick fences), tracking nested fenced code blocks (` ```lang ... ``` `) so inner snippets
-/// do not truncate the verdict block early. Falls back to `text` when no matching fence exists.
-pub(crate) fn extract_last_fenced_verdict_block<'a>(text: &'a str, tag: &str) -> &'a str {
-    let mut last_open: Option<(usize, usize)> = None; // (body_start_byte, open_backtick_len)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopLevelFence<'a> {
+    pub info: &'a str,
+    pub body: &'a str,
+    pub closed: bool,
+}
+
+pub(crate) struct ScannedTopLevelBlocks<'a> {
+    pub fences: Vec<TopLevelFence<'a>>,
+    pub prose_lines: Vec<&'a str>,
+}
+
+pub(crate) fn parse_fence_open(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed_end = line.trim_end_matches(['\r', '\n']);
+    let lead_spaces = trimmed_end.bytes().take_while(|&b| b == b' ').count();
+    if lead_spaces > 3 {
+        return None;
+    }
+    let rest = &trimmed_end[lead_spaces..];
+    let fence_ch = *rest.as_bytes().first()?;
+    if !matches!(fence_ch, b'`' | b'~') {
+        return None;
+    }
+    let run_len = rest.bytes().take_while(|&b| b == fence_ch).count();
+    if run_len < 3 {
+        return None;
+    }
+    let info = rest[run_len..].trim();
+    // CommonMark §4.5 forbids backticks in a backtick fence info string (tildes allow them).
+    if fence_ch == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((fence_ch, run_len, info))
+}
+
+pub(crate) fn is_fence_close(line: &str, fence_ch: u8, open_len: usize) -> bool {
+    let trimmed_end = line.trim_end_matches(['\r', '\n']);
+    let lead_spaces = trimmed_end.bytes().take_while(|&b| b == b' ').count();
+    if lead_spaces > 3 {
+        return false;
+    }
+    let rest = &trimmed_end[lead_spaces..];
+    let run_len = rest.bytes().take_while(|&b| b == fence_ch).count();
+    run_len >= open_len && rest[run_len..].trim().is_empty()
+}
+
+/// Single shared CommonMark §4.5 top-level backtick/tilde fence scanner used by both the eval
+/// loop (`eval.rs`) and all blind verdict parsers (`parse_fenced_fields`).
+///
+/// Non-verdict blocks obey strict CommonMark §4.5 so quoted `autocrank-verdict` tags inside
+/// ```` ````markdown ```` or `autocrank-eval` blocks are never mistaken for top-level verdicts.
+/// Inside an already-open matching verdict fence, info-tagged nested fences of equal-or-greater
+/// length with the same fence char are balanced so embedded code snippets (e.g. ```` ```lean ````
+/// inside ```` ```autocrank-verdict ````) do not truncate the verdict block early.
+pub(crate) fn scan_top_level_blocks<'a>(
+    text: &'a str,
+    verdict_tags: &[&str],
+) -> ScannedTopLevelBlocks<'a> {
+    struct Active<'a> {
+        fence_ch: u8,
+        open_len: usize,
+        info: &'a str,
+        body_start: usize,
+        is_verdict: bool,
+        inner_fence: Option<(u8, usize)>,
+    }
+
+    let mut fences = Vec::new();
+    let mut prose_lines = Vec::new();
+    let mut active: Option<Active<'a>> = None;
     let mut offset = 0usize;
+
     for raw_line in text.split_inclusive('\n') {
         let line_end = offset + raw_line.len();
-        let trimmed = raw_line.trim();
-        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-        if ticks >= 3 {
-            let info = trimmed[ticks..].trim();
-            if info.eq_ignore_ascii_case(tag) {
-                last_open = Some((line_end, ticks));
+        if let Some(mut cur) = active.take() {
+            if cur.is_verdict {
+                if let Some((in_ch, in_len)) = cur.inner_fence {
+                    if is_fence_close(raw_line, in_ch, in_len) {
+                        cur.inner_fence = None;
+                    }
+                    active = Some(cur);
+                } else if is_fence_close(raw_line, cur.fence_ch, cur.open_len) {
+                    fences.push(TopLevelFence {
+                        info: cur.info,
+                        body: text[cur.body_start..offset].trim(),
+                        closed: true,
+                    });
+                } else {
+                    if let Some((in_ch, in_len, in_info)) = parse_fence_open(raw_line)
+                        && !in_info.is_empty()
+                        && (in_ch != cur.fence_ch || in_len >= cur.open_len)
+                    {
+                        cur.inner_fence = Some((in_ch, in_len));
+                    }
+                    active = Some(cur);
+                }
+            } else if is_fence_close(raw_line, cur.fence_ch, cur.open_len) {
+                fences.push(TopLevelFence {
+                    info: cur.info,
+                    body: text[cur.body_start..offset].trim(),
+                    closed: true,
+                });
+            } else {
+                active = Some(cur);
             }
+        } else if let Some((fence_ch, run_len, info)) = parse_fence_open(raw_line) {
+            let is_verdict = verdict_tags.iter().any(|t| info.eq_ignore_ascii_case(t));
+            active = Some(Active {
+                fence_ch,
+                open_len: run_len,
+                info,
+                body_start: line_end,
+                is_verdict,
+                inner_fence: None,
+            });
+        } else if !raw_line.trim().is_empty() {
+            prose_lines.push(raw_line);
         }
         offset = line_end;
     }
 
-    let Some((body_start, open_len)) = last_open else {
-        return text;
-    };
-    if body_start >= text.len() {
-        return "";
+    if let Some(cur) = active {
+        let body = if cur.body_start >= text.len() {
+            ""
+        } else {
+            text[cur.body_start..].trim()
+        };
+        fences.push(TopLevelFence {
+            info: cur.info,
+            body,
+            closed: false,
+        });
     }
 
-    let mut inner_fence: Option<usize> = None;
-    let mut scan_off = body_start;
-    for raw_line in text[body_start..].split_inclusive('\n') {
-        let trimmed = raw_line.trim();
-        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-        if ticks >= 3 {
-            let after_ticks = trimmed[ticks..].trim();
-            if let Some(inner_len) = inner_fence {
-                if after_ticks.is_empty() && ticks >= inner_len {
-                    inner_fence = None;
-                }
-            } else if after_ticks.is_empty() && ticks >= open_len {
-                return text[body_start..scan_off].trim();
-            } else if !after_ticks.is_empty() {
-                inner_fence = Some(ticks);
-            }
-        }
-        scan_off += raw_line.len();
+    ScannedTopLevelBlocks {
+        fences,
+        prose_lines,
     }
-
-    text[body_start..].trim()
 }
 
 /// Parse a potentially Markdown-formatted `KEY: value` header line (such as `**CRITICAL_ERRORS:**`,
@@ -623,12 +714,15 @@ pub(crate) struct ParsedFencedFields {
     pub stray_after_verdict: Vec<String>,
 }
 
-/// Extract the last fenced block matching any tag in `fence_tags` (falling back to full `text`)
-/// and parse `KEY: value` headers + continuation lines into canonical sections.
+/// Extract the last top-level fenced block matching any tag in `fence_tags` (falling back
+/// strictly to non-fenced prose lines when no top-level verdict fence exists, so nested fences
+/// inside ```` ````markdown ```` or other code blocks can never be parsed as verdicts) and parse
+/// `KEY: value` headers + continuation lines into canonical sections.
 ///
 /// - `scalar_keys`: single-line header keys (e.g. `PROOF_AUDIT`) stored in `scalars`.
 /// - `section_aliases`: `(header_key, canonical_section)` pairs for multiline sections.
-/// - `trim_lines`: when `true`, skips blank lines and ```` ``` ```` lines and trims continuation lines.
+/// - `trim_lines`: when `true`, skips blank lines and ```` ``` ```` / `~~~` lines and trims
+///   continuation lines.
 pub(crate) fn parse_fenced_fields(
     text: &str,
     fence_tags: &[&str],
@@ -636,24 +730,41 @@ pub(crate) fn parse_fenced_fields(
     section_aliases: &[(&str, &str)],
     trim_lines: bool,
 ) -> ParsedFencedFields {
-    let mut block = text;
-    for tag in fence_tags {
-        let candidate = extract_last_fenced_verdict_block(text, tag);
-        if candidate.len() < text.len() {
-            block = candidate;
-            break;
-        }
-    }
+    let scanned = scan_top_level_blocks(text, fence_tags);
+    let owned_prose: String;
+    let block: &str = if let Some(found) = fence_tags.iter().find_map(|tag| {
+        scanned
+            .fences
+            .iter()
+            .rev()
+            .find(|f| f.info.eq_ignore_ascii_case(tag))
+            .map(|f| f.body)
+    }) {
+        found
+    } else {
+        owned_prose = scanned.prose_lines.concat();
+        owned_prose.as_str()
+    };
 
     let mut verdicts = Vec::new();
     let mut scalars: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut stray_after_verdict = Vec::new();
     let mut active_section: Option<&str> = None;
+    let mut nested_fence: Option<(u8, usize)> = None;
 
     for line in block.lines() {
         let mut matched_header = false;
-        if let Some((key, rest)) = parse_verdict_field_header(line) {
+        if let Some((in_ch, in_len)) = nested_fence {
+            if is_fence_close(line, in_ch, in_len) {
+                nested_fence = None;
+            }
+        } else if active_section.is_some()
+            && let Some((in_ch, in_len, in_info)) = parse_fence_open(line)
+            && !in_info.is_empty()
+        {
+            nested_fence = Some((in_ch, in_len));
+        } else if let Some((key, rest)) = parse_verdict_field_header(line) {
             if key == "VERDICT" && !(active_section == Some("SUMMARY") && !verdicts.is_empty()) {
                 verdicts.push(rest.to_string());
                 active_section = None;
@@ -679,7 +790,10 @@ pub(crate) fn parse_fenced_fields(
             let trimmed = line.trim();
             if let Some(sec) = active_section {
                 if trim_lines {
-                    if !trimmed.is_empty() && !trimmed.starts_with("```") {
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("```")
+                        && !trimmed.starts_with("~~~")
+                    {
                         sections
                             .entry(sec.to_string())
                             .or_default()
@@ -691,7 +805,11 @@ pub(crate) fn parse_fenced_fields(
                         .or_default()
                         .push(line.to_string());
                 }
-            } else if !verdicts.is_empty() && !trimmed.is_empty() && !trimmed.starts_with("```") {
+            } else if !verdicts.is_empty()
+                && !trimmed.is_empty()
+                && !trimmed.starts_with("```")
+                && !trimmed.starts_with("~~~")
+            {
                 stray_after_verdict.push(trimmed.to_string());
             }
         }

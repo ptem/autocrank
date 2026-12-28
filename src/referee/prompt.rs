@@ -675,8 +675,19 @@ fn render_target_card_body(
             st.label
         ));
     }
-    let active_flags: Vec<&str> = if ctx.role == PromptRole::TriageS1 {
-        Vec::new()
+    let active_flags: Vec<String> = if ctx.role == PromptRole::TriageS1 {
+        st.taint_entries
+            .iter()
+            .filter(|t| {
+                t.direct
+                    && matches!(
+                        t.kind,
+                        crate::model::TaintKind::SuspectSource
+                            | crate::model::TaintKind::SourceCaveat
+                    )
+            })
+            .map(|t| super::spools::sanitize_inline_meta(&t.message))
+            .collect()
     } else if ctx.role == PromptRole::Referee {
         st.taint_entries
             .iter()
@@ -689,10 +700,13 @@ fn render_target_card_body(
                             | crate::model::TaintKind::MissingFormalCheck
                     )
             })
-            .map(|t| t.message.as_str())
+            .map(|t| super::spools::sanitize_inline_meta(&t.message))
             .collect()
     } else {
-        st.taints.iter().map(String::as_str).collect()
+        st.taints
+            .iter()
+            .map(|t| super::spools::sanitize_inline_meta(t))
+            .collect()
     };
     if !active_flags.is_empty() {
         out.push_str(&format!(
@@ -1149,7 +1163,11 @@ fn render_cited_ambient_scopes_and_conflicts(
         for c in &conflicts {
             let line = format!(
                 "`{}` differs: {} uses `{}` vs {} uses `{}`",
-                c.key, c.left_scope, c.left_value, c.right_scope, c.right_value
+                super::spools::sanitize_inline_meta(&c.key),
+                super::spools::sanitize_inline_meta(&c.left_scope),
+                super::spools::sanitize_inline_meta(&c.left_value),
+                super::spools::sanitize_inline_meta(&c.right_scope),
+                super::spools::sanitize_inline_meta(&c.right_value),
             );
             push_anchored_bullet(
                 out,
@@ -1161,11 +1179,12 @@ fn render_cited_ambient_scopes_and_conflicts(
             );
         }
         for line in &symbol_conflict_lines {
+            let clean = super::spools::sanitize_inline_meta(line);
             push_anchored_bullet(
                 out,
                 ctx.use_anchors.then_some(&mut *corpus),
                 "CONV",
-                line,
+                &clean,
                 "- ",
                 "  ",
             );
@@ -1178,20 +1197,36 @@ fn render_cited_ambient_scopes_and_conflicts(
             "### Standing assumptions of cited sources (unset defaults are unspecified, not contradictory)\n",
         );
         for (label, sc) in &cited_scopes {
+            let clean_label = super::spools::sanitize_inline_meta(label);
             let mut parts = Vec::new();
+            let mut multiline_assump: Option<&str> = None;
             if let Some(ref assump) = sc.standing_assumptions {
-                parts.push(assump.clone());
+                if assump.contains('\n') || assump.contains('\r') {
+                    multiline_assump = Some(assump.trim());
+                } else {
+                    parts.push(super::spools::sanitize_inline_meta(assump));
+                }
             }
             if !sc.defaults.is_empty() {
                 let defs: Vec<String> = sc
                     .defaults
                     .iter()
-                    .map(|(k, v)| format!("`{k} = {v}`"))
+                    .map(|(k, v)| {
+                        format!(
+                            "`{} = {}`",
+                            super::spools::sanitize_inline_meta(k),
+                            super::spools::sanitize_inline_meta(v)
+                        )
+                    })
                     .collect();
                 parts.push(format!("defaults: {}", defs.join(", ")));
             }
-            if !parts.is_empty() {
-                let line = format!("{label}: {}", parts.join(" | "));
+            if !parts.is_empty() || multiline_assump.is_some() {
+                let line = if parts.is_empty() {
+                    format!("{clean_label}:")
+                } else {
+                    format!("{clean_label}: {}", parts.join(" | "))
+                };
                 push_anchored_bullet(
                     out,
                     ctx.use_anchors.then_some(&mut *corpus),
@@ -1200,6 +1235,17 @@ fn render_cited_ambient_scopes_and_conflicts(
                     "- ",
                     "  ",
                 );
+                if let Some(raw_assump) = multiline_assump {
+                    let content = if ctx.use_anchors {
+                        corpus.push_multiline("CONV", raw_assump)
+                    } else {
+                        raw_assump.to_string()
+                    };
+                    let fenced = fence_markdown_block("text", content.trim_end_matches('\n'));
+                    out.push_str("  ");
+                    out.push_str(&fenced.replace('\n', "\n  "));
+                    out.push('\n');
+                }
             }
         }
         out.push('\n');
@@ -1367,12 +1413,10 @@ fn render_used_macro_expansions(
         }
     }
     for (sp_lbl, sym) in super::spools::collect_cited_spool_symbols(ctx, claim) {
-        if !sym.tex.trim().is_empty() {
-            candidates.push((
-                format!("\\{}", sym.stem),
-                sym.tex.trim().to_string(),
-                sp_lbl,
-            ));
+        let clean_stem = super::spools::sanitize_inline_meta(&sym.stem);
+        let clean_tex = super::spools::sanitize_inline_meta(&sym.tex);
+        if !clean_stem.is_empty() && !clean_tex.is_empty() {
+            candidates.push((format!("\\{clean_stem}"), clean_tex, sp_lbl));
         }
     }
 
@@ -1445,15 +1489,28 @@ fn render_cited_sources_and_excerpts(
         }
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         if let Some(resolved) = ctx.ws.resolve_source(thread_slug, sid) {
+            let scan_flag_tag = match resolved {
+                crate::workspace::ResolvedSource::Library(lib_src)
+                    if !lib_src.scan_flags.is_empty() =>
+                {
+                    let joined =
+                        super::spools::sanitize_inline_meta(&lib_src.scan_flags.join("; "));
+                    format!(
+                        " [FLAGGED SOURCE: {}]",
+                        super::truncate_utf8_prefix(&joined, 180)
+                    )
+                }
+                _ => String::new(),
+            };
             let meta = if ctx.role.is_blind_card_audit() || resolved.ref_note().trim().is_empty() {
                 format!(
-                    "`{raw_ref}` [{}]: {}",
+                    "`{raw_ref}` [{}]{scan_flag_tag}: {}",
                     resolved.provenance().label(),
                     resolved.citation()
                 )
             } else {
                 format!(
-                    "`{raw_ref}` [{}]: {} ({})",
+                    "`{raw_ref}` [{}]{scan_flag_tag}: {} ({})",
                     resolved.provenance().label(),
                     resolved.citation(),
                     resolved.ref_note()

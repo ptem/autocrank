@@ -728,3 +728,115 @@ fn e2e_source_merge_rename_remove_guard_and_rewire_excerpt_cli() {
         "expected pending verify URL in stdout, got:\n{pending_stdout}"
     );
 }
+
+#[test]
+fn e2e_pdf_hydrate_and_attach_without_pdftotext_preserves_blobs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    assert!(
+        ac_raw_cmd(root)
+            .args([
+                "init",
+                "--name",
+                "pdf-probe-e2e",
+                "--thread",
+                "main",
+                "--no-nix",
+                "--no-git"
+            ])
+            .arg(root)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let pdf_dir = tempdir().unwrap();
+    let pdf_a = pdf_dir.path().join("paper-a.pdf");
+    let pdf_a_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+    fs::write(&pdf_a, pdf_a_bytes).unwrap();
+    let sha_a = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(pdf_a_bytes);
+        format!("{:x}", h.finalize())
+    };
+
+    // 1. Already-classified `local_pdf` source missing its local blob: `source fetch --from`
+    //    must hydrate cleanly even when `pdftotext` is absent from PATH and leave `index.toml` verbatim.
+    let index_before = format!(
+        "[sources.already-local]\ncitation = \"Hydrated Paper\"\nprovenance = \"local_pdf\"\nkind = \"pdf\"\nsha256 = \"{sha_a}\"\npdf_blob = \"blobs/already-local.pdf\"\n"
+    );
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(root.join("library/index.toml"), &index_before).unwrap();
+
+    let hydrate_out = ac_cmd(root)
+        .env("PATH", "")
+        .args([
+            "source",
+            "fetch",
+            "--from",
+            pdf_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hydrate_out.status.success(),
+        "source fetch --from must hydrate already-classified local_pdf without pdftotext:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&hydrate_out.stdout),
+        String::from_utf8_lossy(&hydrate_out.stderr)
+    );
+    assert_eq!(
+        fs::read(root.join("library/blobs/already-local.pdf")).unwrap(),
+        pdf_a_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("library/index.toml")).unwrap(),
+        index_before,
+        "hash-matched hydration without pdftotext must keep library/index.toml verbatim"
+    );
+
+    // 2. Attaching a PDF to an `external_ref` without `--scanned` when `pdftotext` is absent
+    //    must fail closed BEFORE touching `library/blobs/<id>.pdf`.
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "add",
+                "--id",
+                "ext-book",
+                "--kind",
+                "book",
+                "--citation",
+                "External Book",
+            ],
+        )
+        .status
+        .success()
+    );
+    let sentinel_blob = b"%PDF-1.4\n% existing blob sentinel\n%%EOF\n";
+    fs::create_dir_all(root.join("library/blobs")).unwrap();
+    fs::write(root.join("library/blobs/ext-book.pdf"), sentinel_blob).unwrap();
+
+    let attach_fail = ac_cmd(root)
+        .env("PATH", "")
+        .args(["source", "attach", "ext-book", pdf_a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !attach_fail.status.success(),
+        "attach on external_ref without pdftotext or --scanned must fail"
+    );
+    let stderr = String::from_utf8_lossy(&attach_fail.stderr);
+    assert!(
+        stderr.contains("pdftotext is required"),
+        "expected missing-pdftotext error, got:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read(root.join("library/blobs/ext-book.pdf")).unwrap(),
+        sentinel_blob,
+        "failed attach must not delete or overwrite an existing blob"
+    );
+}

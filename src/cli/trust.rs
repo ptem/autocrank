@@ -1,4 +1,4 @@
-use crate::cli::resolve_root;
+use crate::cli::{require_human_tty, resolve_root};
 use crate::settings::{
     CommandTrustStatus, approve_workspace_commands, inspect_workspace_trust, revoke_workspace_trust,
 };
@@ -81,6 +81,7 @@ pub(crate) fn run_trust_command(cli_root: Option<PathBuf>, action: TrustAction) 
             Ok(())
         }
         TrustAction::Approve => {
+            require_human_tty("trust approve")?;
             let ws = Workspace::load(&root)?;
             let approval = approve_workspace_commands(&ws)?;
             if approval.approved.is_empty() {
@@ -104,6 +105,7 @@ pub(crate) fn run_trust_command(cli_root: Option<PathBuf>, action: TrustAction) 
             Ok(())
         }
         TrustAction::Revoke => {
+            require_human_tty("trust revoke")?;
             if revoke_workspace_trust(&root)? {
                 println!("Revoked machine-local command trust approvals for this workspace.");
             } else {

@@ -316,11 +316,23 @@ pub(crate) async fn run_doctor_command(cli_root: Option<PathBuf>, probe: bool) -
             .as_deref()
             .map(|r| crate::ledger::load_run_ledger(r, None))
             .unwrap_or_default();
+        let allow_api_billing = resolved_root
+            .as_deref()
+            .and_then(|r| Workspace::load(r).ok())
+            .map(|ws| {
+                crate::settings::load_effective_settings(&ws).effective_allow_api_billing(false)
+            })
+            .unwrap_or_else(|| {
+                crate::settings::load_global_settings().driver_billing
+                    == Some(crate::settings::DriverBillingMode::AllowApiKey)
+                    || crate::settings::allow_api_billing_env()
+            });
         let catalog = probe_driver_catalog_optional_ws(
             resolved_root.as_deref(),
             &drivers,
             &BTreeMap::new(),
             &ledger_entries,
+            allow_api_billing,
         )
         .await;
         let mut skipped: Vec<String> = Vec::new();

@@ -241,6 +241,8 @@ pub(crate) struct CookRuntimeHooks {
     pub(crate) worktree_cb: Option<CookWorktreeCallback>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
     pub(crate) sync_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    pub(crate) pinned_drivers: Option<crate::drivers::DriversFile>,
+    pub(crate) pinned_referee_eval: Option<(bool, u8)>,
 }
 
 /// Run a bounded unattended research loop on an isolated git worktree/branch.
@@ -283,6 +285,8 @@ pub async fn run_cook_with_hooks(
             worktree_cb: None,
             cancel_rx,
             sync_lock: None,
+            pinned_drivers: None,
+            pinned_referee_eval: None,
         },
     )
     .await
@@ -299,8 +303,16 @@ fn resolve_cook_drivers(
     ws_root: &Path,
     opts: &CookOptions,
     log_tx: &Option<broadcast::Sender<String>>,
+    pinned_drivers: Option<&crate::drivers::DriversFile>,
 ) -> Result<ResolvedCookDrivers> {
-    let drivers = load_drivers(ws_root)?;
+    let owned_drivers;
+    let drivers = match pinned_drivers {
+        Some(d) => d,
+        None => {
+            owned_drivers = load_drivers(ws_root)?;
+            &owned_drivers
+        }
+    };
     let dev_drv = drivers
         .drivers
         .get(&opts.dev_driver)
@@ -681,6 +693,8 @@ struct CookRunCtx<'a> {
     branch: &'a str,
     opts: &'a CookOptions,
     drivers: &'a ResolvedCookDrivers,
+    enable_eval: bool,
+    max_eval_rounds: u8,
     step_dur: Duration,
     log_tx: &'a Option<broadcast::Sender<String>>,
     phase_cb: &'a Option<CookPhaseCallback>,
@@ -1058,9 +1072,6 @@ impl CookRunCtx<'_> {
         spec: RefereePassSpec<'_>,
         last_refereed_sha: &mut BTreeMap<(String, String), String>,
     ) -> Result<Option<Box<crate::referee::RefereePassOutcome>>> {
-        let eff_eval = crate::settings::load_effective_settings(&Workspace::load(self.ws_root)?);
-        let enable_eval = eff_eval.referee_eval != crate::settings::RefereeEvalMode::Off
-            && eff_eval.referee_eval_max_rounds > 0;
         let exec_opts = RefereeExecOptions {
             ws_root: self.wt_dir,
             ledger_root: self.ws_root,
@@ -1072,9 +1083,9 @@ impl CookRunCtx<'_> {
             log_tx: self.log_tx.as_ref(),
             cancel_rx: self.cancel_rx.clone(),
             evidence_lock: None,
-            enable_eval,
-            max_eval_rounds: eff_eval.referee_eval_max_rounds,
-            allow_api_billing: eff_eval.effective_allow_api_billing(self.opts.allow_api_billing),
+            enable_eval: self.enable_eval,
+            max_eval_rounds: self.max_eval_rounds,
+            allow_api_billing: self.opts.allow_api_billing,
         };
         let out = match execute_prepared_referee_pass(prepared_ref, &exec_opts).await {
             Ok(RefereeExecResult::Completed(o)) => o,
@@ -1558,6 +1569,16 @@ impl CookRunCtx<'_> {
     }
 }
 
+fn resolve_cook_referee_eval(ws_root: &Path, pinned: Option<(bool, u8)>) -> Result<(bool, u8)> {
+    if let Some(pair) = pinned {
+        return Ok(pair);
+    }
+    let eff = crate::settings::load_effective_settings(&Workspace::load(ws_root)?);
+    let en = eff.referee_eval != crate::settings::RefereeEvalMode::Off
+        && eff.referee_eval_max_rounds > 0;
+    Ok((en, eff.referee_eval_max_rounds))
+}
+
 pub(crate) async fn run_cook_with_runtime_hooks(
     ws_root: &Path,
     opts: CookOptions,
@@ -1570,6 +1591,8 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         worktree_cb,
         cancel_rx,
         sync_lock,
+        pinned_drivers,
+        pinned_referee_eval,
     } = hooks;
     if crate::drivers::is_cook_worker_env() {
         bail!(
@@ -1580,7 +1603,7 @@ pub(crate) async fn run_cook_with_runtime_hooks(
     if opts.max_steps == 0 || opts.max_steps > 20 {
         bail!("max_steps must be between 1 and 20");
     }
-    let resolved_drivers = resolve_cook_drivers(ws_root, &opts, &log_tx)?;
+    let resolved_drivers = resolve_cook_drivers(ws_root, &opts, &log_tx, pinned_drivers.as_ref())?;
     if opts.claim.is_some() && opts.for_target.is_some() {
         bail!("cannot combine `--claim` and `--for` in the same cook invocation");
     }
@@ -1618,12 +1641,15 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         ),
     );
 
+    let (enable_eval, max_eval_rounds) = resolve_cook_referee_eval(ws_root, pinned_referee_eval)?;
     let ctx = CookRunCtx {
         ws_root,
         wt_dir: &wt_dir,
         branch: &branch,
         opts: &opts,
         drivers: &resolved_drivers,
+        enable_eval,
+        max_eval_rounds,
         step_dur: Duration::from_secs(opts.step_timeout_secs.max(30)),
         log_tx: &log_tx,
         phase_cb: &phase_cb,

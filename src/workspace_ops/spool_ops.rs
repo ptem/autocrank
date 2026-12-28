@@ -1041,7 +1041,7 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                 .taint_entries
                 .iter()
                 .map(|t| SpoolTaintEntry {
-                    category: format!("{:?}", t.category).to_ascii_lowercase(),
+                    category: t.category.as_str().to_string(),
                     message: t.message.clone(),
                 })
                 .collect();

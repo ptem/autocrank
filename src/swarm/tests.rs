@@ -1240,6 +1240,8 @@ async fn swarm_review_required_fidelity_check_stamps_accepted_revision_on_land()
             referee_driver: "mock-fid".into(),
             referee_model: None,
             referee_effort: EffortLevel::Low,
+            allow_api_billing: false,
+            pinned_drivers: None,
             cancel_tx,
             cards: vec![SwarmCardRuntime {
                 thread: "t1".into(),
@@ -1450,6 +1452,8 @@ async fn preflight_blocks_missing_identity_and_land_guards_dirty_worktree_and_ta
             referee_driver: "mock-ref".into(),
             referee_model: None,
             referee_effort: EffortLevel::Low,
+            allow_api_billing: false,
+            pinned_drivers: None,
             cancel_tx,
             cards: vec![SwarmCardRuntime {
                 thread: "t1".into(),
@@ -2223,6 +2227,8 @@ async fn swarm_rejects_shared_proof_file_cancels_queued_and_persists_convention_
             referee_driver: "mock-ref".into(),
             referee_model: None,
             referee_effort: EffortLevel::Low,
+            allow_api_billing: false,
+            pinned_drivers: None,
             cancel_tx,
             cards: vec![SwarmCardRuntime {
                 thread: "t1".into(),

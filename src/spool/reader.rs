@@ -2810,117 +2810,245 @@ impl SpoolReader {
     /// control-character checks) and return deterministic flag strings.
     pub fn scan_for_flags(&self) -> Result<Vec<String>> {
         let mut by_code: BTreeMap<&'static str, String> = BTreeMap::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT scope_id, standing_assumptions FROM scopes ORDER BY scope_id")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (sid, sa) = row?;
-                crate::library::scan_text_field_into_flags(
-                    &format!("scope/{sid}"),
-                    &sa,
-                    &mut by_code,
-                );
-            }
-        }
-        if self.shared.has_scope_expanded_tex {
-            let mut stmt = self.conn.prepare(
-                "SELECT scope_id, stem, expanded_tex FROM scope_symbols \
-                 WHERE expanded_tex != '' ORDER BY scope_id, stem",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (sid, stem, exp) = row?;
-                crate::library::scan_text_field_into_flags(
-                    &format!("scope_symbol/{sid}/{stem}.expanded_tex"),
-                    &exp,
-                    &mut by_code,
-                );
-            }
-        }
-        if self.shared.has_scope_expanded_typst {
-            let mut stmt = self.conn.prepare(
-                "SELECT scope_id, stem, expanded_typst FROM scope_symbols \
-                 WHERE expanded_typst != '' ORDER BY scope_id, stem",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (sid, stem, exp) = row?;
-                crate::library::scan_text_field_into_flags(
-                    &format!("scope_symbol/{sid}/{stem}.expanded_typst"),
-                    &exp,
-                    &mut by_code,
-                );
-            }
-        }
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, title, statement FROM items ORDER BY id")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, title, body) = row?;
-                crate::library::scan_text_field_into_flags(
-                    &format!("item/{id}.title"),
-                    &title,
-                    &mut by_code,
-                );
-                crate::library::scan_text_field_into_flags(
-                    &format!("item/{id}.statement"),
-                    &body,
-                    &mut by_code,
-                );
-            }
-        }
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT item_id, proof_or_prose, notes FROM bodies ORDER BY item_id")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, prose, notes) = row?;
-                crate::library::scan_text_field_into_flags(
-                    &format!("body/{id}"),
-                    &prose,
-                    &mut by_code,
-                );
-                crate::library::scan_text_field_into_flags(
-                    &format!("notes/{id}"),
-                    &notes,
-                    &mut by_code,
-                );
-            }
-        }
+        self.scan_manifest_and_scopes_into_flags(&mut by_code)?;
+        self.scan_items_and_aux_into_flags(&mut by_code)?;
         Ok(by_code
             .into_iter()
             .map(|(code, detail)| format!("{code}: {detail}"))
             .collect())
+    }
+
+    fn scan_manifest_and_scopes_into_flags(
+        &self,
+        by_code: &mut BTreeMap<&'static str, String>,
+    ) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM manifest ORDER BY key")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = row?;
+            if matches!(
+                k.as_str(),
+                "built_at"
+                    | "tool_version"
+                    | "content_hash"
+                    | "schema_major"
+                    | "schema_minor"
+                    | "min_reader_major"
+                    | "min_reader_minor"
+                    | "hash_spec"
+            ) || k.starts_with("stat_")
+            {
+                continue;
+            }
+            crate::library::scan_text_field_into_flags(&format!("manifest/{k}"), &v, by_code);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope_id, standing_assumptions FROM scopes ORDER BY scope_id")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (sid, sa) = row?;
+            crate::library::scan_text_field_into_flags(&format!("scope/{sid}"), &sa, by_code);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope_id, key, value FROM scope_defaults ORDER BY scope_id, key")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (sid, k, v) = row?;
+            crate::library::scan_text_field_into_flags(
+                &format!("scope_default/{sid}/{k}.key"),
+                &k,
+                by_code,
+            );
+            crate::library::scan_text_field_into_flags(
+                &format!("scope_default/{sid}/{k}"),
+                &v,
+                by_code,
+            );
+        }
+
+        let exp_tex = if self.shared.has_scope_expanded_tex {
+            "expanded_tex"
+        } else {
+            "''"
+        };
+        let exp_typ = if self.shared.has_scope_expanded_typst {
+            "expanded_typst"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT scope_id, stem, tex, typst, definition, {exp_tex}, {exp_typ} \
+             FROM scope_symbols ORDER BY scope_id, stem"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })? {
+            let (sid, stem, tex, typst, def, etex, etyp) = row?;
+            for (suffix, val) in [
+                ("stem", stem.as_str()),
+                ("tex", tex.as_str()),
+                ("typst", typst.as_str()),
+                ("definition", def.as_str()),
+                ("expanded_tex", etex.as_str()),
+                ("expanded_typst", etyp.as_str()),
+            ] {
+                if !val.is_empty() {
+                    crate::library::scan_text_field_into_flags(
+                        &format!("scope_symbol/{sid}/{stem}.{suffix}"),
+                        val,
+                        by_code,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_items_and_aux_into_flags(
+        &self,
+        by_code: &mut BTreeMap<&'static str, String>,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, kind, title, statement, origin_pack, origin_id, state, \
+             taints_json, locator, aliases_text FROM items ORDER BY id",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })? {
+            let (id, slug, kind, title, body, op, oi, state, taints, loc, aliases) = row?;
+            for (suffix, val) in [
+                ("id", id.as_str()),
+                ("slug", slug.as_str()),
+                ("kind", kind.as_str()),
+                ("title", title.as_str()),
+                ("statement", body.as_str()),
+                ("origin_pack", op.as_str()),
+                ("origin_id", oi.as_str()),
+                ("state", state.as_str()),
+                ("taints", taints.as_str()),
+                ("locator", loc.as_str()),
+                ("aliases", aliases.as_str()),
+            ] {
+                if !val.is_empty() {
+                    crate::library::scan_text_field_into_flags(
+                        &format!("item/{id}.{suffix}"),
+                        val,
+                        by_code,
+                    );
+                }
+            }
+            if !taints.is_empty() {
+                let (parsed_taints, _) = parse_item_taints(&taints);
+                for t in parsed_taints {
+                    if !t.category.is_empty() {
+                        crate::library::scan_text_field_into_flags(
+                            &format!("item/{id}.taints"),
+                            &t.category,
+                            by_code,
+                        );
+                    }
+                    if !t.message.is_empty() {
+                        crate::library::scan_text_field_into_flags(
+                            &format!("item/{id}.taints"),
+                            &t.message,
+                            by_code,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item_id, proof_or_prose, notes FROM bodies ORDER BY item_id")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, prose, notes) = row?;
+            crate::library::scan_text_field_into_flags(&format!("body/{id}"), &prose, by_code);
+            crate::library::scan_text_field_into_flags(&format!("notes/{id}"), &notes, by_code);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT from_id, to_id, anchor_text FROM links \
+             WHERE anchor_text != '' ORDER BY from_id, to_id, relation",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (from_id, to_id, anchor) = row?;
+            crate::library::scan_text_field_into_flags(
+                &format!("link/{from_id}->{to_id}"),
+                &anchor,
+                by_code,
+            );
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT old_id, reason, note FROM retired ORDER BY old_id")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (old_id, reason, note) = row?;
+            if !reason.is_empty() {
+                crate::library::scan_text_field_into_flags(
+                    &format!("retired/{old_id}.reason"),
+                    &reason,
+                    by_code,
+                );
+            }
+            if !note.is_empty() {
+                crate::library::scan_text_field_into_flags(
+                    &format!("retired/{old_id}.note"),
+                    &note,
+                    by_code,
+                );
+            }
+        }
+        Ok(())
     }
 }
 

@@ -14,7 +14,7 @@ pub(super) fn is_spool_ref(raw: &str) -> bool {
     parse_spool_ref(raw).is_some()
 }
 
-fn sanitize_inline_meta(raw: &str) -> String {
+pub(super) fn sanitize_inline_meta(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -141,16 +141,16 @@ fn emit_vendored_def(
     def_item: &SpoolItem,
     acc: &mut SpoolPromptAcc<'_>,
 ) {
-    let op = if def_item.origin_pack.is_empty() {
-        pack_name.to_string()
+    let op = sanitize_inline_meta(if def_item.origin_pack.is_empty() {
+        pack_name
     } else {
-        def_item.origin_pack.clone()
-    };
-    let oi = if def_item.origin_id.is_empty() {
-        def_item.id.clone()
+        def_item.origin_pack.as_str()
+    });
+    let oi = sanitize_inline_meta(if def_item.origin_id.is_empty() {
+        def_item.id.as_str()
     } else {
-        def_item.origin_id.clone()
-    };
+        def_item.origin_id.as_str()
+    });
     if let Some(prev_ih) = acc.seen_defs.get(&(op.clone(), oi.clone()))
         && prev_ih != &def_item.interface_hash
     {
@@ -225,10 +225,11 @@ pub(super) fn collect_spool_symbol_conflicts(
         if !used_cmds.contains(&cmd) {
             continue;
         }
-        by_stem.entry(sym.stem.clone()).or_default().push((
+        let stem = sanitize_inline_meta(&sym.stem);
+        by_stem.entry(stem).or_default().push((
             lbl.clone(),
-            sym.tex.trim().to_string(),
-            sym.definition.trim().to_string(),
+            sanitize_inline_meta(&sym.tex),
+            sanitize_inline_meta(&sym.definition),
         ));
     }
     let mut lines = Vec::new();
@@ -238,21 +239,21 @@ pub(super) fn collect_spool_symbol_conflicts(
                 .effective_tex_macro(&stem)
                 .map(|(_, e)| e)
                 .unwrap_or_else(|| local_cv.tex.clone().unwrap_or_default());
-            let lt = local_tex.trim();
-            let ld = local_cv.definition.trim();
+            let lt = sanitize_inline_meta(&local_tex);
+            let ld = sanitize_inline_meta(&local_cv.definition);
             let local_lbl = if *is_shared {
                 "shared".to_string()
             } else {
                 target_label.to_string()
             };
             for (sp_lbl, stex, sdef) in &entries {
-                let same_tex = lt == stex;
-                let same_def = ld == sdef || sdef.is_empty() || ld.is_empty();
+                let same_tex = lt == *stex;
+                let same_def = ld == *sdef || sdef.is_empty() || ld.is_empty();
                 if !same_tex || !same_def {
                     lines.push(format!(
                         "Macro `\\{stem}` differs: {local_lbl} uses `{}` ({ld}) vs {sp_lbl} uses `{}` ({sdef})",
-                        if lt.is_empty() { "-" } else { lt },
-                        if stex.is_empty() { "-" } else { stex },
+                        if lt.is_empty() { "-" } else { lt.as_str() },
+                        if stex.is_empty() { "-" } else { stex.as_str() },
                     ));
                 }
             }
@@ -328,14 +329,24 @@ pub(super) fn render_cited_spool_items(
         } else {
             ""
         };
+        let scan_flag_tag = if m.scan_flags.is_empty() {
+            String::new()
+        } else {
+            let joined = sanitize_inline_meta(&m.scan_flags.join("; "));
+            format!(
+                " [FLAGGED SPOOL: {}]",
+                super::truncate_utf8_prefix(&joined, 180)
+            )
+        };
         match open_mounted_spool(&ctx.ws.spools, mount) {
             Ok(Some(reader)) => match reader.get_item(item_id) {
                 Ok(Some(item)) => {
                     let loc = sanitize_inline_meta(&reader.manifest().format_locator(&item));
                     let title = sanitize_inline_meta(&item.title);
+                    let kind = sanitize_inline_meta(&item.kind);
+                    let state = sanitize_inline_meta(&item.state);
                     let hdr = format!(
-                        "`@{mount}/{item_id}` ({role_lbl}, {}, state={}{trust_tag}, {loc}{susp_tag}): {title}",
-                        item.kind, item.state
+                        "`@{mount}/{item_id}` ({role_lbl}, {kind}, state={state}{trust_tag}, {loc}{susp_tag}{scan_flag_tag}): {title}",
                     );
                     push_anchored_bullet(
                         acc.out,
@@ -424,13 +435,13 @@ pub(super) fn render_cited_spool_items(
                         format!(
                             "{} ({}, {})",
                             sanitize_inline_meta(&p.title),
-                            p.kind,
-                            p.state
+                            sanitize_inline_meta(&p.kind),
+                            sanitize_inline_meta(&p.state)
                         )
                     })
                     .unwrap_or_else(|| "unpinned".to_string());
                 let line = format!(
-                    "`@{mount}/{item_id}` ({role_lbl}, unhydrated spool{susp_tag}): {pin_note} [run `autocrank spool fetch` to inspect full statement]"
+                    "`@{mount}/{item_id}` ({role_lbl}, unhydrated spool{susp_tag}{scan_flag_tag}): {pin_note} [run `autocrank spool fetch` to inspect full statement]"
                 );
                 acc.budget
                     .record("unhydrated_spool", format!("@{mount}/{item_id}"), 0, 0);

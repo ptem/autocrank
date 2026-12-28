@@ -128,6 +128,12 @@ pub(super) async fn sync_pdf_text_cache(
                 );
                 None
             }
+            PdfTextProbe::SandboxError(msg) => {
+                eprintln!(
+                    "warning: pdftotext sandbox failed ({msg}); PDF text index skipped for `{slug}`"
+                );
+                None
+            }
         }
     }
 }
@@ -863,6 +869,13 @@ async fn register_pdf_source(
                     reg.slug
                 );
             }
+            PdfTextProbe::SandboxError(msg) => {
+                let _ = fs::remove_file(&dest);
+                bail!(
+                    "cannot run pdftotext inside sandbox for `{}` ({msg}); check `[sandbox]` configuration or pass `--scanned` if this PDF is a scan",
+                    reg.slug
+                );
+            }
         }
     };
     let provenance = if opts.unrefereed {
@@ -1165,6 +1178,55 @@ pub async fn attach_local_pdf(
 
     let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
     let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
+    let treat_as_scanned = scanned
+        || (existing.provenance == SourceProvenance::ScannedPdf
+            && hash_matched
+            && existing.sha256.is_some());
+    // Only fail closed on missing pdftotext / sandbox failure when the probe determines whether
+    // provenance becomes `LocalPdf` vs `ScannedPdf`. Already-classified `LocalPdf` /
+    // `UnrefereedPreprint` sources (including `source fetch --from` hydration) keep their existing
+    // provenance and warn instead of failing or dirtying `library/index.toml`.
+    let provenance_needs_text_probe = !treat_as_scanned
+        && matches!(
+            existing.provenance,
+            SourceProvenance::ExternalRef
+                | SourceProvenance::AbstractOnly
+                | SourceProvenance::RecalledUnverified
+                | SourceProvenance::ScannedPdf
+        );
+    // Probe `pdf_src` BEFORE touching `library/blobs/<source_id>.pdf` so a failed probe never
+    // deletes or clobbers an existing attached blob.
+    let text_cache = if treat_as_scanned {
+        None
+    } else {
+        match try_extract_pdf_pages(&lib_dir, source_id, pdf_src).await {
+            PdfTextProbe::Extracted(rel) => Some(rel),
+            PdfTextProbe::SparseOrScan => None,
+            PdfTextProbe::ToolMissing(msg) => {
+                if provenance_needs_text_probe {
+                    bail!(
+                        "pdftotext is required to index `{source_id}` ({msg}); install poppler-utils, enter `nix develop`, or pass `--scanned` if this PDF is a scan"
+                    );
+                }
+                eprintln!(
+                    "warning: pdftotext not found ({msg}); PDF text index skipped for `{source_id}` (install poppler-utils or enter nix develop)"
+                );
+                None
+            }
+            PdfTextProbe::SandboxError(msg) => {
+                if provenance_needs_text_probe {
+                    bail!(
+                        "cannot run pdftotext inside sandbox for `{source_id}` ({msg}); check `[sandbox]` configuration or pass `--scanned` if this PDF is a scan"
+                    );
+                }
+                eprintln!(
+                    "warning: pdftotext sandbox failed ({msg}); PDF text index skipped for `{source_id}`"
+                );
+                None
+            }
+        }
+    };
+
     fs::create_dir_all(&blobs_dir)?;
     let pdf_rel = format!("blobs/{source_id}.pdf");
     let dest = blobs_dir.join(format!("{source_id}.pdf"));
@@ -1179,25 +1241,9 @@ pub async fn attach_local_pdf(
     } else {
         fs::write(&dest, &bytes)?;
     }
-
-    let treat_as_scanned = scanned
-        || (existing.provenance == SourceProvenance::ScannedPdf
-            && hash_matched
-            && existing.sha256.is_some());
-    let text_cache = if treat_as_scanned {
+    if treat_as_scanned {
         remove_local_text_cache(&lib_dir, source_id);
-        None
-    } else {
-        match try_extract_pdf_pages(&lib_dir, source_id, &dest).await {
-            PdfTextProbe::Extracted(rel) => Some(rel),
-            PdfTextProbe::SparseOrScan => None,
-            PdfTextProbe::ToolMissing(msg) => {
-                bail!(
-                    "pdftotext is required to index `{source_id}` ({msg}); install poppler-utils, enter `nix develop`, or pass `--scanned` if this PDF is a scan"
-                );
-            }
-        }
-    };
+    }
 
     let target_prov = if existing.provenance == SourceProvenance::UnrefereedPreprint {
         SourceProvenance::UnrefereedPreprint

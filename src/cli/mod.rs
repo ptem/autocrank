@@ -33,6 +33,47 @@ pub(crate) fn require_human_tty(action: &str) -> Result<()> {
     })
 }
 
+/// Resolve whether metered API billing is permitted for a CLI invocation.
+///
+/// Explicit `--allow-api-billing` overrides fail closed without an interactive human TTY.
+/// Ambient `AUTOCRANK_ALLOW_API_BILLING=1` in a non-interactive or agent session falls back to
+/// Quota-only with a warning instead of aborting subscription-CLI runs.
+pub(crate) fn resolve_allow_api_billing_cli(
+    eff: &crate::settings::EffectiveSettings,
+    cli_flag: bool,
+) -> Result<bool> {
+    resolve_allow_api_billing_inner(
+        eff.driver_billing,
+        cli_flag,
+        crate::settings::allow_api_billing_env(),
+        || require_human_tty("allow API billing"),
+    )
+}
+
+fn resolve_allow_api_billing_inner(
+    mode: crate::settings::DriverBillingMode,
+    cli_flag: bool,
+    env_override: bool,
+    check_human_tty: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if mode == crate::settings::DriverBillingMode::AllowApiKey {
+        return Ok(true);
+    }
+    if cli_flag {
+        check_human_tty()?;
+        return Ok(true);
+    }
+    if env_override {
+        if check_human_tty().is_ok() {
+            return Ok(true);
+        }
+        eprintln!(
+            "[billing] ignoring `AUTOCRANK_ALLOW_API_BILLING` in non-interactive or agent session; staying in Quota-only mode (enable Allow API keys in Settings -> Drivers & Sync for headless runs)."
+        );
+    }
+    Ok(false)
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum ModeArg {
     Informal,
@@ -332,5 +373,40 @@ mod tests {
         let msg = ambig.to_string();
         assert!(msg.contains("ambiguous card `shared`"));
         assert!(msg.contains("t1/shared") && msg.contains("t2/shared"));
+    }
+
+    #[test]
+    fn resolve_allow_api_billing_gates_flag_and_degrades_ambient_env_without_tty() {
+        use crate::settings::DriverBillingMode;
+        let ok_tty = || Ok(());
+        let no_tty = || Err(anyhow!("non-interactive"));
+
+        assert!(
+            resolve_allow_api_billing_inner(DriverBillingMode::AllowApiKey, false, false, no_tty)
+                .unwrap()
+        );
+        assert!(
+            !resolve_allow_api_billing_inner(DriverBillingMode::QuotaOnly, false, false, no_tty)
+                .unwrap()
+        );
+        // Explicit `--allow-api-billing` fails closed without an interactive human TTY.
+        assert!(
+            resolve_allow_api_billing_inner(DriverBillingMode::QuotaOnly, true, false, no_tty)
+                .is_err()
+        );
+        assert!(
+            resolve_allow_api_billing_inner(DriverBillingMode::QuotaOnly, true, false, ok_tty)
+                .unwrap()
+        );
+        // Ambient `AUTOCRANK_ALLOW_API_BILLING=1` degrades safely to Quota-only without TTY
+        // instead of aborting subscription-CLI runs, and activates with an interactive TTY.
+        assert!(
+            !resolve_allow_api_billing_inner(DriverBillingMode::QuotaOnly, false, true, no_tty)
+                .unwrap()
+        );
+        assert!(
+            resolve_allow_api_billing_inner(DriverBillingMode::QuotaOnly, false, true, ok_tty)
+                .unwrap()
+        );
     }
 }

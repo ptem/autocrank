@@ -1370,7 +1370,8 @@ async fn probe_driver_catalog_resolves_claude_and_agy_shims_outside_workspace() 
             model_family: None,
         },
     );
-    let catalog = probe_driver_catalog(probe_ws.path(), &drivers, &BTreeMap::new(), &[]).await;
+    let catalog =
+        probe_driver_catalog(probe_ws.path(), &drivers, &BTreeMap::new(), &[], false).await;
     let c_entry = catalog.iter().find(|e| e.name == "claude-code").unwrap();
     assert!(
         c_entry.auth_ok,
@@ -1702,7 +1703,7 @@ async fn live_cli_canary_one_turn() {
         let anthropic_key = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
         let authed = is_driver_runnable(cfg)
             && (anthropic_key
-                || probe_claude_cli_auth("claude")
+                || probe_claude_cli_auth("claude", false)
                     .await
                     .is_some_and(|s| s.logged_in));
         if authed {
@@ -2217,7 +2218,7 @@ async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
             model_family: None,
         },
     );
-    let catalog = probe_driver_catalog(root, &drivers, &BTreeMap::new(), &[]).await;
+    let catalog = probe_driver_catalog(root, &drivers, &BTreeMap::new(), &[], false).await;
     assert!(
         !pwn_flag.exists(),
         "read-only driver probe must never execute relative or workspace-contained binaries"
@@ -2693,7 +2694,7 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
     );
     let cat = tokio::time::timeout(
         Duration::from_secs(4),
-        probe_driver_catalog(dir.path(), &drivers, &BTreeMap::new(), &[]),
+        probe_driver_catalog(dir.path(), &drivers, &BTreeMap::new(), &[], false),
     )
     .await
     .expect("stalled local /models body must respect 1500ms timeout");
@@ -2764,7 +2765,7 @@ async fn ledger_ok_rate_cache_write_tokens_and_agy_dev_system_prompt() {
         },
     );
     let ledger_entries = crate::ledger::load_run_ledger(root, None);
-    let cat = probe_driver_catalog(root, &drivers, &BTreeMap::new(), &ledger_entries).await;
+    let cat = probe_driver_catalog(root, &drivers, &BTreeMap::new(), &ledger_entries, false).await;
     let agy = cat.iter().find(|d| d.name == "agy-cli").unwrap();
     let flash = agy
         .models
@@ -3250,6 +3251,132 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
             prep_agy.env_removals.contains(&var.to_string()),
             "expected {var} in agy env_removals: {:?}",
             prep_agy.env_removals
+        );
+    }
+
+    // Custom/wrapped CLIs (e.g. `nix develop --command claude`) must also scrub the full
+    // cross-family billing/gateway env list (including Foundry, Azure, Vertex, base URLs).
+    let prep_custom = prepare_cli_invocation(
+        &[
+            "nix".into(),
+            "develop".into(),
+            "--command".into(),
+            "claude".into(),
+            "-p".into(),
+        ],
+        true,
+        &quota_opts,
+        false,
+    )
+    .unwrap();
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AZURE_OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "VERTEX_PROJECT",
+    ] {
+        assert!(
+            prep_custom.env_removals.contains(&var.to_string()),
+            "expected {var} in custom wrapper env_removals"
+        );
+    }
+    // Preserve GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION needed by Gemini Workspace
+    // subscription logins (Vertex API billing is still blocked via GOOGLE_GENAI_USE_VERTEXAI).
+    assert!(
+        !prep_custom
+            .env_removals
+            .contains(&"GOOGLE_CLOUD_PROJECT".to_string())
+    );
+    assert!(
+        !prep_custom
+            .env_removals
+            .contains(&"GOOGLE_CLOUD_LOCATION".to_string())
+    );
+
+    // Non-loopback or parameterized keyless OpenAiCompat endpoints must fail closed under Quota-only.
+    for bad_url in [
+        "https://gateway.example.com/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "http://@127.0.0.1:8080/v1",
+        "http://127.0.0.1:8080/v1?api_key=secret",
+        "http://127.0.0.1:8080/v1#frag",
+        "ftp://127.0.0.1/v1",
+    ] {
+        let drv = DriverConfig::OpenAiCompat {
+            base_url: bad_url.into(),
+            model: "local".into(),
+            api_key_env: None,
+            max_tokens: None,
+            model_family: None,
+        };
+        assert!(
+            enforce_driver_billing_policy(&drv, false).is_err(),
+            "Quota-only must refuse {bad_url}"
+        );
+        assert!(
+            enforce_driver_billing_policy(&drv, true).is_ok(),
+            "AllowApiKey should permit {bad_url}"
+        );
+    }
+    for ok_url in [
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:8000/v1",
+        "http://[::1]:8080/v1",
+        "http://127.0.0.2:8080/v1",
+    ] {
+        let drv = DriverConfig::OpenAiCompat {
+            base_url: ok_url.into(),
+            model: "local".into(),
+            api_key_env: None,
+            max_tokens: None,
+            model_family: None,
+        };
+        assert!(
+            enforce_driver_billing_policy(&drv, false).is_ok(),
+            "Quota-only should allow clean loopback {ok_url}"
+        );
+    }
+
+    // Wrapped and shell-invoked `agy` commands must be detected for BYOK billing checks.
+    for wrapped in [
+        vec!["agy".into(), "-p".into()],
+        vec!["/usr/local/bin/agy".into()],
+        vec![
+            "nix".into(),
+            "develop".into(),
+            "--command".into(),
+            "agy".into(),
+        ],
+        vec!["nix".into(), "develop".into(), "--command=agy".into()],
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "agy --input-format stream-json".into(),
+        ],
+        vec![
+            "bash".into(),
+            "-lc".into(),
+            "exec /usr/local/bin/agy".into(),
+        ],
+        vec!["env".into(), "-S".into(), "agy -p".into()],
+    ] {
+        assert!(
+            super::cli::cmd_may_invoke_agy(&wrapped),
+            "expected cmd_may_invoke_agy=true for {wrapped:?}"
+        );
+    }
+    for non_agy in [
+        vec!["claude".into(), "-p".into()],
+        vec!["codex".into(), "--model".into(), "gpt-5".into()],
+    ] {
+        assert!(
+            !super::cli::cmd_may_invoke_agy(&non_agy),
+            "expected cmd_may_invoke_agy=false for {non_agy:?}"
         );
     }
 }

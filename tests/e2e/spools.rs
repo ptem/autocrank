@@ -758,3 +758,179 @@ fn spool_store_cli_sha256_add_and_expanded_tex_roundtrip() {
         "corrupted cached blob must be rejected on sha256:<hex> add"
     );
 }
+
+#[test]
+fn spool_pack_preserves_human_signoff_taint_category_round_trip() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_dir.path();
+    let provider_dir = tempfile::tempdir().unwrap();
+    let provider = provider_dir.path();
+
+    assert_ok(
+        &run_ac(
+            provider,
+            &[
+                "init",
+                provider.to_str().unwrap(),
+                "--name",
+                "signoff-provider",
+                "--thread",
+                "main",
+                "--no-nix",
+                "--no-git",
+            ],
+        ),
+        "init provider",
+    );
+    assert_ok(
+        &run_ac(
+            provider,
+            &[
+                "source",
+                "add",
+                "--id",
+                "book1",
+                "--kind",
+                "book",
+                "--citation",
+                "Book One",
+            ],
+        ),
+        "add book1",
+    );
+    assert_ok(
+        &run_ac(
+            provider,
+            &[
+                "source",
+                "add-excerpt",
+                "book1",
+                "Key Lemma",
+                "--slug",
+                "key-lemma",
+                "--locator",
+                "Lem. 1.1",
+                "--body",
+                "Every finite group has finite order.",
+            ],
+        ),
+        "add draft excerpt",
+    );
+    assert_ok(
+        &run_ac(
+            provider,
+            &[
+                "new-card",
+                "main",
+                "Corollary From Draft",
+                "--slug",
+                "cor-draft",
+                "--source",
+                "book1#key-lemma",
+            ],
+        ),
+        "new card citing draft excerpt",
+    );
+
+    let spool_file = provider.join("signoff.spool");
+    assert_ok(
+        &run_ac(
+            provider,
+            &[
+                "spool",
+                "pack",
+                "main",
+                "-o",
+                spool_file.to_str().unwrap(),
+                "--name",
+                "signoffpack",
+                "--version",
+                "1.0.0",
+                "--timestamp",
+                "2026-01-01T00:00:00Z",
+            ],
+        ),
+        "pack signoff spool",
+    );
+
+    let consumer_dir = tempfile::tempdir().unwrap();
+    let consumer = consumer_dir.path();
+    assert_ok(
+        &run_ac(
+            consumer,
+            &[
+                "init",
+                consumer.to_str().unwrap(),
+                "--name",
+                "signoff-consumer",
+                "--thread",
+                "main",
+                "--no-nix",
+                "--no-git",
+            ],
+        ),
+        "init consumer",
+    );
+    let add_out = ac_cmd(consumer)
+        .env("AUTOCRANK_SPOOL_DIR", store)
+        .args(["spool", "add", spool_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_ok(&add_out, "add signoff spool");
+    assert_ok(
+        &run_ac(
+            consumer,
+            &[
+                "new-card",
+                "main",
+                "Downstream Theorem",
+                "--slug",
+                "thm-down",
+            ],
+        ),
+        "new downstream card",
+    );
+    let link_out = ac_cmd(consumer)
+        .env("AUTOCRANK_SPOOL_DIR", store)
+        .args([
+            "link",
+            "main",
+            "thm-down",
+            "--dep",
+            "@signoffpack/cor-draft",
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&link_out, "link downstream card to spool item");
+
+    let pin_raw = fs::read_to_string(consumer.join(".evidence/_spools/signoffpack.json")).unwrap();
+    assert!(
+        pin_raw.contains("\"category\": \"human_signoff\""),
+        "packed spool pin must serialize TaintCategory::HumanSignoff as snake_case `human_signoff`, got:\n{pin_raw}"
+    );
+    assert!(
+        !pin_raw.contains("humansignoff"),
+        "packed spool pin must not emit concatenated `humansignoff`, got:\n{pin_raw}"
+    );
+
+    let st_out = ac_cmd(consumer)
+        .env("AUTOCRANK_SPOOL_DIR", store)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let st_stdout = assert_ok(&st_out, "status --json");
+    let st_json: serde_json::Value = serde_json::from_str(&st_stdout)
+        .unwrap_or_else(|e| panic!("invalid status --json output ({e}):\n{st_stdout}"));
+    let taints = st_json["main"]["thm-down"]["taint_entries"]
+        .as_array()
+        .expect("thm-down taint_entries array");
+    assert!(
+        taints.iter().any(|t| {
+            t["category"] == "human_signoff"
+                && t["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("@signoffpack/cor-draft"))
+        }),
+        "consumer status --json must propagate upstream human_signoff taint category, got:\n{st_stdout}"
+    );
+}

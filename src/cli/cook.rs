@@ -130,6 +130,7 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
         })?,
     };
     let eff = crate::settings::load_effective_settings(&ws);
+    let allow_api_billing = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
     let dev = resolve_driver_name(dev_driver, eff.default_dev_driver);
     let ref_d = resolve_driver_name(referee_driver, eff.default_referee_driver);
     let dev_eff = parse_effort_flag(
@@ -206,9 +207,7 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
             second_opinion_driver,
             second_opinion_model,
             second_opinion_effort: so_eff,
-            allow_api_billing: allow_api_billing
-                || eff.driver_billing == crate::settings::DriverBillingMode::AllowApiKey
-                || crate::settings::allow_api_billing_env(),
+            allow_api_billing,
         },
         None,
     )

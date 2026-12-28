@@ -258,7 +258,7 @@ pub(crate) async fn run_referee_command(
             let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
 
             let eff = crate::settings::load_effective_settings(&ws);
-            let allow_api = eff.effective_allow_api_billing(allow_api_billing);
+            let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
             let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
             let eff_level =
                 parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
@@ -465,7 +465,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         }
     };
 
-    let allow_api = eff.effective_allow_api_billing(allow_api_billing);
+    let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
     let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
     let drivers = load_drivers(&root)?;
     let drv = drivers

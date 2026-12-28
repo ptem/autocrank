@@ -295,7 +295,23 @@ fn e2e_compile_pdf_requires_trust_approval_for_custom_compiler() {
         String::from_utf8_lossy(&blocked.stdout),
         String::from_utf8_lossy(&blocked.stderr)
     );
-    assert!(run_ac(&root, &["trust", "approve"]).status.success());
+    // Non-TTY `autocrank trust approve` must fail closed (human-only gate).
+    let non_tty_approve = run_ac(&root, &["trust", "approve"]);
+    assert!(
+        !non_tty_approve.status.success(),
+        "expected non-TTY trust approve refusal, got stdout:\n{}",
+        String::from_utf8_lossy(&non_tty_approve.stdout)
+    );
+    let show = run_ac(&root, &["trust", "show", "--json"]);
+    assert!(show.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let trust_file = std::path::PathBuf::from(show_json["trust_file"].as_str().unwrap());
+    fs::create_dir_all(trust_file.parent().unwrap()).unwrap();
+    fs::write(
+        &trust_file,
+        format!("pdf_compilers = [[\"{}\"]]\n", stub_pdf_compiler.display()),
+    )
+    .unwrap();
     let compiled = run_ac(&root, &["compile-pdf", "main", "notes/draft.tex"]);
     assert!(
         compiled.status.success(),

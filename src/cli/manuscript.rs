@@ -310,7 +310,7 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
     let ws = Workspace::load(&root)?;
     let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
     let eff = crate::settings::load_effective_settings(&ws);
-    let allow_api = eff.effective_allow_api_billing(allow_api_billing);
+    let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
     let drv = resolve_driver_name(driver, eff.default_referee_driver);
     let eff_level = parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
     let (pre, receipt, inv) = verify_manuscript_with_options(

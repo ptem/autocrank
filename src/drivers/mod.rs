@@ -631,14 +631,33 @@ const HTTP_DRIVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_DRIVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(1200);
 pub(super) const LOCAL_MODELS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-fn is_loopback_http_url(url: &str) -> bool {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
-        })
-        .unwrap_or(false)
+pub(super) fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+pub(super) fn is_safe_loopback_billing_url(raw: &str) -> bool {
+    if raw.contains(['@', '?', '#']) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    is_loopback_http_url(raw)
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
 }
 
 pub(super) fn redact_url_for_display(raw: &str) -> String {

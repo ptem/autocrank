@@ -1250,6 +1250,8 @@ pub(crate) const HUMAN_ONLY_GATES: &[(&str, &[&str])] = &[
         "suspect --clear",
         &["autocrank", "suspect", "@stacks/01MB", "--clear"],
     ),
+    ("trust approve", &["autocrank", "trust", "approve"]),
+    ("trust revoke", &["autocrank", "trust", "revoke"]),
 ];
 
 fn autocrank_subcommand_block_reason(seg_tokens: &[&str]) -> Option<&'static str> {
@@ -1288,6 +1290,12 @@ fn autocrank_subcommand_block_reason(seg_tokens: &[&str]) -> Option<&'static str
         ),
         (Some("spool"), Some("store"), Some("prune")) if seg_tokens.contains(&"--apply") => Some(
             "Blocked by autocrank hook: `autocrank spool store prune --apply` is human-only. Preview without `--apply` and ask the repository owner to delete blobs from the shared machine spool store.\n",
+        ),
+        (Some("trust"), Some("approve"), _) => Some(
+            "Blocked by autocrank hook: `autocrank trust approve` is human-only. Ask the repository owner to inspect `autocrank trust show` and approve custom commands in an interactive terminal.\n",
+        ),
+        (Some("trust"), Some("revoke"), _) => Some(
+            "Blocked by autocrank hook: `autocrank trust revoke` is human-only. Ask the repository owner to manage machine-local command trust in an interactive terminal.\n",
         ),
         _ => None,
     }
@@ -1338,6 +1346,13 @@ pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
         if seg_low.contains("lock-statement") && seg_low.contains("--unlock") {
             return Some(
                 "Blocked by autocrank hook: `autocrank lock-statement --unlock` is human-only. Ask the repository owner to unlock the statement in an interactive terminal or `autocrank serve`.\n",
+            );
+        }
+        if seg_low.contains("--allow-api-billing")
+            || seg_low.contains("autocrank_allow_api_billing")
+        {
+            return Some(
+                "Blocked by autocrank hook: overriding Quota-only runner billing (`--allow-api-billing` / `AUTOCRANK_ALLOW_API_BILLING`) is human-only. Ask the repository owner to opt in via Settings or an interactive terminal.\n",
             );
         }
         if seg_low.contains("autocrank")
@@ -3191,6 +3206,22 @@ mod tests {
             "adding unlinked cosmetic symbol must not be blocked: {}",
             allowed.stderr
         );
+    }
+
+    #[test]
+    fn bash_hook_blocks_trust_and_api_billing_overrides() {
+        for cmd in [
+            "autocrank trust approve",
+            "autocrank --root /tmp/ws trust revoke",
+            "autocrank referee run main c1 --allow-api-billing",
+            "AUTOCRANK_ALLOW_API_BILLING=1 autocrank cook --thread main",
+        ] {
+            assert!(
+                bash_command_block_reason(cmd).is_some(),
+                "expected bash hook to block `{cmd}`"
+            );
+        }
+        assert!(bash_command_block_reason("autocrank trust show --json").is_none());
     }
 
     #[test]

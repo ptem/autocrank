@@ -136,7 +136,7 @@ pub(crate) async fn run_triage_command(
                 TriageS1Prep::Ready(p) => p,
             };
 
-            let allow_api = eff.effective_allow_api_billing(allow_api_billing);
+            let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
             let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
             let drivers = load_drivers(&root)?;
             let drv = drivers

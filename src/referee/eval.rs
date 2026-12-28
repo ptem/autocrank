@@ -62,40 +62,6 @@ enum TopFenceKind {
     Other,
 }
 
-fn parse_fence_open(line: &str) -> Option<(u8, usize, &str)> {
-    let trimmed_end = line.trim_end_matches(['\r', '\n']);
-    let lead_spaces = trimmed_end.bytes().take_while(|&b| b == b' ').count();
-    if lead_spaces > 3 {
-        return None;
-    }
-    let rest = &trimmed_end[lead_spaces..];
-    let fence_ch = *rest.as_bytes().first()?;
-    if !matches!(fence_ch, b'`' | b'~') {
-        return None;
-    }
-    let run_len = rest.bytes().take_while(|&b| b == fence_ch).count();
-    if run_len < 3 {
-        return None;
-    }
-    let info = rest[run_len..].trim();
-    // CommonMark §4.5 forbids backticks in a backtick fence info string (tildes allow them).
-    if fence_ch == b'`' && info.contains('`') {
-        return None;
-    }
-    Some((fence_ch, run_len, info))
-}
-
-fn is_fence_close(line: &str, fence_ch: u8, open_len: usize) -> bool {
-    let trimmed_end = line.trim_end_matches(['\r', '\n']);
-    let lead_spaces = trimmed_end.bytes().take_while(|&b| b == b' ').count();
-    if lead_spaces > 3 {
-        return false;
-    }
-    let rest = &trimmed_end[lead_spaces..];
-    let run_len = rest.bytes().take_while(|&b| b == fence_ch).count();
-    run_len >= open_len && rest[run_len..].trim().is_empty()
-}
-
 fn classify_top_fence(info: &str, verdict_fence_tag: &str) -> TopFenceKind {
     let norm = info.trim();
     if norm.eq_ignore_ascii_case(verdict_fence_tag) {
@@ -141,48 +107,24 @@ pub fn scan_top_level_fences(text: &str) -> RefereeTurnAction {
 /// Top-level CommonMark backtick/tilde fence scanner parameterized by the terminal verdict fence
 /// tag (e.g. `"autocrank-verdict"` or `"autocrank-triage"`).
 pub(crate) fn scan_top_level_fences_for(text: &str, verdict_fence_tag: &str) -> RefereeTurnAction {
-    let mut active: Option<(u8, usize, TopFenceKind, String)> = None;
+    let scanned = super::scan_top_level_blocks(text, &[verdict_fence_tag]);
     let mut has_verdict_fence = false;
     let mut eval_requests: Vec<EvalRequest> = Vec::new();
-    let mut prose_lines: Vec<&str> = Vec::new();
 
-    for raw_line in text.split_inclusive('\n') {
-        if let Some((fence_ch, open_len, kind, mut body)) = active.take() {
-            if is_fence_close(raw_line, fence_ch, open_len) {
-                match kind {
-                    TopFenceKind::Verdict => has_verdict_fence = true,
-                    TopFenceKind::Eval(lang_raw) => {
-                        let code = body.trim().to_string();
-                        if !code.is_empty() {
-                            eval_requests.push(EvalRequest { lang_raw, code });
-                        }
-                    }
-                    TopFenceKind::Other => {}
+    for fence in scanned.fences {
+        match classify_top_fence(fence.info, verdict_fence_tag) {
+            // Unclosed `autocrank-verdict` at EOF still terminates the loop so the verdict parser
+            // handles it; unclosed `autocrank-eval` at EOF is intentionally dropped rather than
+            // executing truncated code.
+            TopFenceKind::Verdict => has_verdict_fence = true,
+            TopFenceKind::Eval(lang_raw) if fence.closed => {
+                let code = fence.body.trim().to_string();
+                if !code.is_empty() {
+                    eval_requests.push(EvalRequest { lang_raw, code });
                 }
-            } else {
-                if matches!(kind, TopFenceKind::Eval(_)) {
-                    body.push_str(raw_line);
-                }
-                active = Some((fence_ch, open_len, kind, body));
             }
-            continue;
+            TopFenceKind::Eval(_) | TopFenceKind::Other => {}
         }
-
-        if let Some((fence_ch, run_len, info)) = parse_fence_open(raw_line) {
-            let kind = classify_top_fence(info, verdict_fence_tag);
-            active = Some((fence_ch, run_len, kind, String::new()));
-        } else {
-            let t = raw_line.trim();
-            if !t.is_empty() {
-                prose_lines.push(raw_line);
-            }
-        }
-    }
-
-    // Unclosed `autocrank-verdict` at EOF still terminates the loop so the verdict parser handles it;
-    // unclosed `autocrank-eval` at EOF is intentionally dropped rather than executing truncated code.
-    if let Some((_, _, TopFenceKind::Verdict, _)) = active {
-        has_verdict_fence = true;
     }
 
     if has_verdict_fence {
@@ -190,7 +132,7 @@ pub(crate) fn scan_top_level_fences_for(text: &str, verdict_fence_tag: &str) -> 
     } else if !eval_requests.is_empty() {
         RefereeTurnAction::EvalBlocks {
             requests: eval_requests,
-            scratch_note: bound_scratch_note(&prose_lines),
+            scratch_note: bound_scratch_note(&scanned.prose_lines),
         }
     } else {
         RefereeTurnAction::NoFence

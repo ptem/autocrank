@@ -92,10 +92,12 @@ pub(super) fn dir_has_tex_files(dir: &Path) -> bool {
 
 /// Extract page-indexed text using `pdftotext` if installed. Returns relative cache path only if
 /// the PDF actually has a usable text layer (not an image-only scan).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PdfTextProbe {
     Extracted(String),
     SparseOrScan,
     ToolMissing(String),
+    SandboxError(String),
 }
 
 pub(super) async fn try_extract_pdf_pages(
@@ -107,6 +109,9 @@ pub(super) async fn try_extract_pdf_pages(
     const PDFTOTEXT_MAX_BYTES: usize = 16 * 1024 * 1024;
     if !is_valid_slug(slug) {
         return PdfTextProbe::SparseOrScan;
+    }
+    if crate::fsutil::find_executable("pdftotext").is_none() {
+        return PdfTextProbe::ToolMissing("`pdftotext` was not found on PATH".to_string());
     }
     let pdf_canon = pdf_path
         .canonicalize()
@@ -140,10 +145,10 @@ pub(super) async fn try_extract_pdf_pages(
         Ok(p) => p,
         Err(e) => {
             eprintln!(
-                "warning: pdftotext skipped for {} ({e})",
+                "warning: pdftotext sandbox failed for {} ({e})",
                 pdf_path.display()
             );
-            return PdfTextProbe::ToolMissing(format!("{e:#}"));
+            return PdfTextProbe::SandboxError(format!("{e:#}"));
         }
     };
     let outcome = match crate::subprocess::run_command_bounded_with_policy(

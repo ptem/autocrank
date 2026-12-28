@@ -518,6 +518,62 @@ pub fn detect_agy_byok_provider() -> Result<Option<(std::path::PathBuf, String)>
     Ok(parse_agy_settings_byok_provider(&raw, &label)?.map(|p| (path, p)))
 }
 
+/// Unified cross-family billing/gateway environment variables stripped from every CLI driver
+/// (including custom wrappers) and CLI auth/model probes while runner billing is Quota-only.
+pub(crate) const QUOTA_ONLY_SCRUB_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_API_VERSION",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "VERTEX_PROJECT",
+    "VERTEX_LOCATION",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
+];
+
+pub(crate) fn cmd_may_invoke_agy(cmd: &[String]) -> bool {
+    cmd.iter().any(|tok| {
+        let candidate = if tok.starts_with('-') {
+            match tok.split_once('=') {
+                Some((_, val)) => val,
+                None => return false,
+            }
+        } else {
+            tok.as_str()
+        };
+        candidate
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`')
+            })
+            .any(|piece| {
+                !piece.is_empty()
+                    && !piece.starts_with('-')
+                    && detect_cli_family(piece) == CliFamily::Agy
+            })
+    })
+}
+
 /// Fail closed before launching a driver when runner billing is set to Quota-only (`allow_api_billing == false`).
 pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: bool) -> Result<()> {
     if allow_api_billing {
@@ -526,7 +582,7 @@ pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: b
     match driver {
         DriverConfig::Anthropic { api_key_env, .. } => {
             bail!(
-                "refusing metered Anthropic API driver (`{api_key_env}`) while runner billing is set to Quota only. Pass `--allow-api-billing`, set `AUTOCRANK_ALLOW_API_BILLING=1`, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+                "refusing metered Anthropic API driver (`{api_key_env}`) while runner billing is set to Quota only. Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
             );
         }
         DriverConfig::OpenAiCompat {
@@ -534,23 +590,30 @@ pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: b
             ..
         } if !env_name.trim().is_empty() => {
             bail!(
-                "refusing metered API driver (`{env_name}`) while runner billing is set to Quota only. Pass `--allow-api-billing`, set `AUTOCRANK_ALLOW_API_BILLING=1`, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+                "refusing metered API driver (`{env_name}`) while runner billing is set to Quota only. Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
             );
         }
+        DriverConfig::OpenAiCompat { base_url, .. } => {
+            if !super::is_safe_loopback_billing_url(base_url) {
+                let redacted = super::redact_url_for_display(base_url);
+                bail!(
+                    "refusing non-loopback or parameterized OpenAI-compatible endpoint (`{redacted}`) while runner billing is set to Quota only (only clean loopback endpoints stay allowed). Pass `--allow-api-billing` in an interactive terminal or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\"."
+                );
+            }
+            Ok(())
+        }
         DriverConfig::Cli { cmd, .. } => {
-            if let Some(bin) = cmd.first()
-                && detect_cli_family(bin) == CliFamily::Agy
+            if cmd_may_invoke_agy(cmd)
                 && let Some((path, provider)) = detect_agy_byok_provider()?
             {
                 bail!(
-                    "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing`, set `AUTOCRANK_ALLOW_API_BILLING=1`, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\".",
+                    "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing` in an interactive terminal, or switch Settings -> Drivers & Sync -> Runner billing to \"Allow API keys\".",
                     path.display(),
                     path.display()
                 );
             }
             Ok(())
         }
-        DriverConfig::OpenAiCompat { .. } => Ok(()),
     }
 }
 
@@ -584,23 +647,8 @@ pub fn prepare_cli_invocation(
     }
 
     if !opts.allow_api_billing {
-        match family {
-            CliFamily::Claude => {
-                draft.env_removals.push("ANTHROPIC_API_KEY".into());
-                draft.env_removals.push("ANTHROPIC_AUTH_TOKEN".into());
-                draft.env_removals.push("CLAUDE_CODE_USE_BEDROCK".into());
-                draft.env_removals.push("CLAUDE_CODE_USE_VERTEX".into());
-            }
-            CliFamily::Codex => {
-                draft.env_removals.push("OPENAI_API_KEY".into());
-                draft.env_removals.push("CODEX_API_KEY".into());
-            }
-            CliFamily::Gemini | CliFamily::Agy => {
-                draft.env_removals.push("GEMINI_API_KEY".into());
-                draft.env_removals.push("GOOGLE_API_KEY".into());
-                draft.env_removals.push("GOOGLE_GENAI_USE_VERTEXAI".into());
-            }
-            CliFamily::Custom => {}
+        for var in QUOTA_ONLY_SCRUB_ENV_VARS {
+            draft.env_removals.push((*var).to_string());
         }
     }
 

@@ -439,40 +439,92 @@ fn apply_item_patch(
 
 fn scan_spec_in_memory(spec: &SpoolBuildSpec) -> Vec<String> {
     let mut by_code: BTreeMap<&'static str, String> = BTreeMap::new();
+    for (k, v) in [
+        ("name", Some(spec.name.as_str())),
+        ("kind", Some(spec.kind.as_str())),
+        ("version", Some(spec.version.as_str())),
+        ("cite_key", spec.cite_key.as_deref()),
+        ("bibtex", spec.bibtex.as_deref()),
+        ("citation", spec.citation.as_deref()),
+        ("url_template", spec.url_template.as_deref()),
+        ("locator_template", spec.locator_template.as_deref()),
+    ] {
+        if let Some(val) = v
+            && !val.is_empty()
+        {
+            crate::library::scan_text_field_into_flags(&format!("manifest/{k}"), val, &mut by_code);
+        }
+    }
     for (sid, sc) in &spec.scopes {
         crate::library::scan_text_field_into_flags(
             &format!("scope/{sid}"),
             &sc.standing_assumptions,
             &mut by_code,
         );
+        for (k, v) in &sc.defaults {
+            crate::library::scan_text_field_into_flags(
+                &format!("scope_default/{sid}/{k}.key"),
+                k,
+                &mut by_code,
+            );
+            crate::library::scan_text_field_into_flags(
+                &format!("scope_default/{sid}/{k}"),
+                v,
+                &mut by_code,
+            );
+        }
         for (stem, sym) in &sc.symbols {
-            if !sym.expanded_tex.trim().is_empty() {
-                crate::library::scan_text_field_into_flags(
-                    &format!("scope_symbol/{sid}/{stem}.expanded_tex"),
-                    &sym.expanded_tex,
-                    &mut by_code,
-                );
-            }
-            if !sym.expanded_typst.trim().is_empty() {
-                crate::library::scan_text_field_into_flags(
-                    &format!("scope_symbol/{sid}/{stem}.expanded_typst"),
-                    &sym.expanded_typst,
-                    &mut by_code,
-                );
+            for (suffix, val) in [
+                ("stem", sym.stem.as_str()),
+                ("tex", sym.tex.as_str()),
+                ("typst", sym.typst.as_str()),
+                ("definition", sym.definition.as_str()),
+                ("expanded_tex", sym.expanded_tex.as_str()),
+                ("expanded_typst", sym.expanded_typst.as_str()),
+            ] {
+                if !val.trim().is_empty() {
+                    crate::library::scan_text_field_into_flags(
+                        &format!("scope_symbol/{sid}/{stem}.{suffix}"),
+                        val,
+                        &mut by_code,
+                    );
+                }
             }
         }
     }
     for (id, it) in &spec.items {
-        crate::library::scan_text_field_into_flags(
-            &format!("item/{id}.title"),
-            &it.title,
-            &mut by_code,
-        );
-        crate::library::scan_text_field_into_flags(
-            &format!("item/{id}.statement"),
-            &it.statement,
-            &mut by_code,
-        );
+        for (suffix, val) in [
+            ("id", it.id.as_str()),
+            ("slug", it.slug.as_str()),
+            ("kind", it.kind.as_str()),
+            ("title", it.title.as_str()),
+            ("statement", it.statement.as_str()),
+            ("origin_pack", it.origin_pack.as_str()),
+            ("origin_id", it.origin_id.as_str()),
+            ("state", it.state.as_str()),
+            ("locator", it.locator.as_str()),
+            ("aliases", it.aliases_text.as_str()),
+        ] {
+            if !val.is_empty() {
+                crate::library::scan_text_field_into_flags(
+                    &format!("item/{id}.{suffix}"),
+                    val,
+                    &mut by_code,
+                );
+            }
+        }
+        for t in &it.taints {
+            crate::library::scan_text_field_into_flags(
+                &format!("item/{id}.taints"),
+                &t.category,
+                &mut by_code,
+            );
+            crate::library::scan_text_field_into_flags(
+                &format!("item/{id}.taints"),
+                &t.message,
+                &mut by_code,
+            );
+        }
     }
     for (id, body) in &spec.bodies {
         crate::library::scan_text_field_into_flags(
@@ -485,6 +537,31 @@ fn scan_spec_in_memory(spec: &SpoolBuildSpec) -> Vec<String> {
             &body.notes,
             &mut by_code,
         );
+    }
+    for link in &spec.links {
+        if !link.anchor_text.is_empty() {
+            crate::library::scan_text_field_into_flags(
+                &format!("link/{}->{}", link.from_id, link.to_id),
+                &link.anchor_text,
+                &mut by_code,
+            );
+        }
+    }
+    for (old_id, ret) in &spec.retired {
+        if !ret.reason.is_empty() {
+            crate::library::scan_text_field_into_flags(
+                &format!("retired/{old_id}.reason"),
+                &ret.reason,
+                &mut by_code,
+            );
+        }
+        if !ret.note.is_empty() {
+            crate::library::scan_text_field_into_flags(
+                &format!("retired/{old_id}.note"),
+                &ret.note,
+                &mut by_code,
+            );
+        }
     }
     by_code
         .into_iter()

@@ -43,13 +43,19 @@ pub fn parse_claude_auth_status_json(raw: &str) -> Option<ClaudeAuthStatus> {
 }
 
 /// Probe `claude auth status --json` with a tight timeout. Returns `None` if the binary is not
-/// `claude` or if the probe times out / does not return valid JSON.
-pub async fn probe_claude_cli_auth(bin: &str) -> Option<ClaudeAuthStatus> {
+/// `claude` or if the probe times out / does not return valid JSON. When `allow_api_billing` is
+/// `false`, strips ambient API/cloud billing env vars so the probe reflects subscription auth.
+pub async fn probe_claude_cli_auth(bin: &str, allow_api_billing: bool) -> Option<ClaudeAuthStatus> {
     if detect_cli_family(bin) != CliFamily::Claude {
         return None;
     }
     let mut cmd = Command::new(bin);
     cmd.args(["auth", "status", "--json"]);
+    if !allow_api_billing {
+        for var in super::cli::QUOTA_ONLY_SCRUB_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
     let RunOutcome::Completed { stdout, stderr, .. } =
         run_command_bounded(cmd, None, Some(Duration::from_secs(2)), None)
             .await
@@ -301,8 +307,16 @@ pub async fn probe_driver_catalog(
     drivers: &DriversFile,
     cooldowns: &BTreeMap<(String, String), String>,
     ledger_entries: &[crate::model::RunLedgerEntry],
+    allow_api_billing: bool,
 ) -> Vec<DriverCatalogEntry> {
-    probe_driver_catalog_optional_ws(Some(ws_root), drivers, cooldowns, ledger_entries).await
+    probe_driver_catalog_optional_ws(
+        Some(ws_root),
+        drivers,
+        cooldowns,
+        ledger_entries,
+        allow_api_billing,
+    )
+    .await
 }
 
 fn aggregate_ledger_models(
@@ -335,14 +349,19 @@ fn aggregate_ledger_models(
     agg_by_driver_model
 }
 
+struct CliCatalogProbeCtx<'a> {
+    ws_root: Option<&'a Path>,
+    anthropic_key_set: bool,
+    allow_api_billing: bool,
+}
+
 async fn probe_cli_catalog(
     name: String,
     cmd: Vec<String>,
     runnable: bool,
     unattended_flag: Option<String>,
     default_cooldown: Option<String>,
-    ws_root: Option<&Path>,
-    anthropic_key_set: bool,
+    ctx: CliCatalogProbeCtx<'_>,
 ) -> DriverCatalogEntry {
     let bin = cmd.first().cloned().unwrap_or_default();
     let family = detect_cli_family(&bin);
@@ -350,7 +369,7 @@ async fn probe_cli_catalog(
         .or_else(|| cli_flag_value(&cmd, "-m"))
         .map(|s| s.to_string());
     let mut models: Vec<DriverModelInfo> = Vec::new();
-    let probe_blocked = is_probe_binary_blocked(ws_root, &bin);
+    let probe_blocked = is_probe_binary_blocked(ctx.ws_root, &bin);
     let mut auth_ok = runnable && !probe_blocked;
     let mut auth_status = if probe_blocked {
         format!("Blocked during read-only probe (`{bin}` is relative or inside workspace)")
@@ -384,6 +403,11 @@ async fn probe_cli_catalog(
                 }
                 let mut probe_cmd = Command::new(&bin);
                 probe_cmd.arg("models");
+                if !ctx.allow_api_billing {
+                    for var in super::cli::QUOTA_ONLY_SCRUB_ENV_VARS {
+                        probe_cmd.env_remove(var);
+                    }
+                }
                 match run_command_bounded(probe_cmd, None, Some(Duration::from_secs(4)), None).await
                 {
                     Ok(RunOutcome::Completed { status, stdout, .. }) if status.success() => {
@@ -417,31 +441,43 @@ async fn probe_cli_catalog(
                 }
             }
             CliFamily::Claude => {
-                if let Some(st) = probe_claude_cli_auth(&bin).await {
+                if let Some(st) = probe_claude_cli_auth(&bin, ctx.allow_api_billing).await {
                     if st.logged_in {
                         auth_ok = true;
                         auth_status = format!("Logged in ({})", st.auth_method);
-                        if anthropic_key_set {
-                            billing_note = Some(
+                        if ctx.anthropic_key_set {
+                            billing_note = Some(if ctx.allow_api_billing {
                                 "ANTHROPIC_API_KEY is exported — `claude` bills API instead of Pro/Max subscription."
-                                    .into(),
-                            );
+                                    .into()
+                            } else {
+                                "ANTHROPIC_API_KEY is exported (stripped in Quota-only mode)."
+                                    .into()
+                            });
                         }
-                    } else if anthropic_key_set {
+                    } else if ctx.anthropic_key_set && ctx.allow_api_billing {
                         auth_ok = true;
                         auth_status = "API key (ANTHROPIC_API_KEY)".into();
                         billing_note = Some(
                             "Using metered ANTHROPIC_API_KEY (not logged into claude.ai).".into(),
                         );
+                    } else if ctx.anthropic_key_set {
+                        auth_ok = false;
+                        auth_status =
+                            "Not logged in (Quota-only mode strips ANTHROPIC_API_KEY)".into();
+                        billing_note = Some(
+                            "Run `claude auth login` or enable Allow API keys in Settings.".into(),
+                        );
                     } else {
                         auth_ok = false;
                         auth_status = "Not logged in — run `claude auth login`".into();
                     }
-                } else if anthropic_key_set {
-                    billing_note = Some(
+                } else if ctx.anthropic_key_set {
+                    billing_note = Some(if ctx.allow_api_billing {
                         "ANTHROPIC_API_KEY is exported — `claude` bills API instead of Pro/Max subscription."
-                            .into(),
-                    );
+                            .into()
+                    } else {
+                        "ANTHROPIC_API_KEY is exported (stripped in Quota-only mode).".into()
+                    });
                 }
                 for (id, label, note) in [
                     (
@@ -615,8 +651,10 @@ async fn probe_openai_compat_catalog(
         .is_some_and(|s| !s.is_empty());
     let billing_note = if has_api_key_env {
         Some("Metered API endpoint".into())
-    } else {
+    } else if super::is_safe_loopback_billing_url(&base_url) {
         Some("Local endpoint (no API billing)".into())
+    } else {
+        Some("Remote endpoint (blocked in Quota-only mode)".into())
     };
     DriverCatalogEntry {
         name,
@@ -760,6 +798,7 @@ pub async fn probe_driver_catalog_optional_ws(
     drivers: &DriversFile,
     cooldowns: &BTreeMap<(String, String), String>,
     ledger_entries: &[crate::model::RunLedgerEntry],
+    allow_api_billing: bool,
 ) -> Vec<DriverCatalogEntry> {
     let agg_by_driver_model = aggregate_ledger_models(ledger_entries);
     let anthropic_key_set = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
@@ -787,8 +826,11 @@ pub async fn probe_driver_catalog_optional_ws(
                         runnable,
                         unattended_flag,
                         default_cooldown,
-                        ws_root_c.as_deref(),
-                        anthropic_key_set,
+                        CliCatalogProbeCtx {
+                            ws_root: ws_root_c.as_deref(),
+                            anthropic_key_set,
+                            allow_api_billing,
+                        },
                     )
                     .await
                 }

@@ -1596,8 +1596,8 @@ fn validate_spool_ref_taints(
     for ut in &pin.taints {
         let cat = match ut.category.to_ascii_lowercase().as_str() {
             "structural" => TaintCategory::Structural,
-            "suspect_source" => TaintCategory::SuspectSource,
-            "human_signoff" => TaintCategory::HumanSignoff,
+            "suspect_source" | "suspectsource" => TaintCategory::SuspectSource,
+            "human_signoff" | "humansignoff" => TaintCategory::HumanSignoff,
             _ => TaintCategory::Caveat,
         };
         acc.push_taint(TaintEntry {

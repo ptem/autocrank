@@ -205,19 +205,26 @@ pub async fn swarm_preflight_handler(
         None
     };
 
+    let eff = crate::settings::load_effective_settings(ws);
+    let allow_api_billing = eff.effective_allow_api_billing(false);
     let drivers = if let Some(mut entries) = cached_drivers {
         apply_cooldowns_to_catalog(&mut entries, &cooldowns);
         entries
     } else {
         let drivers_cfg = cw.drivers().await;
         let ledger_entries = crate::ledger::load_run_ledger(&state.root, None);
-        let probed =
-            probe_driver_catalog(&state.root, &drivers_cfg, &cooldowns, &ledger_entries).await;
+        let probed = probe_driver_catalog(
+            &state.root,
+            &drivers_cfg,
+            &cooldowns,
+            &ledger_entries,
+            allow_api_billing,
+        )
+        .await;
         state.swarm.store_driver_catalog(probed.clone());
         probed
     };
 
-    let eff = crate::settings::load_effective_settings(ws);
     let body = serde_json::json!({
         "env": env,
         "git": git,

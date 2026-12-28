@@ -567,7 +567,17 @@ fn parse_local_settings_form(
             None => existing.referee_eval_max_rounds,
         },
         driver_billing: match form.driver_billing.as_deref() {
-            Some(raw) => parse_opt(raw).and_then(crate::settings::DriverBillingMode::parse),
+            Some(raw) => match parse_opt(raw) {
+                None => None,
+                Some(v) => match crate::settings::DriverBillingMode::parse(v) {
+                    Some(mode) => Some(mode),
+                    None => {
+                        return Err(format!(
+                            "Invalid runner billing mode `{v}` (expected `quota_only`, `allow_api_key`, or `inherit`)."
+                        ));
+                    }
+                },
+            },
             None => existing.driver_billing,
         },
         sandbox,
@@ -636,6 +646,7 @@ pub async fn save_local_settings_handler(
 
     match save_local_settings(&state.root, scope, &cfg) {
         Ok(path) => {
+            state.swarm.invalidate_catalog();
             let msg = if form.reset == "1" {
                 "Cleared repository overrides.".to_string()
             } else if cfg.is_empty() {

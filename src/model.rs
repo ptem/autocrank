@@ -2004,6 +2004,19 @@ pub enum TaintCategory {
     Caveat,
 }
 
+impl TaintCategory {
+    /// Canonical snake_case serialization matching `#[serde(rename_all = "snake_case")]` and
+    /// `.spool` / Merkle taint parsers.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Structural => "structural",
+            Self::SuspectSource => "suspect_source",
+            Self::HumanSignoff => "human_signoff",
+            Self::Caveat => "caveat",
+        }
+    }
+}
+
 /// Typed cause of a `TaintEntry`, eliminating fragile English-message prefix parsing across
 /// badges, Board glyphs, Frontier routing, cookability gates, and sign-off queues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
