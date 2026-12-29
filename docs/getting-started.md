@@ -10,7 +10,7 @@ On macOS, Linux, or WSL2, install the prebuilt binary (verifies `SHA256SUMS` and
 curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
 ```
 
-You can override the install directory with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.5.3`. For Nix setups, Cargo builds from source, and upgrades, see the [Config reference](./ref-config.md).
+You can override the install directory with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.5.4`. For Nix setups, Cargo builds from source, and upgrades, see the [Config reference](./ref-config.md).
 
 ## A short worked example
 
