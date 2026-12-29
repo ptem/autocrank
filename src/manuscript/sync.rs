@@ -576,10 +576,12 @@ pub fn render_manuscript_source(
     let engine = manifest.engine;
     let pfx = engine.comment_prefix();
     let parsed = parse_fenced_manuscript(existing_raw, engine);
-    if !parsed.unclosed_fences.is_empty() {
+    if !parsed.unclosed_fences.is_empty() || !parsed.duplicate_fences.is_empty() {
+        let mut errs = parsed.unclosed_fences;
+        errs.extend(parsed.duplicate_fences);
         anyhow::bail!(
             "refusing to sync manuscript with broken sync fences: {}",
-            parsed.unclosed_fences.join("; ")
+            errs.join("; ")
         );
     }
     let fmt = resolve_effective_manuscript_format(&ws.config, manifest.format.as_ref());
@@ -591,6 +593,13 @@ pub fn render_manuscript_source(
     out.push_str(&format!("{pfx} autocrank:preamble-begin\n"));
     out.push_str(&preamble);
     out.push_str(&format!("\n{pfx} autocrank:preamble-end\n\n"));
+    if !parsed.custom_preamble.is_empty() {
+        for pre_line in &parsed.custom_preamble {
+            out.push_str(pre_line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
 
     let emit_abstract = |dst: &mut String, abs_id: &str| {
         let text = prose_overrides
@@ -819,6 +828,28 @@ pub fn render_manuscript_source(
     Ok(out)
 }
 
+/// Synchronize `manuscripts/<slug>/paper.tex` (or `.typ`) and `references.bib` against an
+/// in-memory candidate `manifest`, validating and rendering BEFORE persisting `paper.toml` so
+/// a render or fence error never leaves `paper.toml` mutated/desynced on disk.
+pub fn sync_manuscript_files_with_manifest(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    manifest: &mut PaperManifest,
+    action: &CardSyncAction,
+    prose_overrides: &BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    manifest.ensure_unique_slots();
+    let dir = manuscript_dir(&ws.root, slug)?;
+    let src_path = dir.join(manifest.engine.source_filename());
+    let existing = super::model::read_optional_file(&src_path)?;
+    let next = render_manuscript_source(ws, ws_eval, manifest, &existing, prose_overrides, action)?;
+    save_paper_manifest(&ws.root, slug, manifest)?;
+    atomic_write_bytes(&src_path, next.as_bytes())?;
+    export_manuscript_bib(ws, slug, manifest)?;
+    Ok(src_path)
+}
+
 /// Synchronize `manuscripts/<slug>/paper.tex` (or `.typ`) and `references.bib` on disk.
 pub fn sync_manuscript_files(
     ws: &Workspace,
@@ -828,16 +859,7 @@ pub fn sync_manuscript_files(
     prose_overrides: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     let mut manifest = load_paper_manifest(&ws.root, slug)?;
-    manifest.ensure_unique_slots();
-    let dir = manuscript_dir(&ws.root, slug)?;
-    let src_path = dir.join(manifest.engine.source_filename());
-    let existing = super::model::read_optional_file(&src_path)?;
-    let next =
-        render_manuscript_source(ws, ws_eval, &manifest, &existing, prose_overrides, action)?;
-    save_paper_manifest(&ws.root, slug, &manifest)?;
-    atomic_write_bytes(&src_path, next.as_bytes())?;
-    export_manuscript_bib(ws, slug, &manifest)?;
-    Ok(src_path)
+    sync_manuscript_files_with_manifest(ws, ws_eval, slug, &mut manifest, action, prose_overrides)
 }
 
 /// Compute line-level LCS diff hunks lazily for a single inspected card slot (used on demand by

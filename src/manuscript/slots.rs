@@ -1,4 +1,4 @@
-use super::fences::{extract_slot_inner_parts, parse_kv_tokens};
+use super::fences::{extract_slot_inner_parts, parse_fenced_manuscript, parse_kv_tokens};
 use super::model::{
     CardEnvKind, CardRenderMode, CardSyncState, ManuscriptEngine, PaperItem, PaperManifest,
     load_paper_manifest, manuscript_dir, read_optional_file, save_paper_manifest,
@@ -10,6 +10,7 @@ use super::render::{
 use super::render_md::RenderLinkContext;
 use super::sync::{
     CardSyncAction, inspect_manuscript, render_manuscript_source, sync_manuscript_files,
+    sync_manuscript_files_with_manifest,
 };
 use crate::merkle::{WorkspaceEvaluation, sha256_bytes};
 use crate::workspace::{Workspace, atomic_write_bytes};
@@ -917,7 +918,6 @@ pub fn apply_manuscript_slot_edit(
 
     if mutation.manifest_changed {
         manifest.ensure_unique_slots();
-        save_paper_manifest(&ws.root, slug, &manifest).map_err(SlotEditError::Internal)?;
 
         let mut accept_set = BTreeSet::new();
         if mutation.wrapper_changed && !has_body_edit && prev_state == Some(CardSyncState::Synced) {
@@ -932,8 +932,27 @@ pub fn apply_manuscript_slot_edit(
             } else {
                 CardSyncAction::AcceptSlots(accept_set)
             };
-            sync_manuscript_files(ws, ws_eval, slug, &sync_action, &BTreeMap::new())
-                .map_err(SlotEditError::Internal)?;
+            sync_manuscript_files_with_manifest(
+                ws,
+                ws_eval,
+                slug,
+                &mut manifest,
+                &sync_action,
+                &BTreeMap::new(),
+            )
+            .map_err(SlotEditError::Internal)?;
+        } else {
+            let parsed_check = parse_fenced_manuscript(&existing_src, manifest.engine);
+            if !parsed_check.unclosed_fences.is_empty() || !parsed_check.duplicate_fences.is_empty()
+            {
+                let mut errs = parsed_check.unclosed_fences;
+                errs.extend(parsed_check.duplicate_fences);
+                return Err(SlotEditError::Internal(anyhow!(
+                    "refusing to sync manuscript with broken sync fences: {}",
+                    errs.join("; ")
+                )));
+            }
+            save_paper_manifest(&ws.root, slug, &manifest).map_err(SlotEditError::Internal)?;
         }
         if mutation.wrapper_changed
             && was_fenced
@@ -1113,6 +1132,15 @@ pub fn sync_companion_proof_env(
             (pid.clone(), adv)
         })
         .collect();
+    let parsed_check = parse_fenced_manuscript(&existing_src, manifest.engine);
+    if !parsed_check.unclosed_fences.is_empty() || !parsed_check.duplicate_fences.is_empty() {
+        let mut errs = parsed_check.unclosed_fences;
+        errs.extend(parsed_check.duplicate_fences);
+        bail!(
+            "refusing to sync manuscript with broken sync fences: {}",
+            errs.join("; ")
+        );
+    }
     save_paper_manifest(&ws.root, slug, &manifest)?;
     for (pid, advance_local) in &advance_flags {
         rewrite_slot_outer_wrapper_in_file(ws, ws_eval, slug, pid, *advance_local)?;

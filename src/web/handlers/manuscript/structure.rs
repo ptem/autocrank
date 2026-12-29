@@ -8,8 +8,8 @@ use crate::manuscript::{
     PlaceCardOpts, ProofPlacement, ProseStashFile, add_prose_op, add_section_op, delete_prose_op,
     delete_section_op, load_prose_stash, manuscript_dir, move_dep_before_op, move_item_to_op,
     parse_fenced_manuscript, place_card_op, place_card_with_prereqs_op, read_optional_file,
-    remove_card_at_op, restore_stash_op, save_paper_manifest, save_prose_stash,
-    set_proof_placement_op, set_prose_setup_op, split_heading_op, sync_manuscript_files,
+    remove_card_at_op, restore_stash_op, save_prose_stash, set_proof_placement_op,
+    set_prose_setup_op, split_heading_op, sync_manuscript_files_with_manifest,
     validate_manuscript_slug,
 };
 use crate::merkle::sha256_bytes;
@@ -466,22 +466,19 @@ fn execute_structure_manuscript_locked(
         return json_error(StatusCode::BAD_REQUEST, format!("Unknown op `{}`", req.op));
     }
 
-    manifest.ensure_unique_slots();
-    if let Err(e) = save_paper_manifest(&ws.root, slug, &manifest) {
+    if let Err(e) = sync_manuscript_files_with_manifest(
+        ws,
+        ws_eval,
+        slug,
+        &mut manifest,
+        &CardSyncAction::PreserveExisting,
+        &prose_overrides,
+    ) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if stash.entries.len() != stash_len_before
         && let Err(e) = save_prose_stash(&ws.root, slug, &stash)
     {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    if let Err(e) = sync_manuscript_files(
-        ws,
-        ws_eval,
-        slug,
-        &CardSyncAction::PreserveExisting,
-        &prose_overrides,
-    ) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     record_after_snapshot(state, slug, history_label_for_op(&req.op), None, before);

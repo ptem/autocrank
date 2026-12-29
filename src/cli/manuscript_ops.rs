@@ -2,12 +2,12 @@ use crate::cli::manuscript_struct::resolve_insertion_target;
 use crate::cli::resolve_root;
 use crate::manuscript::{
     ApplySlotEditInput, CardRenderMode, CardSyncAction, CardSyncState, DisplayTitleEdit, PaperItem,
-    ProofPlacement, SeedTarget, SlotFidelityState, SlotProofState, apply_manuscript_slot_edit,
-    evaluate_all_slot_audits, find_item_location, inspect_manuscript,
+    ProofPlacement, SeedTarget, SlotEditRequest, SlotFidelityState, SlotProofState,
+    apply_manuscript_slot_edit, evaluate_all_slot_audits, find_item_location, inspect_manuscript,
     load_manuscript_slot_receipts_strict, load_paper_manifest, move_item_to_op,
-    run_manuscript_prechecks_with_slot_evals, save_paper_manifest, seed_manuscript,
-    set_proof_placement_op, splice_backing_proofs_into_slot, sync_manuscript_files,
-    update_prose_block_in_file,
+    run_manuscript_prechecks_with_slot_evals, seed_manuscript, set_proof_placement_op,
+    splice_backing_proofs_into_slot, sync_manuscript_files_with_manifest,
+    update_prose_block_in_file, update_slot_block_in_file,
 };
 use crate::merkle::evaluate_workspace;
 use crate::workspace::Workspace;
@@ -390,11 +390,11 @@ pub(crate) fn run_manuscript_meta(
             abstract_edit,
         },
     )?;
-    save_paper_manifest(&root, &args.slug, &manifest)?;
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         &ws,
         &ws_eval,
         &args.slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &prose_overrides,
     )?;
@@ -480,15 +480,15 @@ pub(crate) fn run_manuscript_set_prose(
     }
 
     if manifest_changed {
-        save_paper_manifest(&root, &args.slug, &manifest)?;
         let mut overrides = BTreeMap::new();
         if let Some(ref txt) = new_text {
             overrides.insert(args.prose_id.clone(), txt.clone());
         }
-        sync_manuscript_files(
+        sync_manuscript_files_with_manifest(
             &ws,
             &ws_eval,
             &args.slug,
+            &mut manifest,
             &CardSyncAction::PreserveExisting,
             &overrides,
         )?;
@@ -607,7 +607,7 @@ fn apply_cli_slot_mode_or_placement(
     ws_eval: &crate::merkle::WorkspaceEvaluation,
     args: &ManuscriptSetSlotArgs,
     active_slot: &str,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     if args.defer_proof {
         let out = set_proof_placement_op(
             ws,
@@ -618,7 +618,7 @@ fn apply_cli_slot_mode_or_placement(
                 appendix_sec_id: args.appendix_section.clone(),
             },
         )?;
-        return Ok(out.statement_slot);
+        return Ok((out.statement_slot, out.proof_slot));
     }
     if args.undefer_proof {
         let out = set_proof_placement_op(
@@ -628,10 +628,10 @@ fn apply_cli_slot_mode_or_placement(
             active_slot,
             ProofPlacement::Included,
         )?;
-        return Ok(out.statement_slot);
+        return Ok((out.statement_slot, out.proof_slot));
     }
     let Some(ref m_raw) = args.mode else {
-        return Ok(active_slot.to_string());
+        return Ok((active_slot.to_string(), None));
     };
     let cmode = CardRenderMode::parse(m_raw).ok_or_else(|| {
         anyhow!("invalid `--mode {m_raw}` (expected full|statement|proof|sketch|appendix)")
@@ -645,12 +645,12 @@ fn apply_cli_slot_mode_or_placement(
                 active_slot,
                 ProofPlacement::Included,
             )?;
-            Ok(out.statement_slot)
+            Ok((out.statement_slot, out.proof_slot))
         }
         CardRenderMode::Statement => {
             let out =
                 set_proof_placement_op(ws, ws_eval, &args.slug, active_slot, ProofPlacement::Omit)?;
-            Ok(out.statement_slot)
+            Ok((out.statement_slot, out.proof_slot))
         }
         CardRenderMode::Sketch => {
             let out = set_proof_placement_op(
@@ -660,9 +660,32 @@ fn apply_cli_slot_mode_or_placement(
                 active_slot,
                 ProofPlacement::Sketch,
             )?;
-            Ok(out.statement_slot)
+            Ok((out.statement_slot, out.proof_slot))
         }
         CardRenderMode::Proof | CardRenderMode::Appendix => {
+            let pre_insp = inspect_manuscript(ws, ws_eval, &args.slug)?;
+            let pre_slot = pre_insp.slots.get(active_slot);
+            let is_local = pre_slot.is_some_and(|s| {
+                matches!(
+                    s.state,
+                    CardSyncState::LocalOverride | CardSyncState::LocalConflict
+                )
+            });
+            let carried_stmt = if is_local && cmode == CardRenderMode::Appendix {
+                pre_slot
+                    .map(|s| s.current_statement_tex.clone())
+                    .filter(|t| !t.trim().is_empty())
+            } else {
+                None
+            };
+            let carried_proof = if is_local {
+                pre_slot
+                    .map(|s| s.current_proof_tex.clone())
+                    .filter(|t| !t.trim().is_empty())
+            } else {
+                None
+            };
+
             let mut m_tmp = load_paper_manifest(&ws.root, &args.slug)?;
             let mut located: Option<(usize, Option<usize>, usize)> = None;
             'find_slot: for (si, sec) in m_tmp.sections.iter_mut().enumerate() {
@@ -708,15 +731,30 @@ fn apply_cli_slot_mode_or_placement(
             let updated_slot = updated_item
                 .effective_slot_id()
                 .ok_or_else(|| anyhow!("mutated card item missing slot id"))?;
-            save_paper_manifest(&ws.root, &args.slug, &m_tmp)?;
-            sync_manuscript_files(
+            sync_manuscript_files_with_manifest(
                 ws,
                 ws_eval,
                 &args.slug,
+                &mut m_tmp,
                 &CardSyncAction::PreserveExisting,
                 &BTreeMap::new(),
             )?;
-            Ok(updated_slot)
+            if carried_stmt.is_some() || carried_proof.is_some() {
+                update_slot_block_in_file(
+                    ws,
+                    ws_eval,
+                    &args.slug,
+                    SlotEditRequest {
+                        slot_id: &updated_slot,
+                        statement: carried_stmt.as_deref(),
+                        proof: carried_proof.as_deref(),
+                        raw_body: None,
+                        expected_source_sha256: None,
+                        advance_local_baseline: false,
+                    },
+                )?;
+            }
+            Ok((updated_slot, None))
         }
     }
 }
@@ -734,7 +772,8 @@ pub(crate) fn run_manuscript_set_slot(
     let is_placement_or_mode = args.defer_proof || args.undefer_proof || args.mode.is_some();
     let active_slot =
         resolve_cli_slot_id(&ws, &ws_eval, &args.slug, &args.slot, is_placement_or_mode)?;
-    let active_slot = apply_cli_slot_mode_or_placement(&ws, &ws_eval, &args, &active_slot)?;
+    let (active_slot, deferred_proof_slot) =
+        apply_cli_slot_mode_or_placement(&ws, &ws_eval, &args, &active_slot)?;
 
     let stmt_opt = if let Some(ref p) = args.statement_file {
         Some(
@@ -763,6 +802,15 @@ pub(crate) fn run_manuscript_set_slot(
     };
     let replace_backing = (!args.backing.is_empty()).then_some(args.backing.as_slice());
 
+    // When `--defer-proof` was paired with `--proof`, route `--proof` to the companion deferred
+    // Proof slot in the Appendix instead of passing it to the Statement-only slot (which ignores it).
+    let (main_proof, companion_proof) =
+        if args.defer_proof && deferred_proof_slot.is_some() && proof_opt.is_some() {
+            (None, proof_opt.as_deref())
+        } else {
+            (proof_opt.as_deref(), None)
+        };
+
     let outcome = apply_manuscript_slot_edit(
         &ws,
         &ws_eval,
@@ -776,13 +824,35 @@ pub(crate) fn run_manuscript_set_slot(
             add_backing: &args.add_backing,
             remove_backing: &args.remove_backing,
             statement: stmt_opt.as_deref(),
-            proof: proof_opt.as_deref(),
+            proof: main_proof,
             raw_body: None,
             expected_manifest_sha256: None,
             expected_source_sha256: None,
         },
     )
     .map_err(|e| e.into_anyhow())?;
+    if let (Some(ref pslot), Some(pf_text)) = (deferred_proof_slot, companion_proof) {
+        apply_manuscript_slot_edit(
+            &ws,
+            &ws_eval,
+            &args.slug,
+            &ApplySlotEditInput {
+                slot_id: pslot,
+                env: None,
+                display_title: DisplayTitleEdit::Unchanged,
+                clear_backing: false,
+                replace_backing: None,
+                add_backing: &[],
+                remove_backing: &[],
+                statement: None,
+                proof: Some(pf_text),
+                raw_body: None,
+                expected_manifest_sha256: None,
+                expected_source_sha256: None,
+            },
+        )
+        .map_err(|e| e.into_anyhow())?;
+    }
 
     if let Some((old_lbl, new_lbl)) = outcome.label_renamed {
         warn_dangling_refs_for_label(&ws, &args.slug, outcome.engine, &old_lbl, &new_lbl);

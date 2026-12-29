@@ -165,12 +165,17 @@
         rows.push(cur);
         cur = "";
         i += 2;
-        i = skipWs(body, i);
-        if (body[i] === "*") i++;
-        i = skipWs(body, i);
+        while (i < body.length && (body[i] === " " || body[i] === "\t")) i++;
+        if (body[i] === "*") {
+          i++;
+          while (i < body.length && (body[i] === " " || body[i] === "\t")) i++;
+        }
+        // Only consume same-line `\\[dim]` spacing arguments (never row-initial `[X/G]`, `[E]`, `[0,1]`).
         if (body[i] === "[") {
           var sp = readBalanced(body, i, "[", "]");
-          if (sp) i = sp.end;
+          if (sp && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|pc|in|bp|cm|mm|dd|cc|sp|em|ex|mu)$/i.test(sp.text.trim())) {
+            i = sp.end;
+          }
         }
         continue;
       }
@@ -192,9 +197,22 @@
     var cols = [];
     var cur = "";
     var depth = 0;
+    var envDepth = 0;
     var i = 0;
     while (i < row.length) {
-      if (ampEscaped && depth === 0 && row[i] === "\\" && row[i + 1] === "&") {
+      if (row.slice(i, i + 7) === "\\begin{") {
+        envDepth++;
+        cur += "\\begin{";
+        i += 7;
+        continue;
+      }
+      if (row.slice(i, i + 5) === "\\end{") {
+        if (envDepth > 0) envDepth--;
+        cur += "\\end{";
+        i += 5;
+        continue;
+      }
+      if (ampEscaped && depth === 0 && envDepth === 0 && row[i] === "\\" && row[i + 1] === "&") {
         cols.push(cur);
         cur = "";
         i += 2;
@@ -207,7 +225,7 @@
       }
       if (row[i] === "{") depth++;
       else if (row[i] === "}" && depth > 0) depth--;
-      else if (!ampEscaped && row[i] === "&" && depth === 0) {
+      else if (!ampEscaped && row[i] === "&" && depth === 0 && envDepth === 0) {
         cols.push(cur);
         cur = "";
         i++;
@@ -602,10 +620,35 @@
             else if (low === "leftarrow" || tok === "<-") reversed = true;
             else if (low === "dash" || low === "no head" || tok === "-") style = "dash";
             else if (low === "leftrightarrow" || tok === "<->") style = "bidir";
-            else if (low.indexOf("bend left") === 0) curve = 24;
-            else if (low.indexOf("bend right") === 0) curve = -24;
-            else if (low.indexOf("shift left") === 0) shift = 5;
-            else if (low.indexOf("shift right") === 0) shift = -5;
+            else if (low.indexOf("curve") === 0) {
+              var hm = tok.match(/height\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(pt|em|ex|px|mm|cm)?/i);
+              if (hm) {
+                var hNum = parseFloat(hm[1]);
+                var unit = (hm[2] || "pt").toLowerCase();
+                var scale = unit === "em" ? 12 : (unit === "ex" ? 6 : (unit === "mm" ? 3.5 : (unit === "cm" ? 35 : 1.33)));
+                if (!isNaN(hNum)) curve = Math.max(-64, Math.min(64, -hNum * scale));
+              }
+            }
+            else if (low.indexOf("bend left") === 0) {
+              var blm = tok.match(/=\s*([+-]?\d+(?:\.\d+)?)/);
+              var bld = blm ? parseFloat(blm[1]) : 30;
+              curve = isNaN(bld) ? 24 : Math.max(-64, Math.min(64, bld * 0.8));
+            }
+            else if (low.indexOf("bend right") === 0) {
+              var brm = tok.match(/=\s*([+-]?\d+(?:\.\d+)?)/);
+              var brd = brm ? parseFloat(brm[1]) : 30;
+              curve = isNaN(brd) ? -24 : Math.max(-64, Math.min(64, -brd * 0.8));
+            }
+            else if (low.indexOf("shift left") === 0) {
+              var slm = tok.match(/=\s*([+-]?\d+(?:\.\d+)?)/);
+              var slv = slm ? parseFloat(slm[1]) : 1;
+              shift = isNaN(slv) ? 5 : Math.max(-30, Math.min(30, slv * 5));
+            }
+            else if (low.indexOf("shift right") === 0) {
+              var srm = tok.match(/=\s*([+-]?\d+(?:\.\d+)?)/);
+              var srv = srm ? parseFloat(srm[1]) : 1;
+              shift = isNaN(srv) ? -5 : Math.max(-30, Math.min(30, -srv * 5));
+            }
           });
           if (globalSwap) {
             labels.forEach(function (lb) {
@@ -670,11 +713,21 @@
     }
     var nRows = grid.length;
     if (nRows === 0 || maxCols === 0) return null;
-    // Resolve quiver.app named arrow targets (`name=0`, `from=0, to=1`) to source/target edge endpoints
+    // Bound grid cells and arrows to prevent main-thread layout stalls on adversarial inputs.
+    if (nRows * maxCols > 400 || arrows.length > 250) return null;
+    // Resolve quiver.app named arrow targets (`name=0`, `from=0, to=1`) preserving curve/shift metadata
     var namedMap = Object.create(null);
     arrows.forEach(function (a) {
       if (a.name && !a.fromName && !a.toName) {
-        namedMap[a.name] = [a.r1, a.c1, a.r2, a.c2];
+        namedMap[a.name] = {
+          name: a.name,
+          r1: a.r1,
+          c1: a.c1,
+          r2: a.r2,
+          c2: a.c2,
+          curve: a.curve || 0,
+          shift: a.shift || 0
+        };
       }
     });
     arrows.forEach(function (a) {
@@ -802,10 +855,13 @@
     var rowGaps = [];
     for (var r = 0; r < Math.max(0, model.rows - 1); r++) rowGaps.push(46);
 
+    // Batch all label probes into one DOM write followed by one read pass (avoids O(A^2) layout thrashing).
     labelLayer.innerHTML = "";
+    var frag = document.createDocumentFragment();
+    var pending = [];
     model.arrows.forEach(function (a) {
       if (!a.labels || !a.labels.length || a.style === "twocell") return;
-      var maxW = 0, maxH = 0;
+      var arrowProbes = [];
       a.labels.forEach(function (lb) {
         if (!lb.text) return;
         var probe = document.createElement("div");
@@ -814,29 +870,40 @@
         probe.style.left = "0px";
         probe.style.top = "0px";
         probe.innerHTML = renderTexHtml(lb.text, macros, extraOrigins);
-        labelLayer.appendChild(probe);
-        var pr = probe.getBoundingClientRect();
-        if (pr.width > maxW) maxW = pr.width;
-        if (pr.height > maxH) maxH = pr.height;
+        frag.appendChild(probe);
+        arrowProbes.push(probe);
       });
-      var dc = Math.abs((a.c2 || 0) - (a.c1 || 0));
-      var dr = Math.abs((a.r2 || 0) - (a.r1 || 0));
-      if (dc > 0 && maxW > 0) {
-        var minC = Math.min(a.c1, a.c2);
-        var needC = Math.min(440, Math.ceil((maxW + 36) / dc));
-        for (var ci = minC; ci < minC + dc && ci < colGaps.length; ci++) {
-          if (needC > colGaps[ci]) colGaps[ci] = needC;
-        }
-      }
-      if (dr > 0 && maxH > 0) {
-        var minR = Math.min(a.r1, a.r2);
-        var needR = Math.min(220, Math.ceil((maxH + 30) / dr));
-        for (var ri = minR; ri < minR + dr && ri < rowGaps.length; ri++) {
-          if (needR > rowGaps[ri]) rowGaps[ri] = needR;
-        }
-      }
+      if (arrowProbes.length) pending.push({ a: a, probes: arrowProbes });
     });
-    labelLayer.innerHTML = "";
+    if (pending.length) {
+      labelLayer.appendChild(frag);
+      pending.forEach(function (entry) {
+        var maxW = 0, maxH = 0;
+        entry.probes.forEach(function (probe) {
+          var pr = probe.getBoundingClientRect();
+          if (pr.width > maxW) maxW = pr.width;
+          if (pr.height > maxH) maxH = pr.height;
+        });
+        var a = entry.a;
+        var dc = Math.abs((a.c2 || 0) - (a.c1 || 0));
+        var dr = Math.abs((a.r2 || 0) - (a.r1 || 0));
+        if (dc > 0 && maxW > 0) {
+          var minC = Math.min(a.c1, a.c2);
+          var needC = Math.min(440, Math.ceil((maxW + 36) / dc));
+          for (var ci = minC; ci < minC + dc && ci < colGaps.length; ci++) {
+            if (needC > colGaps[ci]) colGaps[ci] = needC;
+          }
+        }
+        if (dr > 0 && maxH > 0) {
+          var minR = Math.min(a.r1, a.r2);
+          var needR = Math.min(220, Math.ceil((maxH + 30) / dr));
+          for (var ri = minR; ri < minR + dr && ri < rowGaps.length; ri++) {
+            if (needR > rowGaps[ri]) rowGaps[ri] = needR;
+          }
+        }
+      });
+      labelLayer.innerHTML = "";
+    }
 
     var colTracks = [];
     for (var ct = 0; ct < model.cols; ct++) {
@@ -892,24 +959,46 @@
 
     var pairCounts = {};
     model.arrows.forEach(function (a) {
-      if (a.style === "none" || a.style === "twocell") return;
+      if (a.style === "none" || a.style === "twocell" || a.fromEdge || a.toEdge) return;
       var k = a.r1 + "," + a.c1 + "->" + a.r2 + "," + a.c2;
       pairCounts[k] = (pairCounts[k] || 0) + 1;
     });
     var pairSeen = {};
 
+    var namedMidpoints = Object.create(null);
+    var labelFrag = document.createDocumentFragment();
+    var deferredLabels = [];
+
     function resolveEndpointBox(r, c, edge) {
       if (edge) {
-        var e1 = boxes[edge[0] + "," + edge[1]];
-        var e2 = boxes[edge[2] + "," + edge[3]];
+        if (edge.name && namedMidpoints[edge.name]) {
+          return namedMidpoints[edge.name];
+        }
+        var e1 = boxes[edge.r1 + "," + edge.c1];
+        var e2 = boxes[edge.r2 + "," + edge.c2];
         if (e1 && e2) {
-          return { cx: (e1.cx + e2.cx) * 0.5, cy: (e1.cy + e2.cy) * 0.5, hw: 10, hh: 10 };
+          var edx = e2.cx - e1.cx;
+          var edy = e2.cy - e1.cy;
+          var edist = Math.hypot(edx, edy) || 1;
+          var elnx = edy / edist;
+          var elny = -edx / edist;
+          var off = (edge.shift || 0) + (edge.curve || 0) * 0.5;
+          return {
+            cx: (e1.cx + e2.cx) * 0.5 + elnx * off,
+            cy: (e1.cy + e2.cy) * 0.5 + elny * off,
+            hw: 8,
+            hh: 8
+          };
         }
       }
       return boxes[r + "," + c];
     }
 
-    model.arrows.forEach(function (a) {
+    // Draw base 1-cells before named-target 2-cells so `namedMidpoints` has exact curved coordinates.
+    var orderedArrows = model.arrows.filter(function (a) { return !(a.fromEdge || a.toEdge); })
+      .concat(model.arrows.filter(function (a) { return !!(a.fromEdge || a.toEdge); }));
+
+    orderedArrows.forEach(function (a) {
       var b1 = resolveEndpointBox(a.r1, a.c1, a.fromEdge);
       var b2 = resolveEndpointBox(a.r2, a.c2, a.toEdge);
       if (!b1 || !b2) return;
@@ -948,18 +1037,17 @@
           el.innerHTML = renderTexHtml(lb.text, macros, extraOrigins);
           el.style.left = (tmx + ux * 12).toFixed(1) + "px";
           el.style.top = (tmy + uy * 12).toFixed(1) + "px";
-          labelLayer.appendChild(el);
-          var lr = el.getBoundingClientRect();
-          el.style.left = (tmx + ux * (lr.width / 2 + 7)).toFixed(1) + "px";
-          el.style.top = (tmy + uy * (lr.height / 2 + 5)).toFixed(1) + "px";
+          labelFrag.appendChild(el);
+          deferredLabels.push({ kind: "twocell", el: el, tmx: tmx, tmy: tmy, ux: ux, uy: uy });
         });
         return;
       }
 
+      var isNamedEdgeArrow = !!(a.fromEdge || a.toEdge);
       var shift = a.shift || 0;
       var fwdK = a.r1 + "," + a.c1 + "->" + a.r2 + "," + a.c2;
       var revK = a.r2 + "," + a.c2 + "->" + a.r1 + "," + a.c1;
-      if (a.style !== "none" && shift === 0 && a.curve === 0) {
+      if (!isNamedEdgeArrow && a.style !== "none" && shift === 0 && a.curve === 0) {
         if (pairCounts[revK]) {
           shift = 4.5;
         } else if (pairCounts[fwdK] > 1) {
@@ -971,15 +1059,33 @@
 
       var p1 = trimToBox(b1.cx, b1.cy, b1.hw, b1.hh, dx, dy);
       var p2 = trimToBox(b2.cx, b2.cy, b2.hw, b2.hh, -dx, -dy);
+      if (isNamedEdgeArrow) {
+        var maxHalfTrim = Math.max(0, (dist - 8) * 0.5);
+        var rawT1 = Math.hypot(p1.x - b1.cx, p1.y - b1.cy);
+        var rawT2 = Math.hypot(p2.x - b2.cx, p2.y - b2.cy);
+        var t1 = Math.min(rawT1, maxHalfTrim);
+        var t2 = Math.min(rawT2, maxHalfTrim);
+        p1 = { x: b1.cx + ux * t1, y: b1.cy + uy * t1 };
+        p2 = { x: b2.cx - ux * t2, y: b2.cy - uy * t2 };
+      }
       var sx = p1.x + lnx * shift;
       var sy = p1.y + lny * shift;
       var ex = p2.x + lnx * shift;
       var ey = p2.y + lny * shift;
-      if (Math.hypot(ex - sx, ey - sy) < 4) return;
+      var segLen = Math.hypot(ex - sx, ey - sy);
+      if (segLen < 4 || ((ex - sx) * ux + (ey - sy) * uy) <= 0) return;
 
       var curve = a.curve || 0;
       var mx = (sx + ex) / 2 + lnx * curve;
       var my = (sy + ey) / 2 + lny * curve;
+      if (a.name && !a.fromEdge && !a.toEdge) {
+        namedMidpoints[a.name] = {
+          cx: 0.25 * sx + 0.5 * mx + 0.25 * ex,
+          cy: 0.25 * sy + 0.5 * my + 0.25 * ey,
+          hw: 4,
+          hh: 4
+        };
+      }
       var makePath = function (off, trimStart, trimEnd) {
         var ts = trimStart || 0;
         var te = trimEnd || 0;
@@ -1019,15 +1125,17 @@
         var tailUy = rev ? -tuy : suy;
 
         if (a.style === "equal" || a.style === "double") {
-          var gap = 2.0;
-          var stTrim = (a.style === "double" && rev) ? 3.5 : 0;
-          var enTrim = (a.style === "double" && !rev) ? 3.5 : 0;
+          var gap = segLen < 11 ? 1.5 : 2.0;
+          var dblTrim = Math.min(3.5, segLen * 0.35);
+          var stTrim = (a.style === "double" && rev) ? dblTrim : 0;
+          var enTrim = (a.style === "double" && !rev) ? dblTrim : 0;
+          var dblHead = Math.min(7.5, Math.max(4.5, segLen * 0.6));
           [-gap, gap].forEach(function (off) {
             svg.appendChild(svgEl("path", {
               d: makePath(off, stTrim, enTrim), fill: "none", stroke: "currentColor", "stroke-width": "1.15"
             }));
           });
-          if (a.style === "double") drawChevron(svg, headX, headY, headUx, headUy, 7.5);
+          if (a.style === "double") drawChevron(svg, headX, headY, headUx, headUy, dblHead);
         } else {
           var dashAttr = a.style === "dashed" ? "5 4" : (a.style === "dotted" ? "2 3" : null);
           var pathAttrs = { d: makePath(0, 0, 0), fill: "none", stroke: "currentColor", "stroke-width": "1.2" };
@@ -1065,38 +1173,61 @@
         el.innerHTML = renderTexHtml(lb.text, macros, extraOrigins);
         el.style.left = px.toFixed(1) + "px";
         el.style.top = py.toFixed(1) + "px";
-        labelLayer.appendChild(el);
-        if (lb.side !== "|") {
-          var lbRect = el.getBoundingClientRect();
-          var dirSign = lb.side === "^" ? 1 : -1;
-          var nx = lnx * dirSign;
-          var ny = lny * dirSign;
-          var pad = (Math.abs(nx) * (lbRect.width / 2) + Math.abs(ny) * (lbRect.height / 2)) + 6;
-          var shaftLen = Math.hypot(ex - sx, ey - sy);
-          if (Math.abs(ny) > 0.5 && lbRect.width > shaftLen - 8) {
-            var minClear = Math.max(b1.hh, b2.hh) + (lbRect.height / 2) + 4;
-            if (pad * Math.abs(ny) < minClear) pad = minClear / Math.abs(ny);
-          }
-          el.style.left = (px + nx * pad).toFixed(1) + "px";
-          el.style.top = (py + ny * pad).toFixed(1) + "px";
-        }
+        labelFrag.appendChild(el);
+        deferredLabels.push({
+          kind: "arrow",
+          el: el,
+          side: lb.side,
+          px: px,
+          py: py,
+          lnx: lnx,
+          lny: lny,
+          shaftLen: Math.hypot(ex - sx, ey - sy),
+          maxHh: Math.max(b1.hh, b2.hh)
+        });
       });
     });
-    if (!isRepass) {
-      var topOver = 0, botOver = 0;
-      labelLayer.querySelectorAll(".ac-cd-label").forEach(function (el) {
-        var lr = el.getBoundingClientRect();
-        if (lr.top < cRect.top + 4) topOver = Math.max(topOver, Math.ceil(cRect.top + 4 - lr.top));
-        if (lr.bottom > cRect.bottom - 4) botOver = Math.max(botOver, Math.ceil(lr.bottom - (cRect.bottom - 4)));
+
+    // Single write -> single read -> single write pass for all arrow labels (eliminates O(A^2) reflows).
+    var topOver = 0, botOver = 0;
+    if (deferredLabels.length) {
+      labelLayer.appendChild(labelFrag);
+      var measured = deferredLabels.map(function (item) {
+        return { item: item, rect: item.el.getBoundingClientRect() };
       });
-      if (topOver > 0 || botOver > 0) {
-        var cs = window.getComputedStyle(canvas);
-        var curTop = parseFloat(cs.paddingTop) || 20;
-        var curBot = parseFloat(cs.paddingBottom) || 20;
-        if (topOver > 0) canvas.style.paddingTop = Math.ceil(curTop + topOver + 4) + "px";
-        if (botOver > 0) canvas.style.paddingBottom = Math.ceil(curBot + botOver + 4) + "px";
-        return layoutDiagram(canvas, model, macros, extraOrigins, true);
-      }
+      measured.forEach(function (m) {
+        var it = m.item;
+        var lr = m.rect;
+        var finalY = it.kind === "twocell" ? (it.tmy + it.uy * (lr.height / 2 + 5)) : it.py;
+        if (it.kind === "twocell") {
+          it.el.style.left = (it.tmx + it.ux * (lr.width / 2 + 7)).toFixed(1) + "px";
+          it.el.style.top = finalY.toFixed(1) + "px";
+        } else if (it.side !== "|") {
+          var dirSign = it.side === "^" ? 1 : -1;
+          var nx = it.lnx * dirSign;
+          var ny = it.lny * dirSign;
+          var pad = (Math.abs(nx) * (lr.width / 2) + Math.abs(ny) * (lr.height / 2)) + 6;
+          if (Math.abs(ny) > 0.5 && lr.width > it.shaftLen - 8) {
+            var minClear = it.maxHh + (lr.height / 2) + 4;
+            if (pad * Math.abs(ny) < minClear) pad = minClear / Math.abs(ny);
+          }
+          it.el.style.left = (it.px + nx * pad).toFixed(1) + "px";
+          finalY = it.py + ny * pad;
+          it.el.style.top = finalY.toFixed(1) + "px";
+        }
+        var topEdge = cRect.top + finalY - lr.height / 2;
+        var botEdge = cRect.top + finalY + lr.height / 2;
+        if (topEdge < cRect.top + 4) topOver = Math.max(topOver, Math.ceil(cRect.top + 4 - topEdge));
+        if (botEdge > cRect.bottom - 4) botOver = Math.max(botOver, Math.ceil(botEdge - (cRect.bottom - 4)));
+      });
+    }
+    if (!isRepass && (topOver > 0 || botOver > 0)) {
+      var cs = window.getComputedStyle(canvas);
+      var curTop = parseFloat(cs.paddingTop) || 20;
+      var curBot = parseFloat(cs.paddingBottom) || 20;
+      if (topOver > 0) canvas.style.paddingTop = Math.ceil(curTop + topOver + 4) + "px";
+      if (botOver > 0) canvas.style.paddingBottom = Math.ceil(curBot + botOver + 4) + "px";
+      return layoutDiagram(canvas, model, macros, extraOrigins, true);
     }
     return true;
   }

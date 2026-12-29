@@ -1,9 +1,7 @@
-use super::model::{
-    CardRenderMode, CardSyncState, ManuscriptEngine, PaperItem, manuscript_dir, save_paper_manifest,
-};
+use super::model::{CardRenderMode, CardSyncState, ManuscriptEngine, PaperItem, manuscript_dir};
 use super::ops::{container_items_mut, ensure_appendix_section};
 use super::slots::{SlotEditRequest, update_slot_block_in_file};
-use super::sync::{CardSyncAction, inspect_manuscript, sync_manuscript_files};
+use super::sync::{CardSyncAction, inspect_manuscript, sync_manuscript_files_with_manifest};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::CardKind;
 use crate::workspace::{Workspace, atomic_write_bytes};
@@ -260,11 +258,11 @@ pub fn set_proof_placement_op(
             .find_map(|(c, s, m, _)| (c == card_ref && m == CardRenderMode::Proof).then_some(s));
     }
 
-    save_paper_manifest(&ws.root, slug, &manifest)?;
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         ws,
         ws_eval,
         slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     )?;
@@ -346,6 +344,7 @@ mod tests {
     use crate::manuscript::{
         CardEnvKind, CreateManuscriptOptions, ManuscriptStartPreset,
         create_manuscript_with_options, load_paper_manifest, place_card_with_prereqs_op,
+        save_paper_manifest, sync_manuscript_files,
     };
     use crate::merkle::evaluate_workspace;
     use crate::model::VerificationMode;

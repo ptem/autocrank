@@ -21,7 +21,7 @@ use crate::manuscript::{
     create_manuscript_with_options, export_manuscript_to_gerby_with_backing, inspect_manuscript,
     list_manuscripts, load_paper_manifest, manuscript_dir, parse_compile_error_summary,
     parse_fenced_manuscript, parse_format_config_fields, read_optional_file,
-    save_global_manuscript_format, save_paper_manifest, sync_manuscript_files,
+    save_global_manuscript_format, sync_manuscript_files, sync_manuscript_files_with_manifest,
     update_prose_block_in_file, validate_manuscript_slug,
 };
 use crate::merkle::sha256_bytes;
@@ -626,13 +626,11 @@ pub async fn save_paper_format_handler(
         if let Some(n_opt) = notation_parsed {
             manifest.notation = n_opt;
         }
-        if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        if let Err(e) = sync_manuscript_files(
+        if let Err(e) = sync_manuscript_files_with_manifest(
             ws,
             &ws_eval,
             &slug,
+            &mut manifest,
             &CardSyncAction::PreserveExisting,
             &BTreeMap::new(),
         ) {

@@ -3,7 +3,7 @@ use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, PaperManifest, PlaceCardOpts, add_section_op,
     find_item_location, load_paper_manifest, load_prose_stash, manuscript_dir, move_item_to_op,
     parse_fenced_manuscript, place_card_op, place_card_with_prereqs_op, read_optional_file,
-    remove_item_at_op, save_paper_manifest, save_prose_stash, sync_manuscript_files,
+    remove_item_at_op, save_prose_stash, sync_manuscript_files_with_manifest,
 };
 use crate::merkle::evaluate_workspace;
 use crate::workspace::Workspace;
@@ -203,11 +203,11 @@ pub(crate) fn run_manuscript_add_section(
         args.id.as_deref(),
         args.appendix,
     )?;
-    save_paper_manifest(&root, &args.slug, &manifest)?;
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         &ws,
         &ws_eval,
         &args.slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     )?;
@@ -302,11 +302,11 @@ pub(crate) fn run_manuscript_edit_section(
         manifest.drag_move_heading_subtree(src, dst);
     }
 
-    save_paper_manifest(&root, &args.slug, &manifest)?;
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         &ws,
         &ws_eval,
         &args.slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     )?;
@@ -347,17 +347,17 @@ pub(crate) fn run_manuscript_remove_section(
             args.slug
         );
     };
-    save_paper_manifest(&root, &args.slug, &manifest)?;
-    if stash.entries.len() != stash_before {
-        save_prose_stash(&root, &args.slug, &stash)?;
-    }
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         &ws,
         &ws_eval,
         &args.slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     )?;
+    if stash.entries.len() != stash_before {
+        save_prose_stash(&root, &args.slug, &stash)?;
+    }
     println!(
         "Removed section `{}` ({removed_count} heading(s)) from manuscript `{}`.",
         args.sec_id, args.slug
@@ -401,11 +401,11 @@ pub(crate) fn run_manuscript_place(
             cmode,
             cenv,
         )?;
-        save_paper_manifest(&root, &args.slug, &manifest)?;
-        sync_manuscript_files(
+        sync_manuscript_files_with_manifest(
             &ws,
             &ws_eval,
             &args.slug,
+            &mut manifest,
             &CardSyncAction::PreserveExisting,
             &BTreeMap::new(),
         )?;
@@ -428,11 +428,11 @@ pub(crate) fn run_manuscript_place(
                 allow_duplicate: args.allow_duplicate,
             },
         )?;
-        save_paper_manifest(&root, &args.slug, &manifest)?;
-        sync_manuscript_files(
+        sync_manuscript_files_with_manifest(
             &ws,
             &ws_eval,
             &args.slug,
+            &mut manifest,
             &CardSyncAction::PreserveExisting,
             &BTreeMap::new(),
         )?;
@@ -462,11 +462,11 @@ pub(crate) fn run_manuscript_move(
     )?;
     let dst_sec = dst_sec_opt.as_deref().unwrap_or(&src_sec_id);
     move_item_to_op(&mut manifest, &src_sec_id, src_ii, dst_sec, dst_idx_opt)?;
-    save_paper_manifest(&root, &args.slug, &manifest)?;
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         &ws,
         &ws_eval,
         &args.slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     )?;
@@ -496,17 +496,17 @@ pub(crate) fn run_manuscript_remove(
     let stash_before = stash.entries.len();
 
     remove_item_at_op(&mut manifest, &parsed, &mut stash, si, ii, args.stash)?;
-    save_paper_manifest(&root, &args.slug, &manifest)?;
-    if stash.entries.len() != stash_before {
-        save_prose_stash(&root, &args.slug, &stash)?;
-    }
-    sync_manuscript_files(
+    sync_manuscript_files_with_manifest(
         &ws,
         &ws_eval,
         &args.slug,
+        &mut manifest,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     )?;
+    if stash.entries.len() != stash_before {
+        save_prose_stash(&root, &args.slug, &stash)?;
+    }
     println!("Removed `{}` from manuscript `{}`.", args.item, args.slug);
     Ok(())
 }

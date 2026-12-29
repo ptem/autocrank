@@ -600,8 +600,123 @@ fn sha12_str(s: &str) -> String {
     sha256_bytes(s.as_bytes())[..12].to_string()
 }
 
-/// Extract mathematical macro declarations from the manuscript preamble so changes to notation
-/// definitions invalidate `preceding_defs_sha12` while cosmetic layout/title/author edits do not.
+fn starts_preamble_macro_decl(trimmed: &str, engine: ManuscriptEngine) -> bool {
+    match engine {
+        ManuscriptEngine::Tex => {
+            const PREFIXES: &[&str] = &[
+                "\\newcommand",
+                "\\renewcommand",
+                "\\providecommand",
+                "\\NewDocumentCommand",
+                "\\RenewDocumentCommand",
+                "\\ProvideDocumentCommand",
+                "\\DeclareDocumentCommand",
+                "\\DeclareRobustCommand",
+                "\\DeclareMathOperator",
+                "\\DeclarePairedDelimiter",
+                "\\DeclarePairedDelimiterX",
+                "\\def",
+                "\\gdef",
+                "\\edef",
+                "\\xdef",
+                "\\let",
+                "\\input",
+                "\\include",
+            ];
+            PREFIXES.iter().any(|p| {
+                trimmed.strip_prefix(p).is_some_and(|rest| {
+                    rest.is_empty()
+                        || !rest
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphabetic())
+                })
+            })
+        }
+        ManuscriptEngine::Typst => {
+            trimmed.starts_with("#let ")
+                || trimmed.starts_with("#import ")
+                || trimmed.starts_with("#include ")
+        }
+    }
+}
+
+fn preamble_delim_delta(line: &str, engine: ManuscriptEngine) -> i32 {
+    let bytes = line.as_bytes();
+    let mut delta = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if engine == ManuscriptEngine::Tex && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'{' | b'(' | b'[' => delta += 1,
+            b'}' | b')' | b']' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn extract_multiline_macro_decls(
+    raw: &str,
+    engine: ManuscriptEngine,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let cleaned = match engine {
+        ManuscriptEngine::Tex => raw
+            .replace("\r\n", "\n")
+            .lines()
+            .map(crate::tex_scan::strip_tex_comment_line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ManuscriptEngine::Typst => {
+            crate::tex_scan::mask_typst_comments_only(&raw.replace("\r\n", "\n"))
+        }
+    };
+    let mut active = String::new();
+    let mut balance = 0i32;
+    let mut flush = |buf: &mut String| {
+        let canon = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !canon.is_empty() && seen.insert(canon.clone()) {
+            out.push(canon);
+        }
+        buf.clear();
+    };
+    for raw_line in cleaned.lines() {
+        let t = raw_line.trim();
+        if !active.is_empty() {
+            if !t.is_empty() {
+                active.push(' ');
+                active.push_str(t);
+                balance += preamble_delim_delta(t, engine);
+            }
+            if balance <= 0 {
+                flush(&mut active);
+                balance = 0;
+            }
+            continue;
+        }
+        if starts_preamble_macro_decl(t, engine) {
+            active.push_str(t);
+            balance = preamble_delim_delta(t, engine);
+            if balance <= 0 {
+                flush(&mut active);
+                balance = 0;
+            }
+        }
+    }
+    if !active.is_empty() {
+        flush(&mut active);
+    }
+}
+
+/// Extract mathematical macro declarations from the manuscript preamble (including custom preamble
+/// lines, multi-line definitions, xparse/\let/\def/\input, and Typst #let/#import, with comments
+/// stripped) so semantic macro edits invalidate `preceding_defs_sha12` while comment edits do not.
 pub fn extract_preamble_macro_lines(
     preamble: Option<&str>,
     engine: ManuscriptEngine,
@@ -611,22 +726,11 @@ pub fn extract_preamble_macro_lines(
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
     if let Some(pre) = preamble {
-        for raw in pre.replace("\r\n", "\n").lines() {
-            let t = raw.trim();
-            let is_macro = match engine {
-                ManuscriptEngine::Tex => {
-                    t.starts_with("\\newcommand")
-                        || t.starts_with("\\renewcommand")
-                        || t.starts_with("\\providecommand")
-                        || t.starts_with("\\DeclareMathOperator")
-                        || t.starts_with("\\def\\")
-                }
-                ManuscriptEngine::Typst => t.starts_with("#let "),
-            };
-            if is_macro && seen.insert(t.to_string()) {
-                lines.push(t.to_string());
-            }
-        }
+        extract_multiline_macro_decls(pre, engine, &mut seen, &mut lines);
+    }
+    if !insp.parsed.custom_preamble.is_empty() {
+        let custom = insp.parsed.custom_preamble.join("\n");
+        extract_multiline_macro_decls(&custom, engine, &mut seen, &mut lines);
     }
 
     match engine {
@@ -909,19 +1013,24 @@ impl<'a> FingerprintWalker<'a> {
                     }
                 }
 
-                // Contribute this slot to subsequent slots' context when it renders a statement.
+                // Contribute this slot to subsequent slots' context when it renders a statement
+                // (definitions AND preceding lemmas/theorems, matching `preceding_placed_statements`).
                 if !matches!(mode, CardRenderMode::Proof) && !paired_statement_text.is_empty() {
-                    if card_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition) {
-                        let label = format!("def:{slot_id}");
-                        update_preceding_defs_hasher(
-                            &mut self.defs_hasher,
-                            &label,
-                            &paired_statement_text,
-                        );
-                        if self.collect_context() {
-                            self.setup_blocks
-                                .push((label, paired_statement_text.clone()));
-                        }
+                    let is_def =
+                        card_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
+                    let label = if is_def {
+                        format!("def:{slot_id}")
+                    } else {
+                        format!("stmt:{slot_id}")
+                    };
+                    update_preceding_defs_hasher(
+                        &mut self.defs_hasher,
+                        &label,
+                        &paired_statement_text,
+                    );
+                    if is_def && self.collect_context() {
+                        self.setup_blocks
+                            .push((label, paired_statement_text.clone()));
                     }
                     if self.collect_context() {
                         let heading = format_placed_slot_heading(slot_insp, &slot_id);

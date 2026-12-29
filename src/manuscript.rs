@@ -43,17 +43,16 @@ pub use headings::heading_kind_label;
 pub use history::{
     HistoryApplyError, ManuscriptFilesSnapshot, ManuscriptHistoryStore, ManuscriptHistorySummary,
 };
-#[cfg(test)]
-pub use model::StashedProseEntry;
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, CardSlotInspection, CardSyncState, EqNumbering,
     ManuscriptEngine, ManuscriptFormatConfig, ManuscriptStartPreset, ManuscriptSummary,
     NotationStyle, PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset,
     PaperSection, ProseStashFile, ResolvedManuscriptFormat, ThmNumbering,
     WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest, load_prose_stash,
-    manuscript_dir, read_optional_file, save_paper_manifest, save_prose_stash,
-    validate_manuscript_slug,
+    manuscript_dir, read_optional_file, save_prose_stash, validate_manuscript_slug,
 };
+#[cfg(test)]
+pub use model::{StashedProseEntry, save_paper_manifest};
 pub use ops::{
     AbstractEdit, PlaceCardOpts, SectionBlockEdit, UpdateManuscriptMetaInput, add_prose_op,
     add_section_op, apply_section_block_edits, delete_prose_op, delete_section_op,
@@ -91,14 +90,13 @@ pub use slot_audit_run::{
     record_slot_proof_audit, run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver,
 };
 pub use slots::{
-    ApplySlotEditInput, DisplayTitleEdit, SlotEditError, apply_manuscript_slot_edit,
-    splice_backing_proofs_into_slot, update_prose_block_in_file,
+    ApplySlotEditInput, DisplayTitleEdit, SlotEditError, SlotEditRequest,
+    apply_manuscript_slot_edit, splice_backing_proofs_into_slot, update_prose_block_in_file,
+    update_slot_block_in_file,
 };
-#[cfg(test)]
-pub use slots::{SlotEditRequest, update_slot_block_in_file};
 pub use sync::{
     CardSyncAction, ManuscriptInspection, compute_slot_diff_hunks, inspect_manuscript,
-    sync_manuscript_files,
+    sync_manuscript_files, sync_manuscript_files_with_manifest,
 };
 
 #[cfg(test)]

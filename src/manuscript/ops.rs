@@ -793,7 +793,8 @@ pub fn split_heading_op(
     Some(nid)
 }
 
-/// Remove section `target_id` and its heading subtree, optionally stashing removed prose blocks.
+/// Remove section `target_id` and its heading subtree, optionally stashing removed prose blocks
+/// and cleaning up any companion deferred `Proof` slots left orphaned in other sections (e.g. Appendix).
 /// Returns `Some(removed_heading_count)` when found, or `None` when `target_id` does not exist.
 pub fn delete_section_op(
     manifest: &mut PaperManifest,
@@ -806,9 +807,64 @@ pub fn delete_section_op(
     let end = manifest.subtree_end(pos);
     let removed: Vec<PaperSection> = manifest.sections.drain(pos..end).collect();
     let count = removed.len();
-    if stash_prose {
-        for sec in &removed {
+    let mut removed_stmt_cards: BTreeSet<String> = BTreeSet::new();
+    for sec in &removed {
+        if stash_prose {
             stash_prose_items(&sec.items, parsed, &sec.title, stash);
+            for sub in &sec.subsections {
+                stash_prose_items(&sub.items, parsed, &sub.title, stash);
+            }
+        }
+        for it in sec
+            .items
+            .iter()
+            .chain(sec.subsections.iter().flat_map(|s| s.items.iter()))
+        {
+            if let PaperItem::Card { card, mode, .. } = it
+                && !matches!(mode, CardRenderMode::Proof)
+            {
+                removed_stmt_cards.insert(card.clone());
+            }
+        }
+    }
+    if !removed_stmt_cards.is_empty() {
+        let mut remaining_stmt_cards: BTreeSet<String> = BTreeSet::new();
+        for sec in &manifest.sections {
+            for it in sec
+                .items
+                .iter()
+                .chain(sec.subsections.iter().flat_map(|s| s.items.iter()))
+            {
+                if let PaperItem::Card { card, mode, .. } = it
+                    && !matches!(mode, CardRenderMode::Proof)
+                {
+                    remaining_stmt_cards.insert(card.clone());
+                }
+            }
+        }
+        let orphaned: BTreeSet<String> = removed_stmt_cards
+            .difference(&remaining_stmt_cards)
+            .cloned()
+            .collect();
+        if !orphaned.is_empty() {
+            for sec in &mut manifest.sections {
+                sec.items.retain(|it| {
+                    !matches!(
+                        it,
+                        PaperItem::Card { card, mode: CardRenderMode::Proof, .. }
+                            if orphaned.contains(card)
+                    )
+                });
+                for sub in &mut sec.subsections {
+                    sub.items.retain(|it| {
+                        !matches!(
+                            it,
+                            PaperItem::Card { card, mode: CardRenderMode::Proof, .. }
+                                if orphaned.contains(card)
+                        )
+                    });
+                }
+            }
         }
     }
     manifest.normalize_headings();

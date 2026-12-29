@@ -24,10 +24,12 @@ pub struct ParsedCardBlock {
 #[derive(Debug, Clone, Default)]
 pub struct ParsedManuscriptSource {
     pub preamble: Option<String>,
+    pub custom_preamble: Vec<String>,
     pub prose_blocks: BTreeMap<String, ParsedProseBlock>,
     pub card_blocks: BTreeMap<String, ParsedCardBlock>,
     pub unmanaged_extra: Vec<String>,
     pub unclosed_fences: Vec<String>,
+    pub duplicate_fences: Vec<String>,
 }
 
 pub(super) fn resolve_begin_fence_slot(begin_rest: &str) -> String {
@@ -165,7 +167,9 @@ struct FenceParseState<'a> {
     active: Option<ActiveFence>,
     seen_prose: BTreeSet<String>,
     seen_slots: BTreeSet<String>,
-    in_abstract_container: bool,
+    abstract_start_line: Option<usize>,
+    saw_preamble_end: bool,
+    saw_body_directive: bool,
 }
 
 impl<'a> FenceParseState<'a> {
@@ -219,13 +223,32 @@ impl<'a> FenceParseState<'a> {
             FenceDirective::PreambleEnd => match self.active.take() {
                 Some(ActiveFence::Preamble { lines, .. }) => {
                     self.out.preamble = Some(lines.join("\n"));
+                    self.saw_preamble_end = true;
                 }
                 Some(prev) => self.record_mismatch("preamble-end", &prev, ln),
                 None => self.record_stray("preamble-end", "fence", ln),
             },
-            FenceDirective::AbstractBegin => self.in_abstract_container = true,
-            FenceDirective::AbstractEnd => self.in_abstract_container = false,
+            FenceDirective::AbstractBegin => {
+                self.saw_body_directive = true;
+                if let Some(prev_ln) = self.abstract_start_line {
+                    self.out.unclosed_fences.push(format!(
+                        "nested abstract-begin at line {ln} (previous at line {prev_ln})"
+                    ));
+                    if let Some(rel) = self.diag_label {
+                        self.diagnostics.push(format!(
+                            "{rel}:L{ln}: nested `abstract-begin` while `abstract-begin` (L{prev_ln}) is still open"
+                        ));
+                    }
+                }
+                self.abstract_start_line = Some(ln);
+            }
+            FenceDirective::AbstractEnd => {
+                if self.abstract_start_line.take().is_none() {
+                    self.record_stray("abstract-end", "abstract-begin", ln);
+                }
+            }
             FenceDirective::ProseBegin(id) => {
+                self.saw_body_directive = true;
                 self.open_fence(
                     ActiveFence::Prose {
                         start_line: ln,
@@ -235,11 +258,14 @@ impl<'a> FenceParseState<'a> {
                     &format!("prose {id}"),
                     ln,
                 );
-                if let Some(rel) = self.diag_label
-                    && !self.seen_prose.insert(id.to_string())
-                {
-                    self.diagnostics
-                        .push(format!("{rel}:L{ln}: duplicate prose fence id `{id}`"));
+                if !self.seen_prose.insert(id.to_string()) {
+                    self.out
+                        .duplicate_fences
+                        .push(format!("duplicate prose fence id `{id}` at line {ln}"));
+                    if let Some(rel) = self.diag_label {
+                        self.diagnostics
+                            .push(format!("{rel}:L{ln}: duplicate prose fence id `{id}`"));
+                    }
                 }
             }
             FenceDirective::ProseEnd(end_id) => match self.active.take() {
@@ -262,6 +288,7 @@ impl<'a> FenceParseState<'a> {
                 local_hash,
                 merkle_hash,
             } => {
+                self.saw_body_directive = true;
                 let slot_for_diag = slot.clone();
                 self.open_fence(
                     ActiveFence::Card {
@@ -275,12 +302,15 @@ impl<'a> FenceParseState<'a> {
                     &slot_for_diag,
                     ln,
                 );
-                if let Some(rel) = self.diag_label
-                    && !self.seen_slots.insert(slot_for_diag.clone())
-                {
-                    self.diagnostics.push(format!(
-                        "{rel}:L{ln}: duplicate card fence slot `{slot_for_diag}`"
+                if !self.seen_slots.insert(slot_for_diag.clone()) {
+                    self.out.duplicate_fences.push(format!(
+                        "duplicate card fence slot `{slot_for_diag}` at line {ln}"
                     ));
+                    if let Some(rel) = self.diag_label {
+                        self.diagnostics.push(format!(
+                            "{rel}:L{ln}: duplicate card fence slot `{slot_for_diag}`"
+                        ));
+                    }
                 }
             }
             FenceDirective::CardEnd(end_key) => match self.active.take() {
@@ -308,6 +338,91 @@ impl<'a> FenceParseState<'a> {
     }
 }
 
+const VERBATIM_ENVS: &[&str] = &["verbatim", "verbatim*", "Verbatim", "lstlisting", "minted"];
+
+fn update_raw_or_verbatim_state(
+    line: &str,
+    engine: ManuscriptEngine,
+    in_tex_verb: &mut Option<&'static str>,
+    in_typst_raw: &mut Option<usize>,
+) -> bool {
+    match engine {
+        ManuscriptEngine::Tex => {
+            if let Some(env) = *in_tex_verb {
+                let end_tag = format!("\\end{{{env}}}");
+                if line.contains(&end_tag) {
+                    *in_tex_verb = None;
+                }
+                return true;
+            }
+            let code = crate::tex_scan::strip_tex_comment_line(line);
+            for &env in VERBATIM_ENVS {
+                let begin_tag = format!("\\begin{{{env}}}");
+                if let Some(pos) = code.find(&begin_tag) {
+                    let after = &code[pos + begin_tag.len()..];
+                    let end_tag = format!("\\end{{{env}}}");
+                    if !after.contains(&end_tag) {
+                        *in_tex_verb = Some(env);
+                    }
+                    break;
+                }
+            }
+            false
+        }
+        ManuscriptEngine::Typst => {
+            let trimmed = line.trim_start();
+            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if let Some(open_ticks) = *in_typst_raw {
+                if ticks >= open_ticks && trimmed[ticks..].trim().is_empty() {
+                    *in_typst_raw = None;
+                }
+                return true;
+            }
+            if ticks >= 3 {
+                let rest = &trimmed[ticks..];
+                let closer = "`".repeat(ticks);
+                if !rest.contains(&closer) {
+                    *in_typst_raw = Some(ticks);
+                }
+            }
+            false
+        }
+    }
+}
+
+fn is_typst_preamble_directive(trimmed: &str) -> bool {
+    trimmed.starts_with("#import ")
+        || trimmed.starts_with("#let ")
+        || trimmed.starts_with("#set ")
+        || trimmed.starts_with("#show ")
+}
+
+fn typst_delim_delta(line: &str) -> i32 {
+    let cleaned = crate::tex_scan::mask_typst_comments_only(line);
+    let mut delta = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for b in cleaned.bytes() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'(' | b'[' => delta += 1,
+            b'}' | b')' | b']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
 fn parse_fenced_manuscript_inner(
     raw: &str,
     engine: ManuscriptEngine,
@@ -322,16 +437,25 @@ fn parse_fenced_manuscript_inner(
         active: None,
         seen_prose: BTreeSet::new(),
         seen_slots: BTreeSet::new(),
-        in_abstract_container: false,
+        abstract_start_line: None,
+        saw_preamble_end: false,
+        saw_body_directive: false,
     };
     let mut in_body = engine == ManuscriptEngine::Typst;
+    let mut in_tex_verb: Option<&'static str> = None;
+    let mut in_typst_raw: Option<usize> = None;
+    let mut typst_preamble_depth: i32 = 0;
 
     for (idx, line) in raw.replace("\r\n", "\n").lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(&marker)
+        let was_raw =
+            update_raw_or_verbatim_state(line, engine, &mut in_tex_verb, &mut in_typst_raw);
+        if !was_raw
+            && let Some(rest) = trimmed.strip_prefix(&marker)
             && let Some(dir) = parse_fence_directive(rest.trim())
         {
+            typst_preamble_depth = 0;
             state.apply_directive(dir, ln);
             continue;
         }
@@ -342,17 +466,51 @@ fn parse_fenced_manuscript_inner(
             | Some(ActiveFence::Card { lines, .. }) => lines.push(line.to_string()),
             None => {
                 if engine == ManuscriptEngine::Tex {
-                    if trimmed.contains("\\begin{document}") {
-                        in_body = true;
+                    if !was_raw {
+                        let code = crate::tex_scan::strip_tex_comment_line(line);
+                        if code.contains("\\begin{document}") {
+                            in_body = true;
+                            state.saw_body_directive = true;
+                            continue;
+                        }
+                        if code.contains("\\end{document}") {
+                            in_body = false;
+                            continue;
+                        }
+                    }
+                    if !in_body
+                        && state.saw_preamble_end
+                        && !state.saw_body_directive
+                        && !trimmed.is_empty()
+                    {
+                        state.out.custom_preamble.push(line.to_string());
                         continue;
                     }
-                    if trimmed.contains("\\end{document}") {
-                        in_body = false;
+                } else if !state.saw_body_directive && state.saw_preamble_end {
+                    if typst_preamble_depth > 0 {
+                        state.out.custom_preamble.push(line.to_string());
+                        if !was_raw {
+                            typst_preamble_depth =
+                                (typst_preamble_depth + typst_delim_delta(line)).max(0);
+                        }
                         continue;
+                    }
+                    if !trimmed.is_empty()
+                        && !is_generated_structural_line(trimmed, engine)
+                        && is_typst_preamble_directive(trimmed)
+                    {
+                        state.out.custom_preamble.push(line.to_string());
+                        if !was_raw {
+                            typst_preamble_depth = typst_delim_delta(line).max(0);
+                        }
+                        continue;
+                    }
+                    if !trimmed.is_empty() && is_generated_structural_line(trimmed, engine) {
+                        state.saw_body_directive = true;
                     }
                 }
                 if in_body
-                    && !state.in_abstract_container
+                    && state.abstract_start_line.is_none()
                     && !trimmed.is_empty()
                     && !is_generated_structural_line(trimmed, engine)
                 {
@@ -370,6 +528,16 @@ fn parse_fenced_manuscript_inner(
             let (k, id, sl) = prev.diag_parts();
             state.diagnostics.push(format!(
                 "{rel}:L{sl}: unclosed `{k} {id}` fence (missing matching closing marker)"
+            ));
+        }
+    }
+    if let Some(abs_ln) = state.abstract_start_line {
+        state.out.unclosed_fences.push(format!(
+            "unclosed abstract-begin (line {abs_ln}) at end of file"
+        ));
+        if let Some(rel) = state.diag_label {
+            state.diagnostics.push(format!(
+                "{rel}:L{abs_ln}: unclosed `abstract-begin` fence (missing `abstract-end`)"
             ));
         }
     }
@@ -476,12 +644,17 @@ fn strip_optional_bracket_and_label(inner: &str) -> String {
 }
 
 fn strip_optional_bracket_only(inner: &str) -> String {
-    let mut s = inner.trim_start();
-    if s.starts_with('[')
-        && let Some(end_b) = find_matching_tex_bracket(s)
+    // Only treat `[...]` as LaTeX's `\begin{proof}[...]` optional heading when it appears on the
+    // same line right after `\begin{proof}` (never after a newline, so body text like `[Step 1]`
+    // on the first line of the proof is preserved verbatim).
+    let same_line = inner.trim_start_matches([' ', '\t']);
+    let mut s = if same_line.starts_with('[')
+        && let Some(end_b) = find_matching_tex_bracket(same_line)
     {
-        s = s[end_b + 1..].trim_start();
-    }
+        same_line[end_b + 1..].trim_start()
+    } else {
+        inner.trim_start()
+    };
     if let Some(after_ph) = s.strip_prefix("\\ifdefined\\phantomsection\\phantomsection\\fi") {
         s = after_ph.trim_start();
     }

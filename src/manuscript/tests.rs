@@ -1096,6 +1096,164 @@ Second.
         "stray/duplicate diagnostics must not populate unclosed_fences: {:?}",
         bad_parsed.unclosed_fences
     );
+    assert!(
+        bad_parsed
+            .duplicate_fences
+            .iter()
+            .any(|e| e.contains("duplicate prose fence id `p1`")),
+        "duplicate prose fences must populate duplicate_fences so sync fails closed: {:?}",
+        bad_parsed.duplicate_fences
+    );
+
+    // Custom preamble, `% \end{document}` comments, verbatim fake fences, unclosed abstract-begin,
+    // and body-initial `[Step 1]` in proofs are handled cleanly.
+    let custom_tex = concat!(
+        "% autocrank:preamble-begin\n\\documentclass{article}\n% autocrank:preamble-end\n",
+        "\\usepackage{tikz}\n",
+        "\\begin{document}\n",
+        "% see \\end{document} note\n",
+        "\\begin{verbatim}\n% autocrank:prose fake\n\\end{verbatim}\n",
+        "KEEP_AFTER_COMMENT\n",
+        "\\end{document}\n",
+    );
+    let cp = parse_fenced_manuscript(custom_tex, ManuscriptEngine::Tex);
+    assert!(cp.unclosed_fences.is_empty(), "{:?}", cp.unclosed_fences);
+    assert!(cp.duplicate_fences.is_empty(), "{:?}", cp.duplicate_fences);
+    assert!(
+        cp.custom_preamble
+            .iter()
+            .any(|l| l.contains("\\usepackage{tikz}"))
+    );
+    assert!(
+        cp.unmanaged_extra
+            .iter()
+            .any(|l| l.contains("KEEP_AFTER_COMMENT"))
+    );
+
+    let unclosed_abs = "% autocrank:abstract-begin\n\\begin{abstract}\nText.\n\\end{document}\n";
+    let ua = parse_fenced_manuscript(unclosed_abs, ManuscriptEngine::Tex);
+    assert!(
+        ua.unclosed_fences
+            .iter()
+            .any(|e| e.contains("abstract-begin")),
+        "unclosed abstract-begin must fail closed: {:?}",
+        ua.unclosed_fences
+    );
+
+    let pf_body = "\\begin{proof}\n[Step 1] First step.\n\\end{proof}";
+    let extracted = crate::manuscript::fences::extract_slot_inner_parts(
+        pf_body,
+        CardRenderMode::Proof,
+        ManuscriptEngine::Tex,
+    );
+    assert_eq!(extracted.proof, "[Step 1] First step.");
+
+    // Typst multi-line custom `#let` preamble blocks stay intact across sync and invalidate
+    // `preceding_defs_sha12` when edited.
+    let typ_dir = tempfile::tempdir().unwrap();
+    let typ_root = typ_dir.path();
+    crate::workspace::init_workspace(
+        typ_root,
+        "typ-pre",
+        "main",
+        crate::model::VerificationMode::Informal,
+    )
+    .unwrap();
+    std::fs::write(
+        typ_root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Norm lemma\"\nkind = \"claim\"\n+++\n\n## Statement\nFor all $x$, $\\|x\\| \\ge 0$.\n\n## Proof\nTrivial.\n",
+    )
+    .unwrap();
+    let tws = Workspace::load(typ_root).unwrap();
+    let tev = crate::merkle::evaluate_workspace(&tws);
+    create_manuscript_with_options(
+        &tws,
+        &tev,
+        CreateManuscriptOptions {
+            slug: "typ-demo".to_string(),
+            title: "Typst Demo".to_string(),
+            authors: Vec::new(),
+            engine: ManuscriptEngine::Typst,
+            preset: ManuscriptStartPreset::Paper,
+            seed: Some(SeedTarget::Thread("main".to_string())),
+            abstract_text: None,
+        },
+    )
+    .unwrap();
+    let typ_path = typ_root.join("manuscripts/typ-demo/paper.typ");
+    let orig_typ = std::fs::read_to_string(&typ_path).unwrap();
+    let with_macro = orig_typ.replacen(
+        "// autocrank:preamble-end\n",
+        "// autocrank:preamble-end\n#let mynorm(x) = {\n  $||#x||_2$\n}\n",
+        1,
+    );
+    std::fs::write(&typ_path, &with_macro).unwrap();
+    let insp1 = inspect_manuscript(&tws, &tev, "typ-demo").unwrap();
+    let hash1 = crate::manuscript::slot_audit::compute_all_slot_fingerprints(&tws, &tev, &insp1)
+        .get("main/c1:full")
+        .unwrap()
+        .preceding_defs_sha12
+        .clone();
+    let edited_macro = with_macro.replace("$||#x||_2$", "$||#x||_infinity$");
+    std::fs::write(&typ_path, &edited_macro).unwrap();
+    let insp2 = inspect_manuscript(&tws, &tev, "typ-demo").unwrap();
+    let hash2 = crate::manuscript::slot_audit::compute_all_slot_fingerprints(&tws, &tev, &insp2)
+        .get("main/c1:full")
+        .unwrap()
+        .preceding_defs_sha12
+        .clone();
+    assert_ne!(
+        hash1, hash2,
+        "editing multi-line Typst #let body must invalidate preceding_defs_sha12"
+    );
+    sync_manuscript_files(
+        &tws,
+        &tev,
+        "typ-demo",
+        &CardSyncAction::PreserveExisting,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let synced_typ = std::fs::read_to_string(&typ_path).unwrap();
+    assert!(
+        synced_typ.contains("#let mynorm(x) = {\n  $||#x||_infinity$\n}"),
+        "multi-line Typst #let must stay intact in custom_preamble across sync:\n{synced_typ}"
+    );
+
+    // `apply_manuscript_slot_edit` must abort before persisting `paper.toml` on broken fences.
+    let toml_path = typ_root.join("manuscripts/typ-demo/paper.toml");
+    let orig_toml = std::fs::read_to_string(&toml_path).unwrap();
+    let broken_typ = format!("{synced_typ}\n// autocrank:abstract-begin\nUnclosed.\n");
+    std::fs::write(&typ_path, broken_typ).unwrap();
+    let slot_err = apply_manuscript_slot_edit(
+        &tws,
+        &tev,
+        "typ-demo",
+        &ApplySlotEditInput {
+            slot_id: "main/c1:full",
+            env: Some("proposition"),
+            display_title: DisplayTitleEdit::Unchanged,
+            clear_backing: false,
+            replace_backing: None,
+            add_backing: &[],
+            remove_backing: &[],
+            statement: None,
+            proof: None,
+            raw_body: None,
+            expected_manifest_sha256: None,
+            expected_source_sha256: None,
+        },
+    )
+    .expect_err("broken fence must abort apply_manuscript_slot_edit");
+    assert!(
+        slot_err.to_string().contains("broken sync fences"),
+        "got: {slot_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&toml_path).unwrap(),
+        orig_toml,
+        "paper.toml must remain untouched when sync rejects broken fences"
+    );
 }
 
 #[test]

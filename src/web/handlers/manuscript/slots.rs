@@ -5,8 +5,8 @@ use super::history::{
 use crate::manuscript::{
     AbstractEdit, ApplySlotEditInput, CardRenderMode, CardSyncAction, DisplayTitleEdit,
     SlotEditError, UpdateManuscriptMetaInput, apply_manuscript_slot_edit, extract_slot_inner_parts,
-    inspect_manuscript, load_paper_manifest, save_paper_manifest, splice_backing_proofs_into_slot,
-    sync_manuscript_files, update_manuscript_meta_op, validate_manuscript_slug,
+    inspect_manuscript, load_paper_manifest, splice_backing_proofs_into_slot,
+    sync_manuscript_files_with_manifest, update_manuscript_meta_op, validate_manuscript_slug,
 };
 use crate::web::http::{json_error, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
@@ -122,13 +122,11 @@ pub async fn update_meta_handler(
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
         };
 
-        if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        if let Err(e) = sync_manuscript_files(
+        if let Err(e) = sync_manuscript_files_with_manifest(
             ws,
             &ws_eval,
             &slug,
+            &mut manifest,
             &CardSyncAction::PreserveExisting,
             &prose_overrides,
         ) {
