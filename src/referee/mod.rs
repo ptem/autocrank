@@ -70,7 +70,7 @@ impl ContextBudgetReport {
         self.truncated_items.is_empty()
     }
 
-    pub(super) fn record(
+    pub(crate) fn record(
         &mut self,
         kind: &'static str,
         label: impl Into<String>,
@@ -551,8 +551,28 @@ pub(crate) fn scan_top_level_blocks<'a>(
     let mut active: Option<Active<'a>> = None;
     let mut offset = 0usize;
 
+    let (think_ranges, _) = crate::drivers::think_tag_excluded_ranges(text);
+
     for raw_line in text.split_inclusive('\n') {
         let line_end = offset + raw_line.len();
+        let mut eff_start = offset;
+        let mut fully_excluded = false;
+        if active.is_none() {
+            for &(s, e) in &think_ranges {
+                if s <= eff_start && e >= line_end {
+                    fully_excluded = true;
+                    break;
+                }
+                if s <= eff_start && e > eff_start && e < line_end {
+                    eff_start = e;
+                }
+            }
+        }
+        if fully_excluded {
+            offset = line_end;
+            continue;
+        }
+        let eff_line = &text[eff_start..line_end];
         if let Some(mut cur) = active.take() {
             if cur.is_verdict {
                 if let Some((in_ch, in_len)) = cur.inner_fence {
@@ -586,7 +606,7 @@ pub(crate) fn scan_top_level_blocks<'a>(
             } else {
                 active = Some(cur);
             }
-        } else if let Some((fence_ch, run_len, info)) = parse_fence_open(raw_line) {
+        } else if let Some((fence_ch, run_len, info)) = parse_fence_open(eff_line) {
             let is_verdict = verdict_tags.iter().any(|t| info.eq_ignore_ascii_case(t));
             active = Some(Active {
                 fence_ch,
@@ -596,8 +616,8 @@ pub(crate) fn scan_top_level_blocks<'a>(
                 is_verdict,
                 inner_fence: None,
             });
-        } else if !raw_line.trim().is_empty() {
-            prose_lines.push(raw_line);
+        } else if !eff_line.trim().is_empty() {
+            prose_lines.push(eff_line);
         }
         offset = line_end;
     }
@@ -720,6 +740,7 @@ fn parse_subcheck_status(field: &str, raw: &str) -> Result<SubcheckStatus> {
 pub struct ParsedRefereeOutput {
     pub verdict: RefereeVerdict,
     pub notes: String,
+    pub abstain_reason: Option<String>,
     pub critical_lines: Vec<String>,
     pub gap_lines: Vec<String>,
     pub proof_audit: Option<SubcheckStatus>,
@@ -1154,11 +1175,14 @@ fn parse_referee_output_detailed_inner(
     if has_gaps {
         parts.push(format!("Gaps: {}", gap_lines.join("\n").trim()));
     }
-    if has_abstain_reason {
-        parts.push(format!(
-            "Abstain reason: {}",
-            abstain_lines.join("\n").trim()
-        ));
+    let abstain_reason = if has_abstain_reason {
+        let joined = abstain_lines.join("\n").trim().to_string();
+        (!joined.is_empty()).then_some(joined)
+    } else {
+        None
+    };
+    if let Some(ref ar) = abstain_reason {
+        parts.push(format!("Abstain reason: {ar}"));
     }
     if has_unused {
         parts.push(format!(
@@ -1175,6 +1199,7 @@ fn parse_referee_output_detailed_inner(
     Ok(ParsedRefereeOutput {
         verdict,
         notes,
+        abstain_reason,
         critical_lines,
         gap_lines,
         proof_audit,

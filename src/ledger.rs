@@ -58,6 +58,10 @@ pub fn build_ledger_entry(input: LedgerEntryInput<'_>, inv: &DriverInvocation) -
         wall_ms: inv.wall_ms,
         raw_outcome: input.raw_outcome.to_string(),
         policy_flags: inv.policy_flags.clone(),
+        cook_run_id: None,
+        step: None,
+        stop_reason: None,
+        estimated_cost_usd: None,
     }
 }
 
@@ -133,6 +137,7 @@ pub struct StatsBucket {
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_tokens: u64,
     pub total_wall_ms: u64,
     pub outcomes: BTreeMap<String, usize>,
 }
@@ -145,6 +150,7 @@ pub struct LedgerSummary {
     pub total_cache_write_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub total_output_tokens: u64,
+    pub total_reasoning_tokens: u64,
     pub total_wall_ms: u64,
     pub buckets: Vec<StatsBucket>,
 }
@@ -156,6 +162,7 @@ pub fn summarize_ledger(entries: &[RunLedgerEntry]) -> LedgerSummary {
     let mut total_cache_w = 0u64;
     let mut total_cache_r = 0u64;
     let mut total_output = 0u64;
+    let mut total_reasoning = 0u64;
     let mut total_wall_ms = 0u64;
 
     for e in entries {
@@ -182,6 +189,7 @@ pub fn summarize_ledger(entries: &[RunLedgerEntry]) -> LedgerSummary {
             cache_write_tokens: 0,
             cache_read_tokens: 0,
             output_tokens: 0,
+            reasoning_tokens: 0,
             total_wall_ms: 0,
             outcomes: BTreeMap::new(),
         });
@@ -197,10 +205,12 @@ pub fn summarize_ledger(entries: &[RunLedgerEntry]) -> LedgerSummary {
             bucket.cache_write_tokens += req.cache_write_tokens;
             bucket.cache_read_tokens += req.cache_read_tokens;
             bucket.output_tokens += req.output_tokens;
+            bucket.reasoning_tokens += req.reasoning_tokens;
             total_input += req.input_tokens;
             total_cache_w += req.cache_write_tokens;
             total_cache_r += req.cache_read_tokens;
             total_output += req.output_tokens;
+            total_reasoning += req.reasoning_tokens;
         }
     }
 
@@ -211,6 +221,7 @@ pub fn summarize_ledger(entries: &[RunLedgerEntry]) -> LedgerSummary {
         total_cache_write_tokens: total_cache_w,
         total_cache_read_tokens: total_cache_r,
         total_output_tokens: total_output,
+        total_reasoning_tokens: total_reasoning,
         total_wall_ms,
         buckets: map.into_values().collect(),
     }
@@ -1304,6 +1315,7 @@ mod tests {
                 cache_write_tokens: 0,
                 cache_read_tokens: 0,
                 output_tokens: 420,
+                reasoning_tokens: 0,
             }],
             model: Some("claude-opus-4-6".into()),
             harness: "cli:claude".into(),
@@ -1313,6 +1325,10 @@ mod tests {
                 "locked_down_referee".into(),
                 "disable_prompt_caching".into(),
             ],
+            finish_reason: None,
+            executed_tool_calls: Vec::new(),
+            denied_tool_calls: Vec::new(),
+            reasoning_text: None,
             raw_stdout: None,
         };
         let e1 = build_ledger_entry(
@@ -1344,12 +1360,14 @@ mod tests {
                     cache_write_tokens: 0,
                     cache_read_tokens: 0,
                     output_tokens: 300,
+                    reasoning_tokens: 0,
                 },
                 TokenUsage {
                     input_tokens: 500,
                     cache_write_tokens: 0,
                     cache_read_tokens: 0,
                     output_tokens: 100,
+                    reasoning_tokens: 0,
                 },
             ],
             model: Some("claude-opus-4-6".into()),
@@ -1357,6 +1375,10 @@ mod tests {
             wall_ms: 5800,
             warnings: Vec::new(),
             policy_flags: vec!["parse_retry".into()],
+            finish_reason: None,
+            executed_tool_calls: Vec::new(),
+            denied_tool_calls: Vec::new(),
+            reasoning_text: None,
             raw_stdout: None,
         };
         let e2 = build_ledger_entry(
@@ -1663,12 +1685,17 @@ mod tests {
                     cache_write_tokens: 0,
                     cache_read_tokens: 100,
                     output_tokens: 200,
+                    reasoning_tokens: 0,
                 }],
                 model: Some("gpt-5.4".into()),
                 harness: "cli:codex".into(),
                 wall_ms: 1500 + (idx as u64) * 500,
                 warnings: Vec::new(),
                 policy_flags: Vec::new(),
+                finish_reason: None,
+                executed_tool_calls: Vec::new(),
+                denied_tool_calls: Vec::new(),
+                reasoning_text: None,
                 raw_stdout: None,
             };
             let e = build_ledger_entry(
@@ -1793,11 +1820,16 @@ mod tests {
                 wall_ms: 420,
                 raw_outcome: "FAIL".into(),
                 policy_flags: vec![],
+                cook_run_id: None,
+                step: None,
+                stop_reason: None,
+                estimated_cost_usd: None,
                 requests: vec![TokenUsage {
                     input_tokens: 1000,
                     cache_write_tokens: 0,
                     cache_read_tokens: 0,
                     output_tokens: 250,
+                    reasoning_tokens: 0,
                 }],
             },
         )
@@ -1839,6 +1871,10 @@ mod tests {
             raw_outcome: "PASS".into(),
             policy_flags: vec![],
             requests: vec![],
+            cook_run_id: None,
+            step: None,
+            stop_reason: None,
+            estimated_cost_usd: None,
         };
 
         // Symlinked `.ledger` directory must fail closed on write and return empty on load.

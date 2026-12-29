@@ -462,6 +462,8 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -490,6 +492,8 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -597,6 +601,8 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -662,6 +668,8 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -704,6 +712,8 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -737,6 +747,8 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
                 second_opinion_model: Some("gpt-5.4".into()),
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -821,6 +833,8 @@ fn cook_halts_immediately_on_referee_abstain_without_retrying() {
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -1429,6 +1443,8 @@ fn cook_for_walks_cross_thread_prereqs_and_rejects_dead_or_blocked_targets() {
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -1501,6 +1517,8 @@ fn cook_for_walks_cross_thread_prereqs_and_rejects_dead_or_blocked_targets() {
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             None,
             None,
@@ -1741,8 +1759,11 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
                 thread: "t1",
                 claim: "c1",
                 check_id: "forge",
-                step_timeout: Duration::from_secs(30),
-                cancel_rx: None,
+                opts: BoundCheckOptions {
+                    timeout: Some(Duration::from_secs(30)),
+                    cook_worker: true,
+                    ..BoundCheckOptions::default()
+                },
             }))
             .unwrap();
         let ev = ws.load_evidence("t1", "c1");
@@ -1774,8 +1795,11 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
             thread: "t1",
             claim: "c1",
             check_id: "forge",
-            step_timeout: Duration::from_secs(30),
-            cancel_rx: None,
+            opts: BoundCheckOptions {
+                timeout: Some(Duration::from_secs(30)),
+                cook_worker: true,
+                ..BoundCheckOptions::default()
+            },
         }))
         .unwrap_err();
     assert!(
@@ -1880,6 +1904,8 @@ fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() 
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             Some("cook/del-test".into()),
             None,
@@ -1912,6 +1938,8 @@ fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() 
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             Some("cook/corrupt-test".into()),
             None,
@@ -2001,6 +2029,8 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             Some("cook/untested-one-step".into()),
             None,
@@ -2032,6 +2062,8 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             Some("cook/prereqs-step2-gap".into()),
             None,
@@ -2080,6 +2112,8 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             Some("cook/stagnate-failed-check".into()),
             None,
@@ -2280,6 +2314,8 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
                 second_opinion_model: None,
                 second_opinion_effort: None,
                 allow_api_billing: false,
+                max_tokens: None,
+                max_cost_usd: None,
             },
             Some("cook/falsify-halt".into()),
             None,
@@ -2717,5 +2753,457 @@ async fn gitignore_appending_evidence_or_excerpts_cannot_blind_cook_guards_and_m
             .iter()
             .any(|f| f.contains("non-isolated referee `PASS`") && f.contains("c2.json")),
         "branch audit must reject forged manual PASS verdict: {findings:?}"
+    );
+}
+
+async fn spawn_mock_openai_server(responses: Vec<String>) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while idx < responses.len() {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = vec![0u8; 65536];
+            let n = stream.read(&mut req_buf).await.unwrap_or(0);
+            // Ignore empty TCP reachability probes from `is_driver_runnable`.
+            if n == 0 {
+                continue;
+            }
+            let body = &responses[idx];
+            idx += 1;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+#[tokio::test]
+async fn cook_native_openai_compat_end_to_end_and_budget_enforcement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "native-cook", "t1", VerificationMode::Informal)
+        .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Positive square\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+    init_git_repo_and_commit(root, "init native cook workspace");
+    std::fs::write(
+        root.join(".gitignore"),
+        "drivers.toml\n.autocrank-worktrees/\n",
+    )
+    .unwrap();
+    git_ok(root, &["add", ".gitignore"]);
+    git_ok(root, &["commit", "-m", "ignore local test drivers"]);
+
+    let native_cook_opts =
+        |driver: &str, max_steps: usize, max_tokens: Option<u64>, max_cost_usd: Option<f64>| {
+            CookOptions {
+                thread: "t1".into(),
+                claim: Some("c1".into()),
+                for_target: None,
+                max_steps,
+                step_timeout_secs: 30,
+                dev_driver: driver.into(),
+                referee_driver: driver.into(),
+                dev_model: None,
+                referee_model: None,
+                dev_effort: EffortLevel::Low,
+                referee_effort: EffortLevel::Low,
+                second_opinion_driver: None,
+                second_opinion_model: None,
+                second_opinion_effort: None,
+                allow_api_billing: false,
+                max_tokens,
+                max_cost_usd,
+            }
+        };
+
+    // Part 0: Native HTTP dev driver requires explicit unattended worker consent before running.
+    let _consent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let consent_url = format!("http://{}/v1", _consent_listener.local_addr().unwrap());
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
+            "[drivers.local-llm-consent]\nkind = \"openai_compat\"\nbase_url = \"{consent_url}\"\nmodel = \"local-qwen-test\"\nstream = false\n"
+        ),
+    );
+    let consent_err = run_cook_with_hooks(
+        root,
+        native_cook_opts("local-llm-consent", 1, None, None),
+        Some("cook/consent-blocked".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("native HTTP dev driver must require unattended worker consent");
+    assert!(
+        consent_err
+            .to_string()
+            .contains("unattended worker permissions"),
+        "expected unattended consent error, got: {consent_err}"
+    );
+    crate::settings::grant_repo_unattended_workers(root).unwrap();
+
+    // Part A: Full native HTTP cook pass (tool call `patch_card` -> `precheck` -> `finish` -> blind referee `PASS`).
+    let turn1_patch = serde_json::json!({
+        "model": "local-qwen-test",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "patch_card",
+                        "arguments": serde_json::json!({
+                            "proof": "Since $n \\ge 1$, we have $n > 0$ and $n - 1 \\ge 0$, so $n^2 - n = n(n - 1) \\ge 0$, hence $n^2 \\ge n$."
+                        }).to_string()
+                    }
+                }]
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 50,
+            "completion_tokens_details": { "reasoning_tokens": 20 }
+        }
+    })
+    .to_string();
+    let turn2_precheck = serde_json::json!({
+        "model": "local-qwen-test",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": { "name": "precheck", "arguments": "{}" }
+                }]
+            }
+        }],
+        "usage": { "prompt_tokens": 140, "completion_tokens": 20 }
+    })
+    .to_string();
+    let turn3_finish = serde_json::json!({
+        "model": "local-qwen-test",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_3",
+                    "type": "function",
+                    "function": {
+                        "name": "finish",
+                        "arguments": "{\"summary\":\"Tightened inequality proof.\"}"
+                    }
+                }]
+            }
+        }],
+        "usage": { "prompt_tokens": 150, "completion_tokens": 25 }
+    })
+    .to_string();
+    let turn4_referee = serde_json::json!({
+        "model": "local-qwen-test",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nABSTAIN_REASON: none\nUNUSED_HYPOTHESES: none\nSUMMARY: Proof is rigorous.\n```"
+            }
+        }],
+        "usage": { "prompt_tokens": 200, "completion_tokens": 60 }
+    })
+    .to_string();
+
+    let (base_url, srv_handle) = spawn_mock_openai_server(vec![
+        turn1_patch.clone(),
+        turn2_precheck.clone(),
+        turn3_finish.clone(),
+        turn4_referee.clone(),
+    ])
+    .await;
+
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
+            "[drivers.local-llm]\nkind = \"openai_compat\"\nbase_url = \"{base_url}\"\nmodel = \"local-qwen-test\"\nstream = false\n"
+        ),
+    );
+
+    let outcome = run_cook_with_hooks(
+        root,
+        native_cook_opts("local-llm", 1, Some(10_000), None),
+        Some("cook/native-e2e-pass".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = srv_handle.await;
+
+    assert_eq!(outcome.final_phase, CookPhase::Passed);
+    let snap = outcome.budget.expect("budget snapshot must be populated");
+    // Exact billed tokens: (120+50) + (140+20) + (150+25) + (200+60) = 765 (never double-counting reasoning_tokens=20!).
+    assert_eq!(snap.total_tokens, 765);
+    let card_txt =
+        std::fs::read_to_string(outcome.worktree.join("threads/t1/cards/c1.md")).unwrap();
+    assert!(card_txt.contains("n(n - 1) \\ge 0"));
+
+    // Part B: Exact `--max-tokens` budget exhaustion stops cleanly and cleans up zero-commit worktree.
+    let turn_over_budget = serde_json::json!({
+        "model": "local-qwen-test",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "Thinking without editing yet." }
+        }],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "completion_tokens_details": { "reasoning_tokens": 30 }
+        }
+    })
+    .to_string();
+    let (base_url_b, srv_handle_b) = spawn_mock_openai_server(vec![turn_over_budget]).await;
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
+            "[drivers.local-llm-b]\nkind = \"openai_compat\"\nbase_url = \"{base_url_b}\"\nmodel = \"local-qwen-test\"\nstream = false\n"
+        ),
+    );
+    let out_b = run_cook_with_hooks(
+        root,
+        native_cook_opts("local-llm-b", 2, Some(120), None),
+        Some("cook/native-budget-stop".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = srv_handle_b.await;
+    assert_eq!(out_b.final_phase, CookPhase::BudgetExhausted);
+    assert_eq!(out_b.budget.as_ref().unwrap().total_tokens, 150);
+    assert!(
+        !out_b.worktree.exists(),
+        "untouched zero-commit worktree must be cleaned up on step-1 budget exhaustion"
+    );
+
+    // Part C: `--max-cost` fails closed at preflight when `[pricing.<model>]` is absent.
+    let _alive_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alive_url = format!("http://{}/v1", _alive_listener.local_addr().unwrap());
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
+            "[drivers.local-llm-c]\nkind = \"openai_compat\"\nbase_url = \"{alive_url}\"\nmodel = \"local-qwen-test\"\nstream = false\n"
+        ),
+    );
+    let err_c = run_cook_with_hooks(
+        root,
+        native_cook_opts("local-llm-c", 1, None, Some(0.5)),
+        Some("cook/unpriced-fail".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("must fail closed at preflight for unpriced model");
+    assert!(
+        err_c.to_string().contains("local-qwen-test"),
+        "expected unpriced model error mentioning local-qwen-test, got: {err_c}"
+    );
+
+    // Part D: Completed single-card primary referee PASS whose referee turn crosses `--max-tokens`
+    // (with no second opinion configured) finishes cleanly as `CookPhase::Passed`, NOT `BudgetExhausted`.
+    let (base_url_d, srv_handle_d) = spawn_mock_openai_server(vec![
+        turn1_patch,
+        turn2_precheck,
+        turn3_finish,
+        turn4_referee,
+    ])
+    .await;
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
+            "[drivers.local-llm-d]\nkind = \"openai_compat\"\nbase_url = \"{base_url_d}\"\nmodel = \"local-qwen-test\"\nstream = false\n"
+        ),
+    );
+    // Dev turns sum to 170 + 160 + 175 = 505 (< 600); referee adds 260 -> 765 (>= 600).
+    let out_d = run_cook_with_hooks(
+        root,
+        native_cook_opts("local-llm-d", 2, Some(600), None),
+        Some("cook/native-pass-on-budget-edge".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = srv_handle_d.await;
+    assert_eq!(out_d.final_phase, CookPhase::Passed);
+    assert_eq!(out_d.budget.as_ref().unwrap().total_tokens, 765);
+}
+
+#[tokio::test]
+async fn cook_native_http_gate_runs_bound_python_check_from_thread_dir() {
+    if crate::sandbox::detect_backend() == crate::sandbox::SandboxBackend::None
+        || crate::workspace::find_executable("python3").is_none()
+    {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "native-check", "t1", VerificationMode::Informal)
+        .unwrap();
+    std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+    std::fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+    std::fs::write(root.join("threads/t1/formal/data.json"), "{\"bound\": 4}\n").unwrap();
+    std::fs::write(
+        root.join("threads/t1/checks/verify.py"),
+        concat!(
+            "import json, pathlib\n",
+            "data = json.loads(pathlib.Path('formal/data.json').read_text())\n",
+            "card = pathlib.Path('cards/c1.md').read_text()\n",
+            "assert data['bound'] == 4 and 'n^2' in card\n",
+            "assert not pathlib.Path('../../.evidence').exists() or not any(pathlib.Path('../../.evidence').iterdir())\n",
+            "print('check ok')\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        concat!(
+            "+++\n",
+            "title = \"Bound\"\n",
+            "[[checks]]\n",
+            "id = \"verify\"\n",
+            "kind = \"sanity\"\n",
+            "path = \"checks/verify.py\"\n",
+            "runner = \"python\"\n",
+            "+++\n\n",
+            "## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n",
+            "## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        "drivers.toml\n.autocrank-worktrees/\n",
+    )
+    .unwrap();
+    init_git_repo_and_commit(root, "init native cook with python check");
+    crate::settings::grant_repo_unattended_workers(root).unwrap();
+
+    let responses = vec![
+        serde_json::json!({
+            "model": "local-qwen-test",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "run_check", "arguments": "{\"check_id\":\"verify\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+        })
+        .to_string(),
+        serde_json::json!({
+            "model": "local-qwen-test",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": { "name": "finish", "arguments": "{\"summary\":\"Bound check passed.\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+        })
+        .to_string(),
+        serde_json::json!({
+            "model": "local-qwen-test",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nABSTAIN_REASON: none\nUNUSED_HYPOTHESES: none\nSUMMARY: Verified with bound check.\n```"
+                }
+            }],
+            "usage": { "prompt_tokens": 150, "completion_tokens": 40 }
+        })
+        .to_string(),
+    ];
+    let (base_url, srv) = spawn_mock_openai_server(responses).await;
+
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
+            "[drivers.local-chk]\nkind = \"openai_compat\"\nbase_url = \"{base_url}\"\nmodel = \"local-qwen-test\"\nstream = false\n"
+        ),
+    );
+    let outcome = run_cook_with_hooks(
+        root,
+        CookOptions {
+            thread: "t1".into(),
+            claim: Some("c1".into()),
+            for_target: None,
+            max_steps: 2,
+            step_timeout_secs: 30,
+            dev_driver: "local-chk".into(),
+            referee_driver: "local-chk".into(),
+            dev_model: None,
+            referee_model: None,
+            dev_effort: EffortLevel::Low,
+            referee_effort: EffortLevel::Low,
+            second_opinion_driver: None,
+            second_opinion_model: None,
+            second_opinion_effort: None,
+            allow_api_billing: false,
+            max_tokens: Some(10_000),
+            max_cost_usd: None,
+        },
+        Some("cook/native-python-check".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = srv.await;
+    assert_eq!(outcome.final_phase, CookPhase::Passed);
+    let wt_ws = Workspace::load(&outcome.worktree).unwrap();
+    let ev = wt_ws.load_evidence("t1", "c1");
+    assert!(
+        ev.checks.get("verify").is_some_and(|c| c.passed),
+        "expected persisted passing `verify` check receipt in cook worktree: {:?}",
+        ev.checks
     );
 }

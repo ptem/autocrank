@@ -581,6 +581,9 @@ fn parse_local_settings_form(
             None => existing.driver_billing,
         },
         sandbox,
+        max_cook_tokens: existing.max_cook_tokens,
+        max_cook_cost_usd: existing.max_cook_cost_usd,
+        pricing: existing.pricing.clone(),
     })
 }
 
@@ -844,16 +847,43 @@ pub async fn save_driver_handler(
                     "OpenAI-compatible driver requires both Base URL and Model.",
                 );
             }
-            DriverConfig::OpenAiCompat {
-                base_url: base_url.to_string(),
-                model: model.to_string(),
-                api_key_env: (!api_env.is_empty()).then(|| api_env.to_string()),
-                max_tokens: match existing {
-                    Some(DriverConfig::OpenAiCompat { max_tokens, .. }) => max_tokens,
-                    _ => Some(4096),
+            let mut cfg = match existing {
+                Some(prev @ DriverConfig::OpenAiCompat { .. }) => prev,
+                _ => DriverConfig::OpenAiCompat {
+                    base_url: String::new(),
+                    model: String::new(),
+                    api_key_env: None,
+                    max_tokens: None,
+                    model_family: None,
+                    billing_exempt: false,
+                    stream: None,
+                    read_timeout_secs: None,
+                    temperature: None,
+                    seed: None,
+                    reasoning_effort_mode: None,
+                    max_tokens_param: None,
+                    extra_body: None,
                 },
-                model_family,
+            };
+            if let DriverConfig::OpenAiCompat {
+                base_url: ref mut cur_url,
+                model: ref mut cur_model,
+                api_key_env: ref mut cur_key_env,
+                model_family: ref mut cur_family,
+                billing_exempt: ref mut cur_exempt,
+                ..
+            } = cfg
+            {
+                // Never silently carry `billing_exempt` across a base_url change.
+                if cur_url.trim() != base_url {
+                    *cur_exempt = false;
+                }
+                *cur_url = base_url.to_string();
+                *cur_model = model.to_string();
+                *cur_key_env = (!api_env.is_empty()).then(|| api_env.to_string());
+                *cur_family = model_family;
             }
+            cfg
         }
     };
 

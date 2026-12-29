@@ -744,6 +744,18 @@ pub(crate) fn build_bwrap_args_with_home(
         bwrap_args.push(ro.clone().into_os_string());
         bwrap_args.push(ro.clone().into_os_string());
     }
+    // Re-mask strict child mask paths (e.g. `.evidence/`, `.ledger/`, `notes/`, sibling threads)
+    // that fall inside a mounted `ro_paths` root (such as a workspace-root Lean project).
+    for mp in &spec.mask_paths {
+        if mp.is_dir()
+            && spec
+                .ro_paths
+                .iter()
+                .any(|ro| mp.starts_with(ro) && mp != ro)
+        {
+            push_tmpfs(&mut bwrap_args, mp, TMPFS_MASK_BYTES, use_size);
+        }
+    }
     for (host_src, sandbox_dst) in extra_ro {
         bwrap_args.push("--ro-bind".into());
         bwrap_args.push(host_src.clone().into_os_string());
@@ -786,6 +798,12 @@ pub(crate) fn build_bwrap_args_with_home(
         bwrap_args.push(sandbox_dst.clone().into_os_string());
     }
 
+    if !spec.ro_paths.iter().any(|p| spec.chdir.starts_with(p))
+        && !spec.rw_paths.iter().any(|p| spec.chdir.starts_with(p))
+    {
+        bwrap_args.push("--dir".into());
+        bwrap_args.push(spec.chdir.clone().into_os_string());
+    }
     bwrap_args.push("--chdir".into());
     bwrap_args.push(spec.chdir.clone().into_os_string());
     bwrap_args.push("--".into());
@@ -837,5 +855,81 @@ pub(super) fn detect_bwrap_support() -> BwrapSupport {
     #[cfg(not(target_os = "linux"))]
     {
         BwrapSupport::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::{RunnerEnvProfile, SandboxSurface};
+
+    #[test]
+    fn bwrap_remasks_sensitive_children_after_ro_bind_and_creates_chdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let t1 = ws.join("threads/t1");
+        let evidence = ws.join(".evidence");
+        let notes = t1.join("notes");
+        let sibling = ws.join("threads/t2");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let spec = SandboxSpec {
+            surface: SandboxSurface::WorkerCheck,
+            network: NetworkPolicy::Deny,
+            chdir: t1.clone(),
+            ws_root_canon: Some(ws.clone()),
+            ro_paths: vec![ws.clone()],
+            rw_paths: Vec::new(),
+            ro_file_mounts: Vec::new(),
+            mask_paths: vec![ws.clone(), evidence.clone(), notes.clone(), sibling.clone()],
+            work_tmpfs: None,
+            env_profile: RunnerEnvProfile::LeanFormal,
+            env_root: None,
+        };
+        let args: Vec<String> =
+            build_bwrap_args_with_home(&spec, &[], &[], "/bin/true", &[], false, None)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        let ro_ws_idx = args
+            .windows(2)
+            .position(|w| w[0] == "--ro-bind" && w[1] == ws.to_string_lossy())
+            .expect("must ro-bind workspace root");
+        for hidden in [&evidence, &notes, &sibling] {
+            let mask_idx = args
+                .windows(2)
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == hidden.to_string_lossy())
+                .unwrap_or_else(|| panic!("must re-mask {} after ro-bind", hidden.display()));
+            assert!(
+                mask_idx > ro_ws_idx,
+                "mask for {} must appear after --ro-bind of ws root",
+                hidden.display()
+            );
+        }
+
+        // When `ro_paths` only mounts subdirs (e.g. `checks/`) and not `chdir` itself,
+        // `bwrap` must emit `--dir <chdir>` before `--chdir <chdir>`.
+        let checks = t1.join("checks");
+        std::fs::create_dir_all(&checks).unwrap();
+        let scoped_spec = SandboxSpec {
+            ro_paths: vec![checks],
+            ..spec
+        };
+        let scoped_args: Vec<String> =
+            build_bwrap_args_with_home(&scoped_spec, &[], &[], "/bin/true", &[], false, None)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        let dir_idx = scoped_args
+            .windows(2)
+            .position(|w| w[0] == "--dir" && w[1] == t1.to_string_lossy())
+            .expect("must emit --dir for chdir when unmounted");
+        let chdir_idx = scoped_args
+            .windows(2)
+            .position(|w| w[0] == "--chdir" && w[1] == t1.to_string_lossy())
+            .expect("must emit --chdir");
+        assert!(dir_idx < chdir_idx, "--dir must precede --chdir");
     }
 }

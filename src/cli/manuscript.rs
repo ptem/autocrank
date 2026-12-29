@@ -14,6 +14,10 @@ use crate::cli::manuscript_struct::{
     run_manuscript_edit_section, run_manuscript_move, run_manuscript_place, run_manuscript_remove,
     run_manuscript_remove_section,
 };
+use crate::cli::telemetry::{
+    AuditTelemetry, AuditTelemetryInput, CLI_JSON_SCHEMA_VERSION, CliQuietExit,
+    emit_audit_json_error, wrap_json_command_result,
+};
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
@@ -293,6 +297,15 @@ struct ManuscriptVerifyCliArgs {
 }
 
 async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<()> {
+    let json = args.json;
+    wrap_json_command_result(
+        json,
+        "manuscript_verify",
+        run_manuscript_verify_action_inner(args).await,
+    )
+}
+
+async fn run_manuscript_verify_action_inner(args: ManuscriptVerifyCliArgs) -> Result<()> {
     let ManuscriptVerifyCliArgs {
         cli_root,
         target,
@@ -311,7 +324,10 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
     let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
     let drv = resolve_driver_name(driver, eff.default_referee_driver);
     let eff_level = parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
-    let (pre, receipt, inv) = verify_manuscript_with_options(
+    let drv_cfg = crate::drivers::load_drivers(&ws.root)
+        .ok()
+        .and_then(|d| d.drivers.get(&drv).cloned());
+    let (pre, receipt, inv) = match verify_manuscript_with_options(
         &ws,
         &res.namespace,
         &res.rel_path,
@@ -326,15 +342,46 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
             allow_api_billing: allow_api,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) if json => {
+            return Err(emit_audit_json_error(
+                "manuscript_verify",
+                Some(&drv),
+                drv_cfg.as_ref(),
+                model.as_deref(),
+                Some(eff_level),
+                &e,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     if json {
+        let blocked_pre = receipt.reviewer == "precheck:manuscript";
+        let telemetry = match inv.as_ref() {
+            Some(i) => AuditTelemetry::from_invocation(AuditTelemetryInput {
+                task_type: "manuscript_verify",
+                driver_name: &drv,
+                driver_cfg: drv_cfg.as_ref(),
+                model_requested: model.as_deref(),
+                effort: Some(eff_level),
+                invocation: i,
+                eval_runtime_backend: None,
+                eval_rounds: 0,
+                eval_executions: 0,
+                truncated_items: &[],
+            }),
+            None => AuditTelemetry::precheck_blocked("manuscript_verify", &receipt.reviewer),
+        };
         let payload = serde_json::json!({
+            "schema_version": CLI_JSON_SCHEMA_VERSION,
             "target": res.display,
             "rel_path": receipt.rel_path,
             "file_hash": receipt.file_hash,
             "verdict": receipt.verdict.to_string(),
             "reviewer": receipt.reviewer,
-            "blocked_by_precheck": receipt.reviewer == "precheck:manuscript",
+            "blocked_by_precheck": blocked_pre,
             "must_fix": receipt.must_fix,
             "ignorable": receipt.ignorable,
             "summary": receipt.summary,
@@ -348,6 +395,7 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
             "requests": inv.as_ref().map(|i| &i.requests),
             "policy_flags": inv.as_ref().map(|i| &i.policy_flags),
             "warnings": inv.as_ref().map(|i| &i.warnings),
+            "telemetry": telemetry,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -383,6 +431,9 @@ async fn run_manuscript_verify_action(args: ManuscriptVerifyCliArgs) -> Result<(
         }
     }
     if receipt.verdict != ManuscriptVerdict::Pass {
+        if json {
+            return Err(anyhow::Error::new(CliQuietExit { code: 1 }));
+        }
         bail!("manuscript verification did not pass ({})", receipt.verdict);
     }
     Ok(())

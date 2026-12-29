@@ -10,8 +10,9 @@ use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, ClaimDoc, EffortLevel, is_none_like};
 use crate::referee::defs::collect_transitive_defs_workspace;
 use crate::referee::{
-    BlindAuditInvokeParams, BlindAuditRepairOutcome, invoke_blind_audit_with_repair,
-    parse_fenced_fields, parse_fidelity_output, parse_unique_verdict,
+    BlindAuditFailure, BlindAuditInvokeParams, BlindAuditRepairOutcome, ContextBudgetReport,
+    TruncatedPacketItem, invoke_blind_audit_with_repair, parse_fenced_fields,
+    parse_fidelity_output, parse_unique_verdict,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, anyhow, bail};
@@ -32,6 +33,7 @@ pub const SLOT_PROOF_SYSTEM_PROMPT: &str = "You are a blind adversarial mathemat
 pub struct ParsedSlotProofOutput {
     pub verdict: SlotProofVerdict,
     pub summary: String,
+    pub abstain_reason: Option<String>,
     pub notes: String,
 }
 
@@ -52,6 +54,7 @@ pub struct SlotAuditExecOptions<'a> {
 pub struct SlotFidelityRunOutcome {
     pub slot_id: String,
     pub record: SlotFidelityRecord,
+    pub abstain_reason: Option<String>,
     pub invocation: DriverInvocation,
 }
 
@@ -65,6 +68,8 @@ pub enum SlotFidelityRunResult {
 pub struct SlotProofRunOutcome {
     pub slot_id: String,
     pub record: SlotProofAuditRecord,
+    pub abstain_reason: Option<String>,
+    pub truncated_items: Vec<TruncatedPacketItem>,
     pub invocation: DriverInvocation,
 }
 
@@ -86,7 +91,13 @@ fn push_anchored(out: &mut String, tag: &str, text: &str) {
     }
 }
 
-fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+fn truncate_bytes_with_budget(
+    s: &str,
+    max_bytes: usize,
+    kind: &'static str,
+    label: &str,
+    budget: &mut ContextBudgetReport,
+) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -99,15 +110,24 @@ fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     while tail_start < s.len() && !s.is_char_boundary(tail_start) {
         tail_start += 1;
     }
+    let included = head_end.saturating_add(s.len().saturating_sub(tail_start));
+    budget.record(kind, label, included, s.len());
     format!(
         "{}\n\n... [truncated {} bytes] ...\n\n{}",
         &s[..head_end],
-        s.len().saturating_sub(head_end + (s.len() - tail_start)),
+        s.len().saturating_sub(included),
         &s[tail_start..]
     )
 }
 
-fn load_card_canonical_proof(ws: &Workspace, thread: &str, doc: &ClaimDoc) -> String {
+fn load_card_canonical_proof(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    doc: &ClaimDoc,
+    kind: &'static str,
+    budget: &mut ContextBudgetReport,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !doc.proof_section.trim().is_empty() {
         parts.push(doc.proof_section.trim().to_string());
@@ -132,9 +152,10 @@ fn load_card_canonical_proof(ws: &Workspace, thread: &str, doc: &ClaimDoc) -> St
                 .unwrap_or_default(),
         };
         if !text.is_empty() {
+            let label = format!("{thread}/{card}:{pf}");
             parts.push(format!(
                 "From `{pf}`:\n{}",
-                truncate_bytes(&text, MAX_INLINED_PROOF_BYTES)
+                truncate_bytes_with_budget(&text, MAX_INLINED_PROOF_BYTES, kind, &label, budget)
             ));
         }
     }
@@ -369,13 +390,14 @@ pub fn compose_slot_fidelity_prompt(
     Ok((slot_id, out, fp))
 }
 
-/// Compose the blind per-slot Proof Audit prompt (zero card `## Notes`, zero dead ends).
-pub fn compose_slot_proof_prompt(
+/// Compose the blind per-slot Proof Audit prompt (zero card `## Notes`, zero dead ends),
+/// returning any canonical or backing `proof_file` truncations in `ContextBudgetReport`.
+pub fn compose_slot_proof_prompt_with_budget(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
     insp: &ManuscriptInspection,
     raw_slot: &str,
-) -> Result<(String, String, SlotAuditFingerprints)> {
+) -> Result<(String, String, SlotAuditFingerprints, ContextBudgetReport)> {
     let slot_id = resolve_slot_id(insp, raw_slot)?;
     let slot_insp = insp
         .slots
@@ -399,7 +421,9 @@ pub fn compose_slot_proof_prompt(
     }
     let fp = compute_slot_audit_fingerprints(ws, ws_eval, insp, &slot_id)?;
     let CardDefContext { convs, defs } = collect_card_and_def_conventions(ws, thread, card, doc);
-    let canonical_proof = load_card_canonical_proof(ws, thread, doc);
+    let mut budget = ContextBudgetReport::default();
+    let canonical_proof =
+        load_card_canonical_proof(ws, thread, card, doc, "canonical_proof", &mut budget);
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -464,7 +488,7 @@ pub fn compose_slot_proof_prompt(
             if bdoc.frontmatter.kind == CardKind::DeadEnd {
                 continue;
             }
-            let bproof = load_card_canonical_proof(ws, bt, bdoc);
+            let bproof = load_card_canonical_proof(ws, bt, bc, bdoc, "backing_proof", &mut budget);
             let fenced_stmt =
                 crate::model::fence_markdown_block("markdown", bdoc.statement_section.trim());
             out.push_str(&format!(
@@ -518,6 +542,22 @@ pub fn compose_slot_proof_prompt(
     ));
     out.push_str("\n\n");
 
+    if !budget.is_empty() {
+        out.push_str("### Packet truncation notice\n");
+        out.push_str(
+            "One or more canonical or backing proof files exceeded the inline byte cap and were head+tail truncated:\n",
+        );
+        for item in &budget.truncated_items {
+            out.push_str(&format!(
+                "- [{}] `{}`: included {} of {} bytes\n",
+                item.kind, item.label, item.included_bytes, item.total_bytes
+            ));
+        }
+        out.push_str(
+            "If verifying a compressed manuscript step depends on content omitted in a truncated section above (and no concrete error is already visible in the inlined text), emit `VERDICT: ABSTAIN` with a concrete `ABSTAIN_REASON:` naming the truncated file.\n\n",
+        );
+    }
+
     out.push_str(
         "## Instructions (Blind Manuscript Slot Proof Audit)\n\
          Audit whether the **MANUSCRIPT proof** rigorously establishes the **MANUSCRIPT statement** given the preceding placed manuscript results and the verified canonical/backing proofs.\n\
@@ -536,6 +576,17 @@ pub fn compose_slot_proof_prompt(
          ```\n",
     );
 
+    Ok((slot_id, out, fp, budget))
+}
+
+/// Compose the blind per-slot Proof Audit prompt (zero card `## Notes`, zero dead ends).
+pub fn compose_slot_proof_prompt(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    insp: &ManuscriptInspection,
+    raw_slot: &str,
+) -> Result<(String, String, SlotAuditFingerprints)> {
+    let (slot_id, out, fp, _) = compose_slot_proof_prompt_with_budget(ws, ws_eval, insp, raw_slot)?;
     Ok((slot_id, out, fp))
 }
 
@@ -676,6 +727,7 @@ pub fn parse_slot_proof_output(text: &str) -> Result<ParsedSlotProofOutput> {
     Ok(ParsedSlotProofOutput {
         verdict,
         summary,
+        abstain_reason,
         notes,
     })
 }
@@ -814,7 +866,15 @@ pub async fn run_slot_fidelity_with_driver(
                 .to_string()
                 .replace("[BEFORE:L]", "[CANONICAL:L]")
                 .replace("[AFTER:M]", "[MANUSCRIPT:M]");
-            bail!("{msg}");
+            return Err(anyhow::Error::new(BlindAuditFailure {
+                error_kind: ledger_outcome,
+                message: msg,
+                invocation: Some(invocation),
+                eval_runtime_backend: None,
+                eval_rounds: 0,
+                eval_executions: 0,
+                truncated_items: Vec::new(),
+            }));
         }
         BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
@@ -846,6 +906,7 @@ pub async fn run_slot_fidelity_with_driver(
         SlotFidelityRunOutcome {
             slot_id,
             record: rec,
+            abstain_reason: parsed.abstain_reason,
             invocation: inv,
         },
     )))
@@ -866,7 +927,8 @@ pub async fn run_slot_proof_audit_with_driver(
             crate::drivers::COOK_WORKER_ENV
         );
     }
-    let (slot_id, prompt, fp) = compose_slot_proof_prompt(ws, ws_eval, insp, raw_slot)?;
+    let (slot_id, prompt, fp, budget) =
+        compose_slot_proof_prompt_with_budget(ws, ws_eval, insp, raw_slot)?;
     let ledger = SlotLedger {
         opts,
         task_type: "manuscript_slot_proof",
@@ -904,7 +966,15 @@ pub async fn run_slot_proof_audit_with_driver(
             invocation,
         } => {
             ledger.record(ledger_outcome, &invocation);
-            return Err(error);
+            return Err(anyhow::Error::new(BlindAuditFailure {
+                error_kind: ledger_outcome,
+                message: error.to_string(),
+                invocation: Some(invocation),
+                eval_runtime_backend: None,
+                eval_rounds: 0,
+                eval_executions: 0,
+                truncated_items: budget.truncated_items,
+            }));
         }
         BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
@@ -937,6 +1007,8 @@ pub async fn run_slot_proof_audit_with_driver(
         SlotProofRunOutcome {
             slot_id,
             record: rec,
+            abstain_reason: parsed.abstain_reason,
+            truncated_items: budget.truncated_items,
             invocation: inv,
         },
     )))
@@ -1665,5 +1737,55 @@ mod tests {
             evals_after["t2/main-thm:proof"].proof_state,
             SlotProofState::Stale(SlotProofVerdict::Pass)
         ));
+    }
+
+    #[test]
+    fn slot_proof_prompt_tracks_large_proof_file_truncation_in_budget_report() {
+        let (tmp, _ws) = setup_slot_audit_fixture();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("threads/t1/proofs")).unwrap();
+        let long_canonical = "Canonical step. ".repeat(2400);
+        let long_backing = "Backing lemma step. ".repeat(2400);
+        fs::write(root.join("threads/t1/proofs/main-thm.md"), &long_canonical).unwrap();
+        fs::write(root.join("threads/t1/proofs/helper-lem.md"), &long_backing).unwrap();
+
+        fs::write(
+            root.join("threads/t1/cards/helper-lem.md"),
+            "+++\ntitle = \"Helper Bound\"\nkind = \"claim\"\ndeps = [\"base-def\"]\nproof_file = \"proofs/helper-lem.md\"\n+++\n\n## Statement\nFor all $g \\in G$, $|\\chi(g)| \\le d$.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/main-thm.md"),
+            "+++\ntitle = \"Main Theorem\"\nkind = \"claim\"\ndeps = [\"base-def\", \"helper-lem\"]\nproof_file = \"proofs/main-thm.md\"\n+++\n\n## Statement\nLet $G$ be a finite group. Then $\\lambda(G) \\ge 0$.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = evaluate_workspace(&ws);
+        let insp = inspect_manuscript(&ws, &ws_eval, "paper-one").unwrap();
+        let (slot_id, prompt, _fp, budget) =
+            compose_slot_proof_prompt_with_budget(&ws, &ws_eval, &insp, "t1/main-thm:proof")
+                .unwrap();
+        assert_eq!(slot_id, "t1/main-thm:proof");
+        assert!(
+            budget
+                .truncated_items
+                .iter()
+                .any(|item| item.label.contains("t1/main-thm") && item.kind == "canonical_proof"),
+            "expected canonical_proof truncation record, got {:?}",
+            budget.truncated_items
+        );
+        assert!(
+            budget
+                .truncated_items
+                .iter()
+                .any(|item| item.label.contains("t1/helper-lem") && item.kind == "backing_proof"),
+            "expected backing_proof truncation record, got {:?}",
+            budget.truncated_items
+        );
+        assert!(
+            prompt.contains("### Packet truncation notice") && prompt.contains("VERDICT: ABSTAIN"),
+            "expected explicit truncation notice and ABSTAIN guidance in slot proof prompt"
+        );
     }
 }

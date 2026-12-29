@@ -32,6 +32,7 @@ fi
 HAS_PRINT=0
 HAS_VERBOSE=0
 HAS_DEV_PERMS=0
+IS_REFEREE=0
 OUTPUT_FMT="text"
 RAW_ARGV="$*"
 
@@ -65,10 +66,22 @@ while [ $# -gt 0 ]; do
       HAS_DEV_PERMS=1
       shift
       ;;
-    --tools|--setting-sources|--system-prompt|--model|--effort|--mcp-config)
+    --tools)
+      if [ -z "${2:-}" ]; then
+        IS_REFEREE=1
+      fi
       shift 2
       ;;
-    --tools=*|--setting-sources=*|--system-prompt=*|--model=*|--effort=*|--mcp-config=*)
+    --tools=*)
+      if [ -z "${1#--tools=}" ]; then
+        IS_REFEREE=1
+      fi
+      shift
+      ;;
+    --setting-sources|--system-prompt|--model|--effort|--mcp-config)
+      shift 2
+      ;;
+    --setting-sources=*|--system-prompt=*|--model=*|--effort=*|--mcp-config=*)
       shift
       ;;
     --strict-mcp-config|--disable-slash-commands|--no-session-persistence)
@@ -94,7 +107,7 @@ if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$HAS_VERBOSE" -ne 1 ]; then
   exit 1
 fi
 
-if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$HAS_DEV_PERMS" -ne 1 ]; then
+if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$IS_REFEREE" -ne 1 ] && [ "$HAS_DEV_PERMS" -ne 1 ]; then
   printf 'Error: non-interactive claude Dev worker missing permission flag (--dangerously-skip-permissions / --permission-mode / --allowedTools)\n' >&2
   exit 1
 fi
@@ -136,7 +149,7 @@ case "$SCENARIO" in
     exit 0
     ;;
   ok|*)
-    if [ "$OUTPUT_FMT" = "stream-json" ]; then
+    if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$IS_REFEREE" -ne 1 ]; then
       cat "$CASSETTE_DIR/claude-dev.ndjson"
     else
       cat "$CASSETTE_DIR/claude-referee.json"

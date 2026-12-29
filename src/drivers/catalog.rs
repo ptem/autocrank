@@ -117,6 +117,8 @@ pub struct DriverModelInfo {
     pub model_family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
     pub effort_baked: bool,
     pub ledger_runs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,7 @@ impl DriverModelInfo {
             source: source.to_string(),
             model_family: None,
             tier_note,
+            context_length: None,
             effort_baked,
             ledger_runs: 0,
             ledger_ok_rate: None,
@@ -174,6 +177,10 @@ pub struct DriverCatalogEntry {
     pub unattended_flag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_cooldown: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_context_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_warnings: Vec<String>,
     pub models: Vec<DriverModelInfo>,
 }
 
@@ -593,20 +600,151 @@ async fn probe_cli_catalog(
         supports_effort,
         unattended_flag,
         default_cooldown,
+        detected_context_length: None,
+        probe_warnings: Vec::new(),
         models,
     }
 }
 
-async fn probe_openai_compat_catalog(
+const RECOMMENDED_MIN_CONTEXT_TOKENS: u64 = 32_768;
+
+fn extract_model_context_length(item: &serde_json::Value) -> Option<u64> {
+    item.get("max_model_len")
+        .or_else(|| item.get("context_length"))
+        .or_else(|| item.get("max_context_length"))
+        .or_else(|| item.get("meta").and_then(|m| m.get("n_ctx_train")))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+}
+
+fn origin_base_url(base_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(base_url).ok()?;
+    let host = parsed.host_str()?;
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{host}{port_suffix}", parsed.scheme()))
+}
+
+async fn probe_llama_server_props(
+    client: &reqwest::Client,
+    origin: &str,
+    bearer: Option<&str>,
+) -> Option<u64> {
+    let url = format!("{origin}/props");
+    let mut req = client.get(&url);
+    if let Some(k) = bearer {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = super::read_bounded_http_body(resp, 512 * 1024, &url, None)
+        .await
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("default_generation_settings")
+        .and_then(|d| d.get("n_ctx"))
+        .or_else(|| v.get("n_ctx"))
+        .and_then(|x| x.as_u64())
+        .filter(|&n| n > 0)
+}
+
+async fn probe_ollama_context(client: &reqwest::Client, origin: &str, model: &str) -> Option<u64> {
+    let ps_url = format!("{origin}/api/ps");
+    if let Ok(resp) = client.get(&ps_url).send().await
+        && resp.status().is_success()
+        && let Ok(bytes) = super::read_bounded_http_body(resp, 512 * 1024, &ps_url, None).await
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(arr) = v.get("models").and_then(|m| m.as_array())
+    {
+        for entry in arr {
+            let name = entry
+                .get("name")
+                .or_else(|| entry.get("model"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if (name == model || name.starts_with(&format!("{model}:")))
+                && let Some(ctx) = entry
+                    .get("context_length")
+                    .and_then(|x| x.as_u64())
+                    .filter(|&n| n > 0)
+            {
+                return Some(ctx);
+            }
+        }
+    }
+    let show_url = format!("{origin}/api/show");
+    let resp = client
+        .post(&show_url)
+        .json(&serde_json::json!({ "name": model }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = super::read_bounded_http_body(resp, 1024 * 1024, &show_url, None)
+        .await
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(params) = v.get("parameters").and_then(|p| p.as_str()) {
+        for line in params.lines() {
+            let mut toks = line.split_whitespace();
+            if toks.next() == Some("num_ctx")
+                && let Some(n) = toks.next().and_then(|s| s.parse::<u64>().ok())
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+    }
+    v.get("model_info")
+        .and_then(|m| m.as_object())
+        .and_then(|obj| {
+            obj.iter()
+                .find(|(k, _)| k.ends_with(".context_length"))
+                .and_then(|(_, val)| val.as_u64())
+        })
+        .filter(|&n| n > 0)
+}
+
+struct OpenAiCompatProbeInput {
     name: String,
+    metered: bool,
     base_url: String,
     model: String,
     api_key_env: Option<String>,
+    max_tokens: Option<u32>,
+    billing_exempt: bool,
     runnable: bool,
+    allow_api_billing: bool,
+    unattended_flag: Option<String>,
     default_cooldown: Option<String>,
-) -> DriverCatalogEntry {
+}
+
+async fn probe_openai_compat_catalog(input: OpenAiCompatProbeInput) -> DriverCatalogEntry {
+    let OpenAiCompatProbeInput {
+        name,
+        metered,
+        base_url,
+        model,
+        api_key_env,
+        max_tokens,
+        billing_exempt,
+        runnable,
+        allow_api_billing,
+        unattended_flag,
+        default_cooldown,
+    } = input;
     let is_local = crate::drivers::is_loopback_http_url(&base_url);
     let display_base_url = crate::drivers::redact_url_for_display(&base_url);
+    let bearer_key = api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .filter(|v| !v.trim().is_empty());
+
     let auth_status = match api_key_env.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(k) if runnable => format!("API key set (`{k}`)"),
         Some(k) => format!("Missing env `{k}`"),
@@ -624,13 +762,28 @@ async fn probe_openai_compat_catalog(
         }),
         false,
     )];
-    if is_local
-        && runnable
-        && let Ok(client) = http_driver_client(LOCAL_MODELS_PROBE_TIMEOUT, true)
+
+    let mut detected_context_length: Option<u64> = None;
+    let mut live_ids: Vec<String> = Vec::new();
+    let mut probe_warnings: Vec<String> = Vec::new();
+
+    if let Some(mt) = max_tokens
+        && mt <= 4096
     {
+        probe_warnings.push(format!(
+            "configured max_tokens ({mt}) is <= 4096 and may truncate reasoning models"
+        ));
+    }
+
+    let can_http_probe = runnable && (is_local || billing_exempt || allow_api_billing);
+    if can_http_probe && let Ok(client) = http_driver_client(LOCAL_MODELS_PROBE_TIMEOUT, is_local) {
         let url = format!("{}/models", base_url.trim_end_matches('/'));
         let probe_fut = async {
-            let resp = client.get(&url).send().await.ok()?;
+            let mut req = client.get(&url);
+            if let Some(ref k) = bearer_key {
+                req = req.bearer_auth(k);
+            }
+            let resp = req.send().await.ok()?;
             if !resp.status().is_success() {
                 return None;
             }
@@ -643,31 +796,95 @@ async fn probe_openai_compat_catalog(
             && let Some(arr) = v.get("data").and_then(|d| d.as_array())
         {
             for item in arr {
-                if let Some(id) = item.get("id").and_then(|s| s.as_str())
-                    && !models.iter().any(|m| m.id == id)
+                let Some(id) = item.get("id").and_then(|s| s.as_str()) else {
+                    continue;
+                };
+                live_ids.push(id.to_string());
+                let ctx = extract_model_context_length(item);
+                if id == model
+                    && let Some(c) = ctx
                 {
-                    models.push(DriverModelInfo::new(
+                    detected_context_length = Some(c);
+                    if let Some(first) = models.first_mut() {
+                        first.context_length = Some(c);
+                    }
+                }
+                if !models.iter().any(|m| m.id == id) {
+                    let mut info = DriverModelInfo::new(
                         id,
                         id,
                         "live",
-                        Some("Loaded on local server".into()),
+                        Some(if is_local {
+                            "Loaded on local server".into()
+                        } else {
+                            "Listed by endpoint /v1/models".into()
+                        }),
                         false,
-                    ));
+                    );
+                    info.context_length = ctx;
+                    models.push(info);
+                }
+            }
+        }
+
+        if (is_local || billing_exempt)
+            && detected_context_length.is_none()
+            && let Some(origin) = origin_base_url(&base_url)
+        {
+            let extra_ctx = tokio::time::timeout(LOCAL_MODELS_PROBE_TIMEOUT, async {
+                if let Some(c) =
+                    probe_llama_server_props(&client, &origin, bearer_key.as_deref()).await
+                {
+                    return Some(c);
+                }
+                probe_ollama_context(&client, &origin, &model).await
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(c) = extra_ctx {
+                detected_context_length = Some(c);
+                if let Some(first) = models.first_mut() {
+                    first.context_length = Some(c);
                 }
             }
         }
     }
-    let has_api_key_env = api_key_env
+
+    if let Some(ctx) = detected_context_length
+        && ctx < RECOMMENDED_MIN_CONTEXT_TOKENS
+    {
+        probe_warnings.push(format!(
+            "detected context length ({ctx}) is below the {RECOMMENDED_MIN_CONTEXT_TOKENS} token floor recommended for reasoning audits"
+        ));
+    }
+    if (is_local || billing_exempt)
+        && !live_ids.is_empty()
+        && !live_ids.iter().any(|id| id == &model)
+    {
+        probe_warnings.push(format!(
+            "configured default model `{model}` not found in endpoint `/v1/models` ({} model(s) loaded)",
+            live_ids.len()
+        ));
+    }
+
+    let billing_note = if billing_exempt {
+        Some("Self-hosted endpoint (`billing_exempt = true`, allowed in Quota-only mode)".into())
+    } else if !metered {
+        Some("Local keyless endpoint (no API billing)".into())
+    } else if api_key_env
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let billing_note = if has_api_key_env {
-        Some("Metered API endpoint".into())
-    } else if super::is_safe_loopback_billing_url(&base_url) {
-        Some("Local endpoint (no API billing)".into())
+        .is_some_and(|s| !s.is_empty())
+    {
+        Some("Metered API endpoint (blocked in Quota-only mode)".into())
     } else {
         Some("Remote endpoint (blocked in Quota-only mode)".into())
     };
+    let base_low = base_url.to_ascii_lowercase();
+    let supports_effort = base_low.contains("api.openai.com")
+        || base_low.contains("openrouter.ai")
+        || super::openai_compat::is_gpt_oss_model(&model);
     DriverCatalogEntry {
         name,
         kind: "openai_compat".into(),
@@ -678,9 +895,11 @@ async fn probe_openai_compat_catalog(
         auth_status,
         billing_note,
         default_model: Some(model),
-        supports_effort: base_url.contains("api.openai.com"),
-        unattended_flag: None,
+        supports_effort,
+        unattended_flag,
         default_cooldown,
+        detected_context_length,
+        probe_warnings,
         models,
     }
 }
@@ -690,6 +909,7 @@ fn probe_anthropic_catalog(
     model: String,
     api_key_env: String,
     runnable: bool,
+    unattended_flag: Option<String>,
     default_cooldown: Option<String>,
 ) -> DriverCatalogEntry {
     let auth_status = if runnable {
@@ -734,8 +954,10 @@ fn probe_anthropic_catalog(
         billing_note: Some("Metered Anthropic API".into()),
         default_model: Some(model),
         supports_effort: true,
-        unattended_flag: None,
+        unattended_flag,
         default_cooldown,
+        detected_context_length: None,
+        probe_warnings: Vec::new(),
         models,
     }
 }
@@ -797,6 +1019,7 @@ fn enrich_catalog_entry(
                     cache_write_tokens: total_usage.cache_write_tokens / usage_runs as u64,
                     cache_read_tokens: total_usage.cache_read_tokens / usage_runs as u64,
                     output_tokens: total_usage.output_tokens / usage_runs as u64,
+                    reasoning_tokens: total_usage.reasoning_tokens / usage_runs as u64,
                 };
                 m.ledger_avg_tokens = Some(format_usage_compact(&u));
             }
@@ -824,6 +1047,7 @@ pub async fn probe_driver_catalog_optional_ws(
         let ws_root_c = ws_root_owned.clone();
         handles.push(tokio::spawn(async move {
             let runnable = is_driver_runnable(&cfg);
+            let metered = super::is_metered_http_driver(&cfg);
             let default_cooldown = cooldowns_c
                 .get(&(name.clone(), "*".into()))
                 .or_else(|| cooldowns_c.get(&(name.clone(), String::new())))
@@ -850,21 +1074,35 @@ pub async fn probe_driver_catalog_optional_ws(
                     base_url,
                     model,
                     api_key_env,
+                    max_tokens,
+                    billing_exempt,
                     ..
                 } => {
-                    probe_openai_compat_catalog(
+                    probe_openai_compat_catalog(OpenAiCompatProbeInput {
                         name,
+                        metered,
                         base_url,
                         model,
                         api_key_env,
+                        max_tokens,
+                        billing_exempt,
                         runnable,
+                        allow_api_billing,
+                        unattended_flag,
                         default_cooldown,
-                    )
+                    })
                     .await
                 }
                 DriverConfig::Anthropic {
                     model, api_key_env, ..
-                } => probe_anthropic_catalog(name, model, api_key_env, runnable, default_cooldown),
+                } => probe_anthropic_catalog(
+                    name,
+                    model,
+                    api_key_env,
+                    runnable,
+                    unattended_flag,
+                    default_cooldown,
+                ),
             }
         }));
     }

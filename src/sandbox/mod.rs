@@ -182,19 +182,26 @@ fn resolve_effective_surface_policy(
     cfg: &ResolvedSandboxConfig,
     override_mode: SandboxOverride,
 ) -> SandboxSurfacePolicy {
-    if matches!(surface, SandboxSurface::RefereeEval) {
-        return SandboxSurfacePolicy::Strict;
-    }
-    let eff = match override_mode {
-        SandboxOverride::Default => cfg.surface_policy(surface),
-        SandboxOverride::Strict => SandboxSurfacePolicy::Strict,
-        SandboxOverride::AllowNetwork => SandboxSurfacePolicy::Network,
-        SandboxOverride::NoSandbox => SandboxSurfacePolicy::Off,
-    };
-    if matches!(surface, SandboxSurface::PdfParsers) && eff == SandboxSurfacePolicy::Network {
-        SandboxSurfacePolicy::Strict
-    } else {
-        eff
+    match surface {
+        SandboxSurface::RefereeEval | SandboxSurface::WorkerCheck => SandboxSurfacePolicy::Strict,
+        SandboxSurface::PdfParsers => match override_mode {
+            SandboxOverride::NoSandbox => SandboxSurfacePolicy::Off,
+            SandboxOverride::Default => match cfg.surface_policy(surface) {
+                SandboxSurfacePolicy::Off => SandboxSurfacePolicy::Off,
+                SandboxSurfacePolicy::Strict | SandboxSurfacePolicy::Network => {
+                    SandboxSurfacePolicy::Strict
+                }
+            },
+            SandboxOverride::Strict | SandboxOverride::AllowNetwork => SandboxSurfacePolicy::Strict,
+        },
+        SandboxSurface::LabScripts | SandboxSurface::PdfCompilers | SandboxSurface::Checks => {
+            match override_mode {
+                SandboxOverride::Default => cfg.surface_policy(surface),
+                SandboxOverride::Strict => SandboxSurfacePolicy::Strict,
+                SandboxOverride::AllowNetwork => SandboxSurfacePolicy::Network,
+                SandboxOverride::NoSandbox => SandboxSurfacePolicy::Off,
+            }
+        }
     }
 }
 
@@ -236,7 +243,14 @@ fn resolve_sandbox_invocation(
     let mut notices = Vec::new();
     let surf_policy = resolve_effective_surface_policy(spec.surface, cfg, override_mode);
 
-    if spec.surface != SandboxSurface::RefereeEval {
+    let always_strict_surface = match spec.surface {
+        SandboxSurface::RefereeEval | SandboxSurface::WorkerCheck => true,
+        SandboxSurface::LabScripts
+        | SandboxSurface::PdfParsers
+        | SandboxSurface::PdfCompilers
+        | SandboxSurface::Checks => false,
+    };
+    if !always_strict_surface {
         if override_mode == SandboxOverride::NoSandbox {
             notices.push("Sandbox bypassed via --sandbox off for this run.".to_string());
             return Ok(build_unsandboxed_invocation(spec, bin, args, notices));
@@ -248,7 +262,7 @@ fn resolve_sandbox_invocation(
 
     // Known environment wrappers (`nix develop`, `direnv`, `uv run`, `conda run`) fail inside
     // an isolated sandbox; bypass cleanly with a plain-English notice unless `Block all` or
-    // `--sandbox strict` is explicitly requested.
+    // `--sandbox strict` is explicitly requested (never bypassed for `WorkerCheck` or `RefereeEval`).
     if matches!(
         spec.surface,
         SandboxSurface::Checks | SandboxSurface::PdfCompilers
@@ -264,7 +278,7 @@ fn resolve_sandbox_invocation(
         return Ok(build_unsandboxed_invocation(spec, bin, args, notices));
     }
 
-    let backend_choice = if spec.surface == SandboxSurface::RefereeEval {
+    let backend_choice = if always_strict_surface {
         SandboxBackendChoice::Auto
     } else {
         cfg.backend
@@ -1211,5 +1225,43 @@ mod tests {
                 Some(lake_cache.to_str().unwrap())
             );
         }
+    }
+
+    #[test]
+    fn worker_check_surface_always_fails_closed() {
+        let cfg_off = ResolvedSandboxConfig::resolve(
+            Some(&SandboxConfigFile {
+                backend: Some(SandboxBackendChoice::Off),
+                on_unavailable: Some(SandboxUnavailablePolicy::WarnAndRun),
+                checks: Some(SandboxSurfacePolicy::Off),
+                ..SandboxConfigFile::default()
+            }),
+            Some(true),
+            None,
+            None,
+        );
+        assert_eq!(
+            cfg_off.surface_policy(SandboxSurface::WorkerCheck),
+            SandboxSurfacePolicy::Strict
+        );
+        assert!(cfg_off.should_fail_closed_when_unavailable(SandboxSurface::WorkerCheck));
+        assert_eq!(
+            resolve_effective_surface_policy(
+                SandboxSurface::WorkerCheck,
+                &cfg_off,
+                SandboxOverride::NoSandbox,
+            ),
+            SandboxSurfacePolicy::Strict
+        );
+        assert_eq!(
+            resolve_effective_surface_policy(
+                SandboxSurface::WorkerCheck,
+                &cfg_off,
+                SandboxOverride::AllowNetwork,
+            ),
+            SandboxSurfacePolicy::Strict
+        );
+        assert!(!SandboxSurface::WorkerCheck.allows_extra_paths());
+        assert!(!SandboxSurface::WorkerCheck.allows_extra_rw_paths());
     }
 }

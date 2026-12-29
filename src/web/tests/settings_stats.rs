@@ -225,11 +225,16 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
             wall_ms: 14_200,
             raw_outcome: "PASS".into(),
             policy_flags: vec!["no-cache".into()],
+            cook_run_id: None,
+            step: None,
+            stop_reason: None,
+            estimated_cost_usd: None,
             requests: vec![crate::drivers::TokenUsage {
                 input_tokens: 18_400,
                 cache_write_tokens: 0,
                 cache_read_tokens: 0,
                 output_tokens: 920,
+                reasoning_tokens: 0,
             }],
         },
     )
@@ -253,11 +258,16 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
             wall_ms: 22_000,
             raw_outcome: "GAP".into(),
             policy_flags: vec![],
+            cook_run_id: None,
+            step: None,
+            stop_reason: None,
+            estimated_cost_usd: None,
             requests: vec![crate::drivers::TokenUsage {
                 input_tokens: 4_500,
                 cache_write_tokens: 0,
                 cache_read_tokens: 12_000,
                 output_tokens: 1_350,
+                reasoning_tokens: 0,
             }],
         },
     )
@@ -285,11 +295,16 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
             wall_ms: 31_000,
             raw_outcome: "ok".into(),
             policy_flags: vec![],
+            cook_run_id: None,
+            step: None,
+            stop_reason: None,
+            estimated_cost_usd: None,
             requests: vec![crate::drivers::TokenUsage {
                 input_tokens: 2_100,
                 cache_write_tokens: 6_400,
                 cache_read_tokens: 42_000,
                 output_tokens: 2_400,
+                reasoning_tokens: 0,
             }],
         },
     )
@@ -426,6 +441,79 @@ async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_
     let html = app.get_ok("/settings?t=t1&section=local&scope=repo").await;
     assert!(html.contains("(deepseek)"));
     assert!(html.contains(r#"name="model_family""#));
+
+    // OpenAiCompat update preserves advanced fields on same base_url and clears billing_exempt when base_url changes.
+    crate::test_support::write_repo_drivers(
+        root,
+        r#"[drivers.lan-gpu]
+kind = "openai_compat"
+base_url = "http://10.0.0.5:8000/v1"
+model = "qwen3-30b"
+api_key_env = "LAN_KEY"
+max_tokens = 32768
+billing_exempt = true
+stream = true
+read_timeout_secs = 900
+temperature = 0.1
+seed = 7
+reasoning_effort_mode = "openrouter"
+max_tokens_param = "max_completion_tokens"
+
+[drivers.lan-gpu.extra_body]
+top_p = 0.95
+"#,
+    );
+
+    // Same base_url: model update preserves billing_exempt and advanced fields.
+    let same_url_body = format!(
+        "csrf={}&thread=t1&scope=repo&op=upsert&name=lan-gpu&kind=openai_compat&base_url=http%3A%2F%2F10.0.0.5%3A8000%2Fv1&model=qwen3-235b&api_key_env=LAN_KEY&model_family=qwen",
+        app.state.csrf_token
+    );
+    let r_same = app.post_form("/settings/driver", &same_url_body).await;
+    assert_eq!(r_same.status(), StatusCode::SEE_OTHER);
+    let after_same = crate::drivers::load_drivers(root).unwrap();
+    match &after_same.drivers["lan-gpu"] {
+        crate::drivers::DriverConfig::OpenAiCompat {
+            model,
+            max_tokens,
+            billing_exempt,
+            read_timeout_secs,
+            seed,
+            extra_body,
+            ..
+        } => {
+            assert_eq!(model, "qwen3-235b");
+            assert_eq!(*max_tokens, Some(32768));
+            assert!(*billing_exempt);
+            assert_eq!(*read_timeout_secs, Some(900));
+            assert_eq!(*seed, Some(7));
+            assert!(extra_body.as_ref().is_some_and(|m| m.contains_key("top_p")));
+        }
+        other => panic!("expected OpenAiCompat, got {other:?}"),
+    }
+
+    // Changed base_url: billing_exempt MUST clear to false.
+    let cloud_url_body = format!(
+        "csrf={}&thread=t1&scope=repo&op=upsert&name=lan-gpu&kind=openai_compat&base_url=https%3A%2F%2Fapi.openai.com%2Fv1&model=gpt-5&api_key_env=OPENAI_API_KEY",
+        app.state.csrf_token
+    );
+    let r_cloud = app.post_form("/settings/driver", &cloud_url_body).await;
+    assert_eq!(r_cloud.status(), StatusCode::SEE_OTHER);
+    let after_cloud = crate::drivers::load_drivers(root).unwrap();
+    match &after_cloud.drivers["lan-gpu"] {
+        crate::drivers::DriverConfig::OpenAiCompat {
+            base_url,
+            billing_exempt,
+            ..
+        } => {
+            assert_eq!(base_url, "https://api.openai.com/v1");
+            assert!(
+                !*billing_exempt,
+                "changing base_url must clear billing_exempt"
+            );
+        }
+        other => panic!("expected OpenAiCompat, got {other:?}"),
+    }
 }
 #[tokio::test]
 async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {

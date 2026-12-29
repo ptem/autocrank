@@ -251,11 +251,15 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     // 1. Direct CLI checks under AUTOCRANK_COOK_WORKER=1 never write `.evidence/`
     let ev_path = root.join(".evidence/main/c1.json");
     assert!(!ev_path.exists());
+    let root_str = root.to_string_lossy().into_owned();
 
     let rc = run_ac_with_env(
         root,
         &["run-check", "main", "c1"],
-        &[("AUTOCRANK_COOK_WORKER", "1")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "1"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(
         rc.status.success(),
@@ -288,7 +292,10 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             "--notes",
             "self",
         ],
-        &[("AUTOCRANK_COOK_WORKER", "1")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "1"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(rrec.status.success());
     assert!(
@@ -304,7 +311,10 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let rrun = run_ac_with_env(
         root,
         &["referee", "run", "main", "c1"],
-        &[("AUTOCRANK_COOK_WORKER", "1")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "1"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(rrun.status.success());
     assert!(
@@ -321,7 +331,10 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let rc_true = run_ac_with_env(
         root,
         &["run-check", "main", "c1"],
-        &[("AUTOCRANK_COOK_WORKER", "true")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "true"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(rc_true.status.success());
     assert!(String::from_utf8_lossy(&rc_true.stdout).contains("dry-run"));
@@ -342,7 +355,10 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             "--notes",
             "self",
         ],
-        &[("AUTOCRANK_COOK_WORKER", "true")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "true"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(rrec_true.status.success());
     assert!(String::from_utf8_lossy(&rrec_true.stdout).contains("skipped `referee record`"));
@@ -351,7 +367,10 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let rrun_true = run_ac_with_env(
         root,
         &["referee", "run", "main", "c1"],
-        &[("AUTOCRANK_COOK_WORKER", "true")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "true"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(rrun_true.status.success());
     assert!(String::from_utf8_lossy(&rrun_true.stdout).contains("skipped `referee run`"));
@@ -360,7 +379,10 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let sync_status_ok = run_ac_with_env(
         root,
         &["sync", "--status"],
-        &[("AUTOCRANK_COOK_WORKER", "true")],
+        &[
+            ("AUTOCRANK_COOK_WORKER", "true"),
+            ("AUTOCRANK_COOK_WORKTREE", &root_str),
+        ],
     );
     assert!(
         sync_status_ok.status.success(),
@@ -379,7 +401,14 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             &["serve", "--port", "0"][..],
             &["setup-harness"][..],
         ] {
-            let out = run_ac_with_env(root, blocked_args, &[("AUTOCRANK_COOK_WORKER", env_val)]);
+            let out = run_ac_with_env(
+                root,
+                blocked_args,
+                &[
+                    ("AUTOCRANK_COOK_WORKER", env_val),
+                    ("AUTOCRANK_COOK_WORKTREE", &root_str),
+                ],
+            );
             assert!(
                 !out.status.success(),
                 "expected {blocked_args:?} to fail under AUTOCRANK_COOK_WORKER={env_val}"
@@ -786,5 +815,317 @@ fn e2e_cook_diff_and_merge_lands_branch_and_deletes_ref() {
     assert!(
         !branch_gone.status.success(),
         "cook merge should delete the merged cook branch by default"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_telemetry_error_envelopes_manuscript_json_and_cook_json() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).unwrap();
+
+    let init = ac_raw_cmd(&root)
+        .args([
+            "init",
+            "--name",
+            "telemetry-e2e",
+            "--thread",
+            "main",
+            "--mode",
+            "informal",
+            "--no-nix",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Monotone Square\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ yields $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/main/cards/c2.md"),
+        "+++\ntitle = \"Monotone Cube\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^3 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying $n^2 \\ge 1$ by $n > 0$ yields $n^3 \\ge n$.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("threads/main/notes")).unwrap();
+    fs::write(
+        root.join("threads/main/notes/paper.tex"),
+        "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nSee Theorem~1 for the bound.\n\\end{document}\n",
+    )
+    .unwrap();
+
+    let dev_ok = root.join("mock-dev-ok.sh");
+    write_exec_script(
+        &dev_ok,
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\nChecked in cook worktree.\\n' >> threads/main/cards/c2.md\n",
+    );
+    let ref_ok = root.join("mock-ref-ok.sh");
+    write_exec_script(
+        &ref_ok,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Sound proof.\n```\nEOF\n",
+    );
+    let ref_rev = root.join("mock-seam-rev.sh");
+    write_exec_script(
+        &ref_rev,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-manuscript-verdict\nVERDICT: NEEDS_REVISION\nMUST_FIX:\n- [MANUSCRIPT:4] Theorem~1 is referenced before being stated.\nIGNORABLE:\n- none\nSUMMARY: Forward reference requires restructuring.\n```\nEOF\n",
+    );
+    write_e2e_drivers(
+        &root,
+        &format!(
+            "[drivers.dev-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-seam-rev]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            dev_ok.display(),
+            ref_ok.display(),
+            ref_rev.display()
+        ),
+    );
+    run_git(&root, &["config", "user.name", "autocrank-test"]);
+    run_git(&root, &["config", "user.email", "test@autocrank.local"]);
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "-m", "initial workspace"]);
+
+    let shim_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-shims");
+    let shim_path = format!(
+        "{}:{}",
+        shim_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Successful `referee run --json` emits schema_version = 1 + full telemetry.
+    let ref_pass = ac_cmd(&root)
+        .args([
+            "referee",
+            "run",
+            "main",
+            "c1",
+            "--driver",
+            "claude-code",
+            "--no-eval",
+            "--json",
+        ])
+        .env("PATH", &shim_path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("AUTOCRANK_SHIM_SCENARIO")
+        .output()
+        .unwrap();
+    assert!(
+        ref_pass.status.success(),
+        "referee run --json failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ref_pass.stdout),
+        String::from_utf8_lossy(&ref_pass.stderr)
+    );
+    let pass_json: serde_json::Value = serde_json::from_slice(&ref_pass.stdout)
+        .expect("referee run --json stdout must be a single valid JSON document");
+    assert_eq!(pass_json["schema_version"], 1);
+    assert_eq!(pass_json["verdict"], "PASS");
+    assert_eq!(pass_json["telemetry"]["driver"], "claude-code");
+    assert!(
+        pass_json["telemetry"]["usage_totals"]["input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(pass_json["telemetry"]["retries"]["parse"], 0);
+    assert!(pass_json["telemetry"]["wall_ms"].is_u64());
+
+    // 2. Malformed referee output under `--json` emits a single JSON error envelope + non-zero exit.
+    let ref_err = ac_cmd(&root)
+        .args([
+            "referee",
+            "run",
+            "main",
+            "c1",
+            "--driver",
+            "claude-code",
+            "--no-eval",
+            "--json",
+        ])
+        .env("PATH", &shim_path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("AUTOCRANK_SHIM_SCENARIO", "malformed")
+        .output()
+        .unwrap();
+    assert!(
+        !ref_err.status.success(),
+        "malformed referee output must exit non-zero"
+    );
+    let err_json: serde_json::Value = serde_json::from_slice(&ref_err.stdout).unwrap_or_else(|e| {
+        panic!(
+            "referee parse failure under --json must emit a single valid JSON envelope ({e}):\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&ref_err.stdout),
+            String::from_utf8_lossy(&ref_err.stderr)
+        )
+    });
+    assert_eq!(err_json["schema_version"], 1);
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error_kind"], "parse_error");
+    assert!(
+        err_json["telemetry"]["retries"]["parse"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // 3. `manuscript verify --json` with non-PASS verdict exits non-zero and emits ONE JSON doc.
+    let ms_rev = run_ac(
+        &root,
+        &[
+            "manuscript",
+            "verify",
+            "main",
+            "notes/paper.tex",
+            "--driver",
+            "ref-seam-rev",
+            "--skip-prechecks",
+            "--json",
+        ],
+    );
+    assert!(
+        !ms_rev.status.success(),
+        "NEEDS_REVISION manuscript verify must exit non-zero"
+    );
+    let ms_json: serde_json::Value = serde_json::from_slice(&ms_rev.stdout).unwrap_or_else(|e| {
+        panic!(
+            "manuscript verify --json non-PASS must emit a single JSON doc ({e}):\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&ms_rev.stdout),
+            String::from_utf8_lossy(&ms_rev.stderr)
+        )
+    });
+    assert_eq!(ms_json["schema_version"], 1);
+    assert_eq!(ms_json["verdict"], "NEEDS_REVISION");
+    assert_eq!(ms_json["telemetry"]["driver"], "ref-seam-rev");
+
+    // 4. `cook --json` and `cook diff --json` emit strictly one JSON doc on stdout; logs on stderr.
+    run_git(&root, &["add", "-A"]);
+    run_git(
+        &root,
+        &["commit", "-m", "record audit receipts before cook"],
+    );
+    let cook_out = run_ac(
+        &root,
+        &[
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c2",
+            "--max-steps",
+            "1",
+            "--dev-driver",
+            "dev-ok",
+            "--referee-driver",
+            "ref-ok",
+            "--json",
+        ],
+    );
+    assert!(
+        cook_out.status.success(),
+        "cook --json failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cook_out.stdout),
+        String::from_utf8_lossy(&cook_out.stderr)
+    );
+    let cook_json: serde_json::Value = serde_json::from_slice(&cook_out.stdout).unwrap_or_else(
+        |e| {
+            panic!(
+                "cook --json stdout must be strictly one JSON document ({e}):\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&cook_out.stdout),
+                String::from_utf8_lossy(&cook_out.stderr)
+            )
+        },
+    );
+    assert_eq!(cook_json["schema_version"], 1);
+    assert_eq!(cook_json["ok"], true);
+    assert_eq!(cook_json["outcome"]["final_phase"], "passed");
+    assert!(
+        String::from_utf8_lossy(&cook_out.stderr).contains("[cook]"),
+        "expected [cook] progress logs routed to stderr under --json"
+    );
+    let branch = cook_json["outcome"]["branch"].as_str().unwrap();
+    assert!(
+        !cook_json["outcome"]["base_sha"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert!(
+        !cook_json["outcome"]["head_sha"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    let diff_out = run_ac(&root, &["cook", "diff", branch, "--json"]);
+    assert!(
+        diff_out.status.success(),
+        "cook diff --json failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&diff_out.stdout),
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout)
+        .expect("cook diff --json stdout must be a single valid JSON document");
+    assert_eq!(diff_json["schema_version"], 1);
+    assert_eq!(diff_json["inspection"]["info"]["branch"], branch);
+    assert!(
+        diff_json["inspection"]["card_summaries"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    // 5. Pre-execution failures under `--json` emit a single `schema_version = 1, ok = false` envelope.
+    let bad_ref = run_ac(
+        &root,
+        &[
+            "referee",
+            "run",
+            "main",
+            "c2",
+            "--driver",
+            "nonexistent-driver",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_ref.status.code(), Some(1));
+    let bad_ref_json: serde_json::Value = serde_json::from_slice(&bad_ref.stdout)
+        .expect("unknown referee driver under --json must emit valid JSON error envelope");
+    assert_eq!(bad_ref_json["schema_version"], 1);
+    assert_eq!(bad_ref_json["ok"], false);
+    assert_eq!(bad_ref_json["error_kind"], "config_error");
+    assert!(
+        bad_ref_json["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("nonexistent-driver")),
+        "unexpected error: {bad_ref_json}"
+    );
+
+    let bad_budget = run_ac(
+        &root,
+        &[
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c2",
+            "--dev-driver",
+            "dev-ok",
+            "--referee-driver",
+            "ref-ok",
+            "--max-tokens",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_budget.status.code(), Some(1));
+    let bad_budget_json: serde_json::Value = serde_json::from_slice(&bad_budget.stdout)
+        .expect("--max-tokens 0 under --json must emit valid JSON error envelope");
+    assert_eq!(bad_budget_json["schema_version"], 1);
+    assert_eq!(bad_budget_json["ok"], false);
+    assert_eq!(bad_budget_json["error_kind"], "config_error");
+    assert!(
+        bad_budget_json["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("--max-tokens"))
     );
 }

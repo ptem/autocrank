@@ -285,6 +285,9 @@ enum Commands {
         /// Probe configured CLI/API drivers for live auth, reachability, and model catalog (zero generation tokens)
         #[arg(long)]
         probe: bool,
+        /// Emit structured JSON output to stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Summarize local driver invocations and token usage recorded in `.ledger/runs/`
     Stats {
@@ -319,55 +322,7 @@ enum Commands {
     },
     /// Run a bounded unattended cook loop on an isolated git worktree, or diff/merge a cook branch
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-    Cook {
-        #[command(subcommand)]
-        action: Option<CookAction>,
-        #[arg(long, required_unless_present = "for_card")]
-        thread: Option<String>,
-        #[arg(long, conflicts_with = "for_card")]
-        claim: Option<String>,
-        /// Restrict cooking to `<card>` or `<thread>/<card>` and its prerequisites (cross-thread bottom-up)
-        #[arg(long = "for", value_name = "CARD", conflicts_with = "claim")]
-        for_card: Option<String>,
-        #[arg(long, default_value_t = 4)]
-        max_steps: usize,
-        #[arg(long, default_value_t = 1200)]
-        step_timeout_secs: u64,
-        /// Driver for falsify/develop steps (defaults to project.toml default_dev_driver)
-        #[arg(long)]
-        dev_driver: Option<String>,
-        /// Driver for fresh-context referee steps (defaults to project.toml default_referee_driver)
-        #[arg(long)]
-        referee_driver: Option<String>,
-        /// Optional model override for dev/fixer steps
-        #[arg(long)]
-        dev_model: Option<String>,
-        /// Optional model override for referee steps
-        #[arg(long)]
-        referee_model: Option<String>,
-        /// Reasoning effort for dev/fixer steps: low | medium | high | max
-        #[arg(long)]
-        dev_effort: Option<String>,
-        /// Reasoning effort for referee steps: low | medium | high | max
-        #[arg(long)]
-        referee_effort: Option<String>,
-        /// Optional independent second-opinion referee driver run automatically when primary
-        /// returns PASS on a card with prior GAP/FAIL attempts
-        #[arg(long)]
-        second_opinion_driver: Option<String>,
-        /// Optional model override for second-opinion referee steps
-        #[arg(long, requires = "second_opinion_driver")]
-        second_opinion_model: Option<String>,
-        /// Reasoning effort for second-opinion referee steps: low | medium | high | max
-        #[arg(long, requires = "second_opinion_driver")]
-        second_opinion_effort: Option<String>,
-        /// Grant one-time workspace consent for unattended worker tool permissions (saved in machine-local repo settings)
-        #[arg(long)]
-        allow_unattended: bool,
-        /// Permit metered HTTP API drivers or BYOK CLI billing for this run (overrides Quota-only runner billing policy)
-        #[arg(long)]
-        allow_api_billing: bool,
-    },
+    Cook(Box<cli::cook::CookCliArgs>),
     /// Manage repo-wide reference library, arXiv TeX/PDF fetches, excerpts, and search
     Source {
         #[command(subcommand)]
@@ -631,7 +586,7 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             "setup-harness",
             "workers must not modify harness hooks or configs",
         ),
-        Commands::Cook { action, .. } => match action {
+        Commands::Cook(args) => match args.action {
             Some(CookAction::Diff { .. }) => Ok(()),
             Some(CookAction::Merge { .. }) => {
                 refuse("cook merge", "workers must not merge cook branches")
@@ -940,6 +895,22 @@ fn enforce_cook_worker_root_confinement(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    match run_main().await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(qe) = err.downcast_ref::<cli::telemetry::CliQuietExit>() {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "centralized CLI exit-code dispatch after emitting structured JSON output"
+                )]
+                std::process::exit(qe.code);
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn run_main() -> Result<()> {
     let cli = Cli::parse();
     if is_cook_worker_env() {
         let cwd = std::env::current_dir()?;
@@ -1082,50 +1053,12 @@ async fn main() -> Result<()> {
         }
         Commands::Convention { action } => cli::cards::run_convention_command(cli.root, action)?,
         Commands::Card { action } => cli::cards::run_card_command(cli.root, action)?,
-        Commands::Doctor { probe } => cli::doctor::run_doctor_command(cli.root, probe).await?,
+        Commands::Doctor { probe, json } => {
+            cli::doctor::run_doctor_command(cli.root, probe, json).await?
+        }
         Commands::Digest { thread } => cli::ops::run_digest_command(cli.root, thread)?,
-        Commands::Cook {
-            action,
-            thread,
-            claim,
-            for_card,
-            max_steps,
-            step_timeout_secs,
-            dev_driver,
-            referee_driver,
-            dev_model,
-            referee_model,
-            dev_effort,
-            referee_effort,
-            second_opinion_driver,
-            second_opinion_model,
-            second_opinion_effort,
-            allow_unattended,
-            allow_api_billing,
-        } => {
-            cli::cook::run_cook_command(
-                cli.root,
-                cli::cook::CookCliArgs {
-                    action,
-                    thread,
-                    claim,
-                    for_card,
-                    max_steps,
-                    step_timeout_secs,
-                    dev_driver,
-                    referee_driver,
-                    dev_model,
-                    referee_model,
-                    dev_effort,
-                    referee_effort,
-                    second_opinion_driver,
-                    second_opinion_model,
-                    second_opinion_effort,
-                    allow_unattended,
-                    allow_api_billing,
-                },
-            )
-            .await?;
+        Commands::Cook(args) => {
+            cli::cook::run_cook_command(cli.root, *args).await?;
         }
         Commands::Source { action } => cli::source::run_source_command(cli.root, action).await?,
         Commands::Spool { action } => cli::spool::run_spool_command(cli.root, action).await?,
@@ -1412,7 +1345,13 @@ mod doctor_tests {
 
         // 2. `doctor --probe` and `check --strict-math`
         let cli = Cli::try_parse_from(["autocrank", "doctor", "--probe"]).unwrap();
-        assert!(matches!(cli.command, Commands::Doctor { probe: true }));
+        assert!(matches!(
+            cli.command,
+            Commands::Doctor {
+                probe: true,
+                json: false
+            }
+        ));
         let cli = Cli::try_parse_from(["autocrank", "check", "--strict-math"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -1426,21 +1365,15 @@ mod doctor_tests {
         let cli = Cli::try_parse_from(["autocrank", "cook", "--thread", "main"]).unwrap();
         assert!(matches!(
             cli.command,
-            Commands::Cook {
-                action: None,
-                thread: Some(_),
-                ..
-            }
+            Commands::Cook(ref args) if args.action.is_none() && args.thread.is_some()
         ));
         let cli =
             Cli::try_parse_from(["autocrank", "cook", "diff", "cook/main/20261211", "--stat"])
                 .unwrap();
         assert!(matches!(
             cli.command,
-            Commands::Cook {
-                action: Some(CookAction::Diff { stat: true, .. }),
-                ..
-            }
+            Commands::Cook(ref args)
+                if matches!(args.action, Some(CookAction::Diff { stat: true, .. }))
         ));
         let cli = Cli::try_parse_from([
             "autocrank",
@@ -1453,14 +1386,15 @@ mod doctor_tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Commands::Cook {
-                action: Some(CookAction::Merge {
-                    accept_drift: true,
-                    keep_branch: true,
-                    ..
-                }),
-                ..
-            }
+            Commands::Cook(ref args)
+                if matches!(
+                    args.action,
+                    Some(CookAction::Merge {
+                        accept_drift: true,
+                        keep_branch: true,
+                        ..
+                    })
+                )
         ));
         assert!(
             Cli::try_parse_from(["autocrank", "cook"]).is_err(),
@@ -1473,12 +1407,8 @@ mod doctor_tests {
         let cli = Cli::try_parse_from(["autocrank", "cook", "--for", "t2/thm"]).unwrap();
         assert!(matches!(
             cli.command,
-            Commands::Cook {
-                action: None,
-                thread: None,
-                for_card: Some(_),
-                ..
-            }
+            Commands::Cook(ref args)
+                if args.action.is_none() && args.thread.is_none() && args.for_card.is_some()
         ));
         assert!(
             Cli::try_parse_from([

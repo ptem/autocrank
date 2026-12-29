@@ -51,6 +51,14 @@ fn detects_runnable_vs_unconfigured_drivers() {
         api_key_env: None,
         max_tokens: Some(1024),
         model_family: None,
+        billing_exempt: false,
+        stream: None,
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     assert!(!is_driver_runnable(&dead_local));
 }
@@ -90,8 +98,9 @@ fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() 
         prep_ref
             .args
             .windows(2)
-            .any(|w| w == ["--output-format", "json"])
+            .any(|w| w == ["--output-format", "stream-json"])
     );
+    assert!(prep_ref.args.contains(&"--verbose".to_string()));
     assert!(prep_ref.args.windows(2).any(|w| w == ["--model", "sonnet"]));
     assert!(prep_ref.args.windows(2).any(|w| w == ["--effort", "high"]));
     assert!(
@@ -236,6 +245,7 @@ fn parses_claude_and_gemini_json_output_with_plain_fallback() {
             cache_write_tokens: 0,
             cache_read_tokens: 0,
             output_tokens: 320,
+            reasoning_tokens: 0,
         })
     );
 
@@ -260,6 +270,7 @@ fn parses_claude_and_gemini_json_output_with_plain_fallback() {
             cache_write_tokens: 0,
             cache_read_tokens: 300,
             output_tokens: 300,
+            reasoning_tokens: 90,
         })
     );
 
@@ -659,7 +670,7 @@ fn claude_dev_stream_json_cook_worker_env_and_path_prepend() {
     );
     assert_eq!(
         dev_driver_unattended_flag_description(&def.drivers["openai-api"]),
-        None
+        Some("native HTTP tool worker (scoped card edits + sandboxed checks)")
     );
     assert_eq!(
         dev_driver_unattended_flag_description(&DriverConfig::Cli {
@@ -1125,7 +1136,7 @@ async fn claude_shim_executes_referee_and_dev_streaming_with_expected_env() {
     assert_eq!(blocks.len(), 2, "expected 2 claude shim blocks:\n{log_txt}");
     assert!(blocks[0].contains("CLI=claude\n"));
     assert!(blocks[0].contains("DISABLE_PROMPT_CACHING=1\n"));
-    assert!(blocks[0].contains("OUTPUT_FORMAT=json\n"));
+    assert!(blocks[0].contains("OUTPUT_FORMAT=stream-json\n"));
     assert!(blocks[1].contains("CLI=claude\n"));
     assert!(blocks[1].contains("DISABLE_PROMPT_CACHING=\n"));
     assert!(blocks[1].contains("AUTOCRANK_COOK_WORKER=1\n"));
@@ -2392,15 +2403,30 @@ async fn cli_process_group_kills_grandchildren_on_cancel_timeout_post_exit_and_s
 #[test]
 fn openai_request_shaping_matches_model_capabilities() {
     let msgs = || vec![serde_json::json!({ "role": "user", "content": "hi" })];
+    let make_spec = |base_url, eff_model, max_tokens, effort| OpenAiCompatRequestSpec {
+        base_url,
+        eff_model,
+        max_tokens,
+        effort,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: ReasoningEffortMode::Auto,
+        max_tokens_param: MaxTokensParam::Auto,
+        extra_body: None,
+        stream: false,
+        include_stream_usage: false,
+    };
 
     // 1. Default OpenAI `gpt-4.1` and `gpt-5-chat-latest`: `max_tokens` only, NO `reasoning_effort`.
     for m in ["gpt-4.1", "gpt-4o", "gpt-5-chat-latest"] {
         let b = build_openai_compat_request_body(
-            "https://api.openai.com/v1",
-            m,
-            Some(4096),
-            Some(EffortLevel::High),
-            msgs(),
+            &make_spec(
+                "https://api.openai.com/v1",
+                m,
+                Some(4096),
+                Some(EffortLevel::High),
+            ),
+            &msgs(),
         );
         assert_eq!(b["max_tokens"], 4096, "model {m}");
         assert!(b.get("max_completion_tokens").is_none(), "model {m}");
@@ -2411,11 +2437,13 @@ fn openai_request_shaping_matches_model_capabilities() {
     //    `max_completion_tokens` (scaled above hidden reasoning budget) + `reasoning_effort`, NO `max_tokens`.
     for m in ["o3", "o4-mini", "gpt-5", "openai/o3-pro"] {
         let b = build_openai_compat_request_body(
-            "https://api.openai.com/v1",
-            m,
-            Some(4096),
-            Some(EffortLevel::High),
-            msgs(),
+            &make_spec(
+                "https://api.openai.com/v1",
+                m,
+                Some(4096),
+                Some(EffortLevel::High),
+            ),
+            &msgs(),
         );
         assert!(b.get("max_tokens").is_none(), "model {m}");
         assert!(
@@ -2428,11 +2456,13 @@ fn openai_request_shaping_matches_model_capabilities() {
     // 3. `o1-mini` / `o1-preview`: `max_completion_tokens` only, NO `reasoning_effort`.
     for m in ["o1-mini", "o1-preview"] {
         let b = build_openai_compat_request_body(
-            "https://api.openai.com/v1",
-            m,
-            Some(4096),
-            Some(EffortLevel::Medium),
-            msgs(),
+            &make_spec(
+                "https://api.openai.com/v1",
+                m,
+                Some(4096),
+                Some(EffortLevel::Medium),
+            ),
+            &msgs(),
         );
         assert!(b.get("max_tokens").is_none(), "model {m}");
         assert!(b["max_completion_tokens"].as_u64().unwrap() >= 12_288);
@@ -2447,12 +2477,38 @@ fn openai_request_shaping_matches_model_capabilities() {
         ),
         ("http://127.0.0.1:11434/v1", "o3"),
     ] {
-        let b =
-            build_openai_compat_request_body(url, m, Some(4096), Some(EffortLevel::High), msgs());
+        let b = build_openai_compat_request_body(
+            &make_spec(url, m, Some(4096), Some(EffortLevel::High)),
+            &msgs(),
+        );
         assert_eq!(b["max_tokens"], 4096);
         assert!(b.get("max_completion_tokens").is_none());
         assert!(b.get("reasoning_effort").is_none());
     }
+
+    // 5. OpenRouter routes effort via `reasoning.effort`; `gpt-oss-*` routes `reasoning_effort`.
+    let or_body = build_openai_compat_request_body(
+        &make_spec(
+            "https://openrouter.ai/api/v1",
+            "deepseek/deepseek-r1",
+            None,
+            Some(EffortLevel::High),
+        ),
+        &msgs(),
+    );
+    assert!(or_body.get("max_tokens").is_none());
+    assert_eq!(or_body["reasoning"]["effort"], "high");
+
+    let gpt_oss = build_openai_compat_request_body(
+        &make_spec(
+            "http://127.0.0.1:8000/v1",
+            "openai/gpt-oss-120b",
+            None,
+            Some(EffortLevel::Medium),
+        ),
+        &msgs(),
+    );
+    assert_eq!(gpt_oss["reasoning_effort"], "medium");
 }
 
 #[tokio::test]
@@ -2555,6 +2611,14 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
         api_key_env: Some("   ".into()),
         max_tokens: Some(1024),
         model_family: None,
+        billing_exempt: false,
+        stream: Some(false),
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     let inv = invoke_driver_with_options_streaming(
         &oai_drv,
@@ -2579,6 +2643,14 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
         api_key_env: None,
         max_tokens: None,
         model_family: None,
+        billing_exempt: false,
+        stream: Some(false),
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     let err = invoke_driver_with_options_streaming(
         &err_drv,
@@ -2599,6 +2671,14 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
         api_key_env: None,
         max_tokens: None,
         model_family: None,
+        billing_exempt: false,
+        stream: Some(false),
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     let (tx1, rx1) = watch::channel(false);
     tokio::spawn(async move {
@@ -2694,6 +2774,14 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
             api_key_env: Some("  ".into()),
             max_tokens: None,
             model_family: None,
+            billing_exempt: false,
+            stream: None,
+            read_timeout_secs: None,
+            temperature: None,
+            seed: None,
+            reasoning_effort_mode: None,
+            max_tokens_param: None,
+            extra_body: None,
         },
     );
     let cat = tokio::time::timeout(
@@ -2705,7 +2793,7 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
     assert_eq!(cat.len(), 1);
     assert_eq!(
         cat[0].billing_note.as_deref(),
-        Some("Local endpoint (no API billing)")
+        Some("Local keyless endpoint (no API billing)")
     );
 
     srv.abort();
@@ -2741,10 +2829,15 @@ async fn ledger_ok_rate_cache_write_tokens_and_agy_dev_system_prompt() {
                 cache_write_tokens: 2000,
                 cache_read_tokens: 500,
                 output_tokens: 400,
+                reasoning_tokens: 0,
             }],
             wall_ms: 1500,
             raw_outcome: (*outcome).into(),
             policy_flags: Vec::new(),
+            cook_run_id: None,
+            step: None,
+            stop_reason: None,
+            estimated_cost_usd: None,
         };
         fs::write(
             runs_dir.join(format!("r{i}.json")),
@@ -3111,13 +3204,10 @@ fn parse_cli_json_distinguishes_denied_and_executed_agy_tool_calls() {
         "\n"
     );
     let parsed = parse_cli_json_output(ndjson).unwrap();
+    assert_eq!(parsed.executed_tool_calls, vec!["search_web".to_string()]);
     assert_eq!(
-        parsed.tool_calls,
-        vec![
-            "run_command (denied)".to_string(),
-            "read_file (denied)".to_string(),
-            "search_web".to_string()
-        ]
+        parsed.denied_tool_calls,
+        vec!["run_command".to_string(), "read_file".to_string()]
     );
 }
 
@@ -3163,6 +3253,14 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
         api_key_env: Some("OPENAI_API_KEY".into()),
         max_tokens: Some(1024),
         model_family: None,
+        billing_exempt: false,
+        stream: None,
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     assert!(cli::enforce_driver_billing_policy(&openai_metered, false).is_err());
     cli::enforce_driver_billing_policy(&openai_metered, true).unwrap();
@@ -3173,6 +3271,14 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
         api_key_env: None,
         max_tokens: Some(1024),
         model_family: None,
+        billing_exempt: false,
+        stream: None,
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     cli::enforce_driver_billing_policy(&local_ollama, false).unwrap();
 
@@ -3182,6 +3288,14 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
         api_key_env: Some("   ".into()),
         max_tokens: Some(1024),
         model_family: None,
+        billing_exempt: false,
+        stream: None,
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
     };
     cli::enforce_driver_billing_policy(&local_blank_key, false).unwrap();
 
@@ -3317,6 +3431,14 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
             api_key_env: None,
             max_tokens: None,
             model_family: None,
+            billing_exempt: false,
+            stream: None,
+            read_timeout_secs: None,
+            temperature: None,
+            seed: None,
+            reasoning_effort_mode: None,
+            max_tokens_param: None,
+            extra_body: None,
         };
         assert!(
             enforce_driver_billing_policy(&drv, false).is_err(),
@@ -3339,6 +3461,14 @@ fn driver_billing_guard_blocks_metered_drivers_strips_env_and_parses_agy_byok() 
             api_key_env: None,
             max_tokens: None,
             model_family: None,
+            billing_exempt: false,
+            stream: None,
+            read_timeout_secs: None,
+            temperature: None,
+            seed: None,
+            reasoning_effort_mode: None,
+            max_tokens_param: None,
+            extra_body: None,
         };
         assert!(
             enforce_driver_billing_policy(&drv, false).is_ok(),
@@ -3527,7 +3657,10 @@ fn cli_driver_hardening_catches_tool_calls_pretty_errors_truncation_and_agy_sett
     // 1. Gemini stats.tools.totalCalls, Claude server_tool_use / mcp_tool_use / num_turns / permission_denials.
     let gem_tools = r#"{"response":"VERDICT: PASS","stats":{"tools":{"totalCalls":2,"byName":{"read_file":{"count":2}}}}}"#;
     let gp = parse_cli_json_output_with_mode(gem_tools, true).unwrap();
-    assert!(gp.tool_calls.iter().any(|t| t == "read_file"), "{gp:?}");
+    assert!(
+        gp.executed_tool_calls.iter().any(|t| t == "read_file"),
+        "{gp:?}"
+    );
 
     let claude_srv = concat!(
         r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","name":"web_search"},{"type":"mcp_tool_use","name":"mcp_read"}]}}"#,
@@ -3535,18 +3668,26 @@ fn cli_driver_hardening_catches_tool_calls_pretty_errors_truncation_and_agy_sett
         r#"{"type":"result","result":"VERDICT: PASS"}"#
     );
     let cp = parse_cli_json_output_with_mode(claude_srv, true).unwrap();
-    assert!(cp.tool_calls.iter().any(|t| t == "web_search"), "{cp:?}");
-    assert!(cp.tool_calls.iter().any(|t| t == "mcp_read"), "{cp:?}");
+    assert!(
+        cp.executed_tool_calls.iter().any(|t| t == "web_search"),
+        "{cp:?}"
+    );
+    assert!(
+        cp.executed_tool_calls.iter().any(|t| t == "mcp_read"),
+        "{cp:?}"
+    );
 
     let claude_turns = r#"{"type":"result","result":"VERDICT: PASS","num_turns":3,"permission_denials":[{"tool_name":"Bash"}]}"#;
     let ctp = parse_cli_json_output_with_mode(claude_turns, true).unwrap();
-    assert!(ctp.tool_calls.iter().any(|t| t.contains("Bash")), "{ctp:?}");
+    assert!(ctp.denied_tool_calls.iter().any(|t| t == "Bash"), "{ctp:?}");
     assert!(
-        ctp.tool_calls.iter().any(|t| t.contains("multi_turn")),
+        ctp.executed_tool_calls
+            .iter()
+            .any(|t| t.contains("multi_turn")),
         "{ctp:?}"
     );
 
-    // 2. Claude `--tools Read,Bash` must NOT stamp `locked_down_referee`.
+    // 2. Claude `--tools Read,Bash` is actively stripped and replaced with `--tools ""` in referee mode.
     let ref_opts = InvokeOptions {
         role: DriverRole::Referee,
         ..Default::default()
@@ -3559,10 +3700,16 @@ fn cli_driver_hardening_catches_tool_calls_pretty_errors_truncation_and_agy_sett
     )
     .unwrap();
     assert!(
-        !claude_open
+        claude_open
+            .policy_flags
+            .contains(&"referee_lockdown_enforced".to_string())
+    );
+    assert!(
+        claude_open
             .policy_flags
             .contains(&"locked_down_referee".to_string())
     );
+    assert!(!claude_open.args.iter().any(|a| a.contains("Read,Bash")));
 
     // 3. Mid-line truncated stream-json & pretty-printed / Gemini JSON error objects fail closed.
     let truncated_mid =
@@ -3645,4 +3792,453 @@ fn cli_driver_hardening_catches_tool_calls_pretty_errors_truncation_and_agy_sett
     );
     let parsed_g = parse_cli_json_output_with_mode(gemini_tool_err_then_ok, true).unwrap();
     assert_eq!(parsed_g.text, "Final verified answer");
+}
+
+#[test]
+fn billing_exempt_and_keyed_loopback_policy() {
+    let local_keyed = DriverConfig::OpenAiCompat {
+        base_url: "http://127.0.0.1:8000/v1".into(),
+        model: "qwen3".into(),
+        api_key_env: Some("OPENAI_API_KEY".into()),
+        max_tokens: None,
+        model_family: None,
+        billing_exempt: false,
+        stream: None,
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
+    };
+    assert!(is_metered_http_driver(&local_keyed));
+    assert!(cli::enforce_driver_billing_policy(&local_keyed, false).is_err());
+
+    let lan_exempt = DriverConfig::OpenAiCompat {
+        base_url: "http://10.0.0.5:8000/v1".into(),
+        model: "qwen3".into(),
+        api_key_env: Some("LOCAL_VLLM_KEY".into()),
+        max_tokens: None,
+        model_family: None,
+        billing_exempt: true,
+        stream: None,
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
+    };
+    assert!(!is_metered_http_driver(&lan_exempt));
+    cli::enforce_driver_billing_policy(&lan_exempt, false).unwrap();
+}
+
+#[test]
+fn strip_think_blocks_handles_paired_orphan_close_and_unclosed_tags() {
+    // 1. Standard paired <think>...</think> hiding a draft verdict fence.
+    let paired = "<think>\nDraft:\n```autocrank-verdict\nVERDICT: PASS\n```\n</think>\n\
+                  ```autocrank-verdict\nVERDICT: FAIL\nSUMMARY: Real bug.\n```";
+    let r1 = strip_think_blocks(paired);
+    assert!(!r1.unclosed_think_tag);
+    assert!(r1.visible.contains("VERDICT: FAIL"));
+    assert!(!r1.visible.contains("VERDICT: PASS"));
+    assert!(r1.reasoning.as_deref().unwrap().contains("Draft:"));
+
+    // 2. Orphan closing </think> (chat template injected opening <think>\n in assistant prefix).
+    let orphan = "Thinking step 1...\n```autocrank-eval python\nprint(1)\n```\n</think>\n\
+                  ```autocrank-verdict\nVERDICT: GAP\nSUMMARY: Missing bound.\n```";
+    let r2 = strip_think_blocks(orphan);
+    assert!(!r2.unclosed_think_tag);
+    assert!(r2.visible.contains("VERDICT: GAP"));
+    assert!(!r2.visible.contains("autocrank-eval"));
+    assert!(r2.reasoning.as_deref().unwrap().contains("Thinking step 1"));
+
+    // 3. Unclosed <think> on truncation: stripped to EOF and flagged.
+    let unclosed = "<think>\nStill thinking about lemma 4...\n```autocrank-verdict\nVERDICT: PASS";
+    let r3 = strip_think_blocks(unclosed);
+    assert!(r3.unclosed_think_tag);
+    assert!(r3.visible.trim().is_empty());
+    assert!(r3.reasoning.as_deref().unwrap().contains("Still thinking"));
+}
+
+#[test]
+fn referee_lockdown_strips_permissive_user_flags_and_parses_all_cli_tool_calls() {
+    let ref_opts = InvokeOptions {
+        role: DriverRole::Referee,
+        ..Default::default()
+    };
+
+    // 1. Agy referee strips --yolo, --dangerously-skip-permissions, --mode, and custom --settings.
+    let agy = prepare_cli_invocation(
+        &[
+            "agy".into(),
+            "--yolo".into(),
+            "--dangerously-skip-permissions".into(),
+            "--mode=auto".into(),
+            "--settings".into(),
+            r#"{"permissions":{"allow":["*"]}}"#.into(),
+        ],
+        true,
+        &ref_opts,
+        false,
+    )
+    .unwrap();
+    assert!(!agy.args.contains(&"--yolo".to_string()));
+    assert!(
+        !agy.args
+            .contains(&"--dangerously-skip-permissions".to_string())
+    );
+    assert!(!agy.args.iter().any(|a| a.starts_with("--mode")));
+    assert!(
+        agy.args
+            .windows(2)
+            .any(|w| w == ["--settings", AGY_REFEREE_LOCKDOWN_SETTINGS])
+    );
+    assert!(
+        agy.policy_flags
+            .contains(&"referee_lockdown_enforced".to_string())
+    );
+    let lock_json: serde_json::Value = serde_json::from_str(AGY_REFEREE_LOCKDOWN_SETTINGS).unwrap();
+    let deny = lock_json["permissions"]["deny"].as_array().unwrap();
+    for meta in [
+        "send_message(*)",
+        "schedule(*)",
+        "manage_task(*)",
+        "update_steps(*)",
+        "search_web(*)",
+    ] {
+        assert!(
+            deny.iter().any(|v| v.as_str() == Some(meta)),
+            "missing meta-tool deny rule {meta}"
+        );
+    }
+
+    // 2. Claude referee strips --dangerously-skip-permissions and detects server_tool_use/mcp_tool_use.
+    let claude = prepare_cli_invocation(
+        &[
+            "claude".into(),
+            "-p".into(),
+            "--dangerously-skip-permissions".into(),
+            "--allowedTools".into(),
+            "Bash".into(),
+        ],
+        true,
+        &ref_opts,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !claude
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string())
+    );
+    assert!(!claude.args.contains(&"Bash".to_string()));
+    assert!(claude.args.windows(2).any(|w| w == ["--tools", ""]));
+    let claude_stream = concat!(
+        r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","name":"web_search"},{"type":"mcp_tool_use","name":"mcp_read"}]}}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"done","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        "\n"
+    );
+    let parsed_claude = parse_cli_json_output(claude_stream).unwrap();
+    assert_eq!(
+        parsed_claude.executed_tool_calls,
+        vec!["web_search".to_string(), "mcp_read".to_string()]
+    );
+
+    // 3. Agy step_index: None coalescing keeps denied attempts out of executed_tool_calls.
+    let agy_none_idx = concat!(
+        r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"error":{"type":"PERMISSION_DENIED","message":"denied"}}}}"#,
+        "\n",
+        r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":100,"output_tokens":40,"thinking_tokens":25}}}"#,
+        "\n"
+    );
+    let parsed_agy = parse_cli_json_output(agy_none_idx).unwrap();
+    assert!(parsed_agy.executed_tool_calls.is_empty());
+    assert_eq!(
+        parsed_agy.denied_tool_calls,
+        vec!["run_command".to_string()]
+    );
+    assert_eq!(parsed_agy.usage.unwrap().reasoning_tokens, 25);
+
+    // 4. Gemini stats.tools.byName tool detection + Codex --json JSONL parsing.
+    let gem_tools = r#"{"response":"ok","stats":{"models":{"gemini-2.5-pro":{"tokens":{"prompt":50,"cached":0,"candidates":10,"thoughts":5}}},"tools":{"byName":{"read_file":{"count":2}}}}}"#;
+    let parsed_gem = parse_cli_json_output(gem_tools).unwrap();
+    assert_eq!(
+        parsed_gem.executed_tool_calls,
+        vec!["read_file".to_string()]
+    );
+
+    let codex_prep = prepare_cli_invocation(
+        &["codex".into(), "exec".into(), "--full-auto".into()],
+        true,
+        &ref_opts,
+        false,
+    )
+    .unwrap();
+    assert!(!codex_prep.args.contains(&"--full-auto".to_string()));
+    assert!(codex_prep.args.contains(&"--json".to_string()));
+    assert!(codex_prep.expects_json);
+    let codex_jsonl = concat!(
+        r#"{"type":"thread.started","thread_id":"t1"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"type":"command_execution","name":"shell"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"verdict text"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":80,"reasoning_output_tokens":30}}"#,
+        "\n"
+    );
+    let parsed_codex = parse_cli_json_output_with_mode(codex_jsonl, true).unwrap();
+    assert_eq!(parsed_codex.text, "verdict text");
+    assert_eq!(parsed_codex.executed_tool_calls, vec!["shell".to_string()]);
+    let cu = parsed_codex.usage.unwrap();
+    assert_eq!(cu.input_tokens, 150);
+    assert_eq!(cu.cache_read_tokens, 50);
+    assert_eq!(cu.output_tokens, 80);
+    assert_eq!(cu.reasoning_tokens, 30);
+}
+
+#[tokio::test]
+async fn openai_compat_sse_streaming_fallback_truncation_and_context_probing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_fallback = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_fb_srv = std::sync::Arc::clone(&saw_fallback);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let fb = std::sync::Arc::clone(&saw_fb_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16_384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_txt.lines().next().unwrap_or("").to_string();
+
+                if first_line.starts_with("POST /sse/chat/completions") {
+                    if req_txt.contains("stream_options") {
+                        fb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let err = r#"{"error":{"message":"unknown parameter stream_options"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let sse = concat!(
+                        ": OPENROUTER PROCESSING\n\n",
+                        "data: {\"model\":\"qwen3-30b\",\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1 \",\"content\":\"<think>draft</think>Hello \"}}]}\n\n",
+                        "data: {\"model\":\"qwen3-30b\",\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first_line.starts_with("POST /trunc/chat/completions") {
+                    let body = serde_json::json!({
+                        "model": "qwen3-30b",
+                        "choices": [{
+                            "message": { "content": null, "reasoning_content": "ran out of room" },
+                            "finish_reason": "length"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 4096,
+                            "completion_tokens_details": { "reasoning_tokens": 4096 }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first_line.starts_with("GET /v1/models") {
+                    let body = serde_json::json!({
+                        "data": [
+                            { "id": "qwen3-30b", "max_model_len": 16384 }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    // 1. SSE stream with `stream_options` 400 fallback, OpenRouter comment, <think> strip, usage chunk.
+    let sse_drv = DriverConfig::OpenAiCompat {
+        base_url: format!("http://{addr}/sse"),
+        model: "qwen3-30b".into(),
+        api_key_env: None,
+        max_tokens: None,
+        model_family: None,
+        billing_exempt: false,
+        stream: Some(true),
+        read_timeout_secs: Some(30),
+        temperature: Some(0.0),
+        seed: Some(42),
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
+    };
+    let inv = invoke_driver_with_options_streaming(
+        &sse_drv,
+        "hi",
+        dir.path(),
+        &InvokeOptions::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(saw_fallback.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(inv.text, "Hello world");
+    assert_eq!(inv.finish_reason.as_deref(), Some("stop"));
+    assert!(inv.reasoning_text.as_deref().unwrap().contains("step 1"));
+    assert_eq!(inv.requests[0].output_tokens, 50);
+    assert_eq!(inv.requests[0].reasoning_tokens, 30);
+
+    // 2. Non-streaming `content: null` + `finish_reason: "length"` flags `truncated_max_tokens` without crashing.
+    let trunc_drv = DriverConfig::OpenAiCompat {
+        base_url: format!("http://{addr}/trunc"),
+        model: "qwen3-30b".into(),
+        api_key_env: None,
+        max_tokens: Some(4096),
+        model_family: None,
+        billing_exempt: false,
+        stream: Some(false),
+        read_timeout_secs: None,
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
+    };
+    let inv_t = invoke_driver_with_options_streaming(
+        &trunc_drv,
+        "prove it",
+        dir.path(),
+        &InvokeOptions::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(inv_t.is_length_truncated());
+    assert!(inv_t.text.is_empty());
+    assert_eq!(inv_t.requests[0].reasoning_tokens, 4096);
+
+    // 3. `/v1/models` context probe detects `max_model_len = 16384` and emits both <32k and <=4096 warnings.
+    let mut drivers = DriversFile {
+        drivers: BTreeMap::new(),
+    };
+    drivers.drivers.insert(
+        "local-vllm".into(),
+        DriverConfig::OpenAiCompat {
+            base_url: format!("http://{addr}/v1"),
+            model: "qwen3-30b".into(),
+            api_key_env: None,
+            max_tokens: Some(4096),
+            model_family: None,
+            billing_exempt: false,
+            stream: None,
+            read_timeout_secs: None,
+            temperature: None,
+            seed: None,
+            reasoning_effort_mode: None,
+            max_tokens_param: None,
+            extra_body: None,
+        },
+    );
+    let cat = probe_driver_catalog(dir.path(), &drivers, &BTreeMap::new(), &[], false).await;
+    assert_eq!(cat[0].detected_context_length, Some(16384));
+    assert!(
+        cat[0]
+            .probe_warnings
+            .iter()
+            .any(|w| w.contains("below the 32768 token floor")),
+        "expected <32k warning: {:?}",
+        cat[0].probe_warnings
+    );
+    assert!(
+        cat[0].probe_warnings.iter().any(|w| w.contains("<= 4096")),
+        "expected <=4096 warning: {:?}",
+        cat[0].probe_warnings
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn streaming_pre_header_stall_respects_read_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Accept TCP and hold the socket open without sending HTTP headers.
+    let stall_srv = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let drv = DriverConfig::OpenAiCompat {
+        base_url: format!("http://{addr}/v1"),
+        model: "stall-model".into(),
+        api_key_env: None,
+        max_tokens: Some(1024),
+        model_family: None,
+        billing_exempt: false,
+        stream: Some(true),
+        read_timeout_secs: Some(1),
+        temperature: None,
+        seed: None,
+        reasoning_effort_mode: None,
+        max_tokens_param: None,
+        extra_body: None,
+    };
+    let t0 = std::time::Instant::now();
+    let err = invoke_driver_with_options(
+        &drv,
+        "Hello",
+        dir.path(),
+        &InvokeOptions {
+            role: DriverRole::Referee,
+            ..InvokeOptions::default()
+        },
+    )
+    .await
+    .expect_err("stalled pre-header streaming server must time out promptly");
+    assert!(
+        t0.elapsed() < Duration::from_secs(6),
+        "timeout took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        format!("{err:#}")
+            .to_ascii_lowercase()
+            .contains("timed out"),
+        "expected timeout error, got: {err:#}"
+    );
+    stall_srv.abort();
 }
