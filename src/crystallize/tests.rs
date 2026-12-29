@@ -691,3 +691,200 @@ fn lab_symlink_confinement_oversized_revert_and_phantom_thread_guards() {
         assert!(!outside.path().join("escape.md").exists());
     }
 }
+
+#[test]
+fn crystallize_plan_paths_do_not_collide_rejects_non_md_and_validates_spools_targets_controls() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "cryst-v5", "t1", VerificationMode::Hybrid).unwrap();
+    let notes_dir = root.join("threads/t1/notes");
+    fs::write(notes_dir.join("foo_bar.md"), "# Trail 1\n").unwrap();
+    fs::write(notes_dir.join("foo-bar.md"), "# Trail 2\n").unwrap();
+    fs::write(notes_dir.join("draft.tex"), "\\section{A}\n").unwrap();
+    fs::create_dir_all(notes_dir.join("scripts")).unwrap();
+    fs::write(notes_dir.join("scripts/p.py"), "print(1)\n").unwrap();
+    create_card(root, "t1", "base", "Base claim", CardKind::Claim).unwrap();
+
+    // Register both a pinned `autocrank` cards spool (`@core/lem1` valid in deps) and a
+    // `corpus` spool (`@stacks/01MB` forbidden in deps, allowed in sources).
+    let file_sha = "a".repeat(64);
+    let content_hash = "b".repeat(64);
+    fs::write(
+        root.join("spools.toml"),
+        format!(
+            "[spools.core]\npack_name = \"core\"\nkind = \"autocrank\"\nfile_sha256 = \"{file_sha}\"\ncontent_hash = \"{content_hash}\"\n\n[spools.stacks]\npack_name = \"stacks\"\nkind = \"corpus\"\nfile_sha256 = \"{}\"\ncontent_hash = \"{}\"\n",
+            "c".repeat(64),
+            "d".repeat(64)
+        ),
+    )
+    .unwrap();
+    let pin_dir = root.join(".evidence/_spools");
+    fs::create_dir_all(&pin_dir).unwrap();
+    let mut core_pins = BTreeMap::new();
+    core_pins.insert(
+        "lem1".into(),
+        crate::model::SpoolPinEntry {
+            kind: "claim".into(),
+            interface_hash: "e".repeat(64),
+            state: "verified".into(),
+            taints: Vec::new(),
+            locator: String::new(),
+            title: "Pinned core lemma".into(),
+            waived_gap: false,
+        },
+    );
+    fs::write(
+        pin_dir.join("core.json"),
+        serde_json::to_string_pretty(&crate::model::SpoolPinsFile {
+            pack_name: "core".into(),
+            spool_file_sha256: file_sha,
+            pins: core_pins,
+            suspect: BTreeMap::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Distinct trails with identical slugified stems map to distinct staged-plan paths.
+    let p1 = staged_plan_path(root, "t1", "foo_bar.md").unwrap();
+    let p2 = staged_plan_path(root, "t1", "foo-bar.md").unwrap();
+    assert_ne!(p1, p2, "foo_bar.md and foo-bar.md must not collide");
+
+    // 2. Non-.md trails are rejected during staging and simulation.
+    let ws = Workspace::load(root).unwrap();
+    let non_md_err = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "draft.tex".into(),
+            triage_ref: None,
+            rows: vec![],
+        },
+    )
+    .expect_err("non-.md trail must be rejected");
+    assert!(non_md_err.to_string().contains(".md"), "got: {non_md_err}");
+
+    // 3. Valid pinned `@core/lem1` cards-spool dep succeeds, while corpus/unpinned/unknown spool
+    //    deps, invalid DeadEnd target, self-target, multiline/control-byte title, and invalid
+    //    check_id all block.
+    let ok_plan = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "foo_bar.md".into(),
+            triage_ref: None,
+            rows: vec![CrystallizeRow::CreateNew {
+                slug: "uses-spool".into(),
+                title: "Uses spool".into(),
+                kind: CardKind::Claim,
+                statement: "Follows from pinned core spool.".into(),
+                proof: "By citation.".into(),
+                notes: String::new(),
+                deps: vec!["@core/lem1".into(), "base".into()],
+                targets: vec![],
+                sources: vec![],
+                conventions: vec![],
+                line_end: None,
+            }],
+        },
+    )
+    .unwrap();
+    let ok_prev = preview_plan(&ws, &ok_plan, CrystallizeOpts::default()).unwrap();
+    assert!(
+        !ok_prev.has_blockers(),
+        "valid pinned @core/lem1 dep should pass: {ok_prev:?}"
+    );
+    save_staged_plan(root, &ok_plan).unwrap();
+    assert!(
+        load_staged_plan(root, "t1", "foo_bar.md")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        load_staged_plan(root, "t1", "foo-bar.md")
+            .unwrap()
+            .is_none()
+    );
+
+    // 3b. Legacy pre-upgrade `{thread}--{stem}.json` plan loads/dismisses ONLY for matching trail.
+    let legacy_path = root.join(".autocrank/lab/crystallize/t1--foo-bar.json");
+    let mut legacy_plan = ok_plan.clone();
+    legacy_plan.trail_file = "foo-bar.md".into();
+    fs::write(
+        &legacy_path,
+        serde_json::to_vec_pretty(&legacy_plan).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        load_staged_plan(root, "t1", "foo-bar.md")
+            .unwrap()
+            .is_some(),
+        "matching legacy staged plan must still load"
+    );
+    assert!(dismiss_staged_plan(root, "t1", "foo-bar.md").unwrap());
+    assert!(!legacy_path.exists());
+
+    let bad_plan = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "foo-bar.md".into(),
+            triage_ref: None,
+            rows: vec![
+                CrystallizeRow::CreateNew {
+                    slug: "bad-card".into(),
+                    title: "Line1\nLine2\x1b".into(),
+                    kind: CardKind::DeadEnd,
+                    statement: "Bad\0stmt".into(),
+                    proof: String::new(),
+                    notes: String::new(),
+                    deps: vec![
+                        "@nope/01MB".into(),
+                        "@stacks/01MB".into(),
+                        "@core/unpinned".into(),
+                    ],
+                    targets: vec!["bad-card".into(), "missing-card".into()],
+                    sources: vec![],
+                    conventions: vec![],
+                    line_end: None,
+                },
+                CrystallizeRow::AttachCheck {
+                    target_slug: "base".into(),
+                    source_script: "notes/scripts/p.py".into(),
+                    dest_name: "p.py".into(),
+                    check_id: "Bad ID!".into(),
+                    kind: CheckKind::Sanity,
+                    description: "ok".into(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let bad_prev = preview_plan(&ws, &bad_plan, CrystallizeOpts::default()).unwrap();
+    assert!(bad_prev.has_blockers());
+    let b0 = bad_prev.rows[0].blockers.join(" | ");
+    assert!(b0.contains("single line"), "expected single line: {b0}");
+    assert!(b0.contains("control byte"), "expected control byte: {b0}");
+    assert!(
+        b0.contains("unknown spool mount"),
+        "expected spool mount: {b0}"
+    );
+    assert!(
+        b0.contains("corpus spool"),
+        "expected corpus spool rejection in deps: {b0}"
+    );
+    assert!(
+        b0.contains("unpinned spool item"),
+        "expected unpinned spool item rejection in deps: {b0}"
+    );
+    assert!(b0.contains("reference self"), "expected self target: {b0}");
+    assert!(
+        b0.contains("unknown target card"),
+        "expected unknown target: {b0}"
+    );
+    let b1 = bad_prev.rows[1].blockers.join(" | ");
+    assert!(
+        b1.contains("invalid check id"),
+        "expected invalid check id: {b1}"
+    );
+}

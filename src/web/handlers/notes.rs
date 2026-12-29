@@ -384,16 +384,23 @@ pub async fn verify_manuscript_handler(
 
 pub(crate) use crate::fsutil::{MAX_FIGURE_BYTES, find_blocked_external_resource};
 const HTML_FIGURE_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const HTML_FIGURE_SHELL_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const SVG_FIGURE_CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
 
+#[derive(Deserialize, Default)]
+pub struct NoteAssetQuery {
+    view: Option<String>,
+}
+
 /// Serve a local figure strictly confined to `threads/<thread>/notes/figures/` (`.svg`, `.png`,
 /// `.html`, `<= 5 MiB`). Preserves strict sandbox CSP even on direct top-level tab navigation,
-/// renders a diagnostic banner when `.html` attempts to load an external CDN resource, and
-/// snapshots revisions into `.autocrank/lab/fig-revs/` in `LocalEdit` mode.
+/// wraps `?view=1` `.html` opens in a zero-JS sandboxed iframe shell, and renders a diagnostic
+/// banner when `.html` attempts to load an external CDN resource.
 pub async fn note_asset_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, rel)): AxPath<(String, String)>,
+    Query(q): Query<NoteAssetQuery>,
 ) -> Result<Response, Response> {
     let ws = load_ws_api(&state).await?;
     let _td = require_thread(&ws, &thread)?;
@@ -453,15 +460,27 @@ pub async fn note_asset_handler(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=utf-8"),
             );
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some((line_no, blocked_url)) = find_blocked_external_resource(&text) {
+                hdrs.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(HTML_FIGURE_CSP),
+                );
+                let diag = render_cdn_blocked_html(clean, line_no, &blocked_url);
+                return Ok((hdrs, diag).into_response());
+            }
+            if q.view.as_deref() == Some("1") {
+                hdrs.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(HTML_FIGURE_SHELL_CSP),
+                );
+                let shell = render_sandboxed_figure_shell(&thread, clean);
+                return Ok((hdrs, shell).into_response());
+            }
             hdrs.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(HTML_FIGURE_CSP),
             );
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some((line_no, blocked_url)) = find_blocked_external_resource(&text) {
-                let diag = render_cdn_blocked_html(clean, line_no, &blocked_url);
-                return Ok((hdrs, diag).into_response());
-            }
             Ok((hdrs, bytes).into_response())
         }
         "svg" => {
@@ -480,6 +499,19 @@ pub async fn note_asset_handler(
             Ok((hdrs, bytes).into_response())
         }
     }
+}
+
+fn render_sandboxed_figure_shell(thread: &str, rel: &str) -> String {
+    let encoded_rel: String = rel
+        .split('/')
+        .map(percent_encode_query)
+        .collect::<Vec<_>>()
+        .join("/");
+    let iframe_src = format!("/t/{}/notes/asset/{encoded_rel}", escape_html(thread));
+    let title = escape_html(rel);
+    format!(
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><style>html,body{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#111317}}iframe{{border:0;width:100vw;height:100vh;display:block}}</style></head><body><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" src="{iframe_src}" title="{title}"></iframe></body></html>"#
+    )
 }
 
 fn render_cdn_blocked_html(rel: &str, line_no: usize, blocked_url: &str) -> String {

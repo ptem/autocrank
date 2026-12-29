@@ -698,6 +698,23 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
     assert!(csp_html.contains("sandbox allow-scripts; default-src 'none'"));
     let body_html = TestApp::body_text(r_html).await;
     assert!(body_html.contains("v1 https://arxiv.org/abs/2401.00001"));
+    // `?view=1` serves a zero-JS sandboxed iframe shell pointing back to the raw figure route.
+    let r_shell = app.get("/t/t1/notes/asset/plot.html?view=1").await;
+    assert_eq!(r_shell.status(), StatusCode::OK);
+    let csp_shell = r_shell
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp_shell.contains("default-src 'none'"));
+    assert!(csp_shell.contains("frame-src 'self'"));
+    assert!(!csp_shell.contains("script-src"));
+    let body_shell = TestApp::body_text(r_shell).await;
+    assert!(body_shell.contains(r#"<iframe sandbox="allow-scripts" referrerpolicy="no-referrer""#));
+    assert!(body_shell.contains(r#"src="/t/t1/notes/asset/plot.html""#));
+    assert!(!body_shell.contains("<script"));
     assert!(
         !root.join(".autocrank/lab/fig-revs").exists(),
         "GET /notes/asset must stay read-only and never create revision snapshots on disk"

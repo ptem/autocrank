@@ -295,11 +295,20 @@ fn run_thread_deps(cli_root: Option<PathBuf>, json: bool) -> Result<()> {
             println!("  {} -> {} ({})", e.provider, e.consumer, e.summary());
         }
     }
+    let mut mutual_pairs: std::collections::BTreeSet<(&str, &str)> =
+        std::collections::BTreeSet::new();
     for mc in &tg.mutual_couplings {
+        mutual_pairs.insert((mc.thread_a.as_str(), mc.thread_b.as_str()));
+        mutual_pairs.insert((mc.thread_b.as_str(), mc.thread_a.as_str()));
         println!(
             "[WARN] Mutual coupling: {} <-> {} ({} ->, {} <-)",
             mc.thread_a, mc.thread_b, mc.a_to_b_edges, mc.b_to_a_edges
         );
+    }
+    for (prov, cons) in &tg.back_edges {
+        if !mutual_pairs.contains(&(prov.as_str(), cons.as_str())) {
+            println!("[WARN] Thread cycle back-edge: {prov} -> {cons}");
+        }
     }
     Ok(())
 }

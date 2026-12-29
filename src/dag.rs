@@ -161,3 +161,97 @@ where
     }
     order
 }
+
+/// Choose a deterministic cycle-breaking node from `remaining` using iterative Tarjan SCC
+/// decomposition over the induced subgraph (`u -> v` from `succs_fn`). Always returns the
+/// smallest key (by `Ord`) inside a source SCC (an SCC with zero incoming edges from any other
+/// remaining SCC), so acyclic downstream consumers of a cycle are never broken first.
+pub(crate) fn pick_source_scc_break_node<K: Ord + Clone>(
+    remaining: &BTreeSet<K>,
+    succs_fn: impl Fn(&K) -> Vec<K>,
+) -> Option<K> {
+    let nodes: Vec<K> = remaining.iter().cloned().collect();
+    let m = nodes.len();
+    if m == 0 {
+        return None;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (u, key) in nodes.iter().enumerate() {
+        for v_key in succs_fn(key) {
+            if let Ok(v) = nodes.binary_search(&v_key) {
+                adj[u].push(v);
+            }
+        }
+    }
+
+    let mut index_counter = 0usize;
+    let mut indices = vec![usize::MAX; m];
+    let mut lowlink = vec![0usize; m];
+    let mut on_stack = vec![false; m];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(m);
+    let mut scc_id = vec![usize::MAX; m];
+    let mut scc_count = 0usize;
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..m {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some(&mut (u, ref mut ei)) = call_stack.last_mut() {
+            if *ei < adj[u].len() {
+                let v = adj[u][*ei];
+                *ei += 1;
+                if indices[v] == usize::MAX {
+                    indices[v] = index_counter;
+                    lowlink[v] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    lowlink[u] = lowlink[u].min(indices[v]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                }
+                if lowlink[u] == indices[u] {
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_id[w] = scc_count;
+                        if w == u {
+                            break;
+                        }
+                    }
+                    scc_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut scc_has_incoming = vec![false; scc_count];
+    for (u, outs) in adj.iter().enumerate() {
+        let su = scc_id[u];
+        for &v in outs {
+            let sv = scc_id[v];
+            if su != sv {
+                scc_has_incoming[sv] = true;
+            }
+        }
+    }
+
+    nodes
+        .iter()
+        .enumerate()
+        .find(|&(u, _)| !scc_has_incoming[scc_id[u]])
+        .map(|(_, k)| k.clone())
+        .or_else(|| nodes.first().cloned())
+}

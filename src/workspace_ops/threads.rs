@@ -312,7 +312,7 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
                 if dt == t_slug || !ws.threads.contains_key(dt) {
                     continue;
                 }
-                if ws.card(dt, dc).is_some() {
+                if ws.card(dt, dc).is_some_and(|d| d.is_active_work_card()) {
                     edge_cards
                         .entry((dt.to_string(), t_slug.clone()))
                         .or_default()
@@ -343,7 +343,7 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
             .collect();
         let card_edges: Vec<(String, String)> = card_set.into_iter().collect();
         if !card_edges.is_empty() {
-            active_edge_counts.insert((consumer.clone(), provider.clone()), card_edges.len());
+            active_edge_counts.insert((provider.clone(), consumer.clone()), card_edges.len());
         }
         let declared_import = declared_pairs.contains(&(provider.clone(), consumer.clone()));
         edges.push(ThreadEdge {
@@ -458,7 +458,15 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
         let slug = match ready {
             Some(s) => s,
             None => {
-                let Some(s) = ws.threads.keys().find(|k| !placed.contains(*k)).cloned() else {
+                let remaining: BTreeSet<String> = ws
+                    .threads
+                    .keys()
+                    .filter(|k| !placed.contains(*k))
+                    .cloned()
+                    .collect();
+                let Some(s) = crate::dag::pick_source_scc_break_node(&remaining, |k| {
+                    succs.get(k).cloned().unwrap_or_default()
+                }) else {
                     break;
                 };
                 if let Some(ps) = preds.get(&s) {
@@ -861,5 +869,87 @@ mod tests {
             Workspace::load(root).unwrap().threads["base"].config.status,
             ThreadStatus::Active
         );
+    }
+
+    #[test]
+    fn thread_graph_scc_cycle_breaking_coupling_direction_and_inactive_boundary_filter() {
+        let dir = mk_ws();
+        let root = dir.path();
+        // Cycle {b_cyc, c_cyc} feeds downstream thread `a_down` (alphabetically first).
+        create_thread_with_imports(
+            root,
+            "a_down",
+            "Downstream",
+            "Uses cycle",
+            VerificationMode::Informal,
+            vec![],
+        )
+        .unwrap();
+        create_thread_with_imports(
+            root,
+            "b_cyc",
+            "Cycle B",
+            "B",
+            VerificationMode::Informal,
+            vec![],
+        )
+        .unwrap();
+        create_thread_with_imports(
+            root,
+            "c_cyc",
+            "Cycle C",
+            "C",
+            VerificationMode::Informal,
+            vec![],
+        )
+        .unwrap();
+        create_card_from_title(root, "a_down", "A1", CardKind::Claim, Some("a1")).unwrap();
+        create_card_from_title(root, "b_cyc", "B1", CardKind::Claim, Some("b1")).unwrap();
+        create_card_from_title(root, "b_cyc", "B2", CardKind::Claim, Some("b2")).unwrap();
+        create_card_from_title(root, "b_cyc", "Dead B", CardKind::DeadEnd, Some("bdead")).unwrap();
+        create_card_from_title(root, "c_cyc", "C1", CardKind::Claim, Some("c1")).unwrap();
+
+        // b_cyc -> c_cyc (2 edges: b1->c1, b2->c1), c_cyc -> b_cyc (1 edge: c1->b1), b_cyc -> a_down (b1->a1).
+        update_claim_link(root, "c_cyc", "c1", CardLinkField::Deps, "b_cyc/b1", true).unwrap();
+        update_claim_link(root, "c_cyc", "c1", CardLinkField::Deps, "b_cyc/b2", true).unwrap();
+        update_claim_link(root, "b_cyc", "b1", CardLinkField::Deps, "c_cyc/c1", true).unwrap();
+        update_claim_link(root, "a_down", "a1", CardLinkField::Deps, "b_cyc/b1", true).unwrap();
+        // Also link a1 -> b_cyc/bdead (DeadEnd must NOT leak into boundary_cards).
+        update_claim_link(
+            root,
+            "a_down",
+            "a1",
+            CardLinkField::Deps,
+            "b_cyc/bdead",
+            true,
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let tg = compute_thread_graph(&ws);
+        assert!(
+            tg.layers["a_down"] > tg.layers["b_cyc"],
+            "downstream a_down must sit after cycle source SCC b_cyc: {:?}",
+            tg.layers
+        );
+        assert!(
+            !tg.back_edges.contains(&("b_cyc".into(), "a_down".into())),
+            "acyclic edge b_cyc -> a_down must not be a back-edge: {:?}",
+            tg.back_edges
+        );
+        assert!(
+            !tg.interfaces["b_cyc"]
+                .boundary_cards
+                .contains(&"bdead".into()),
+            "DeadEnd card must not leak into boundary_cards: {:?}",
+            tg.interfaces["b_cyc"].boundary_cards
+        );
+        let mc = tg
+            .mutual_couplings
+            .iter()
+            .find(|m| m.thread_a == "b_cyc" && m.thread_b == "c_cyc")
+            .expect("mutual coupling between b_cyc and c_cyc");
+        assert_eq!(mc.a_to_b_edges, 2, "b_cyc -> c_cyc has 2 card edges");
+        assert_eq!(mc.b_to_a_edges, 1, "c_cyc -> b_cyc has 1 card edge");
     }
 }

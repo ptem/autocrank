@@ -182,6 +182,12 @@ pub(super) fn validate_rendered_card_invariants(
             return;
         }
     };
+    if let Err(msg) = crate::fsutil::validate_no_control_bytes(raw, "card content") {
+        blockers.push(msg);
+    }
+    if doc.frontmatter.title.contains('\n') || doc.frontmatter.title.contains('\r') {
+        blockers.push("card title must be a single line".to_string());
+    }
     // Verify zero non-Notes `## ` headings after `## Notes` (prevents silent leakage into Proof).
     if has_heading_after_notes(&doc.body) {
         blockers.push(
@@ -202,8 +208,40 @@ pub(super) fn validate_rendered_card_invariants(
             ));
         }
     }
-    // Validate `deps` targets exist and never include a `DeadEnd` card.
+    // Validate `deps` targets exist (including pinned non-corpus `@mount/id` spool deps) and never include `DeadEnd`.
     for dep in &doc.frontmatter.deps {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(dep) {
+            let Some(m) = ws.spools.get_mount(mount) else {
+                blockers.push(format!(
+                    "unknown spool mount `@{mount}` in dependency `{dep}`"
+                ));
+                continue;
+            };
+            if m.kind.eq_ignore_ascii_case("corpus") {
+                blockers.push(format!(
+                    "corpus spool `@{mount}` cannot appear in `deps` (cite `{dep}` in `sources` instead)"
+                ));
+                continue;
+            }
+            let Some(pin) = ws
+                .spools
+                .pins
+                .get(mount)
+                .and_then(|pf| pf.pins.get(item_id))
+            else {
+                blockers.push(format!(
+                    "unpinned spool item `{dep}` in `deps` (pin it via `autocrank link` first)"
+                ));
+                continue;
+            };
+            if !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
+                blockers.push(format!(
+                    "spool item `{dep}` has kind `{}` and must be cited in `sources`, not `deps`",
+                    pin.kind
+                ));
+            }
+            continue;
+        }
         match resolve_dep_key(thread, dep) {
             Some((dt, dc)) => match ws.card(&dt, &dc) {
                 None => blockers.push(format!("unknown dependency `{dep}`")),
@@ -215,6 +253,19 @@ pub(super) fn validate_rendered_card_invariants(
                 Some(_) => {}
             },
             None => blockers.push(format!("malformed dependency `{dep}`")),
+        }
+    }
+    // Validate `DeadEnd.targets` entries reference existing, non-self cards.
+    for tgt in &doc.frontmatter.targets {
+        match resolve_dep_key(thread, tgt) {
+            Some((tt, tc)) => {
+                if tt == thread && tc == slug {
+                    blockers.push(format!("`targets` cannot reference self (`{tgt}`)"));
+                } else if ws.card(&tt, &tc).is_none() {
+                    blockers.push(format!("unknown target card `{tgt}` in `targets`"));
+                }
+            }
+            None => blockers.push(format!("malformed target `{tgt}` in `targets`")),
         }
     }
     // Validate `sources` excerpts: check `suspect` and indirect `audited_excerpt` cycles.

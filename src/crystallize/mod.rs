@@ -203,6 +203,17 @@ pub(super) fn ensure_lab_dir_untracked(ws_root: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn ensure_markdown_trail_name(trail_file: &str) -> Result<String> {
+    let safe_trail = sanitize_flat_note_name(trail_file)?;
+    if !Path::new(&safe_trail)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        bail!("crystallize trails must be Markdown (`.md`) files, got `{safe_trail}`");
+    }
+    Ok(safe_trail)
+}
+
 pub fn staged_plan_path(ws_root: &Path, thread: &str, trail_file: &str) -> Result<PathBuf> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
@@ -214,12 +225,73 @@ pub fn staged_plan_path(ws_root: &Path, thread: &str, trail_file: &str) -> Resul
             .and_then(|s| s.to_str())
             .unwrap_or(&safe_trail),
     );
+    let hash8 = &sha256_bytes(safe_trail.as_bytes())[..8];
+    let cryst_dir =
+        crate::fsutil::verify_anchored_dir_chain(ws_root, ".autocrank/lab/crystallize")?;
+    Ok(cryst_dir.join(format!("{thread}--{stem}-{hash8}.json")))
+}
+
+fn legacy_staged_plan_path(ws_root: &Path, thread: &str, safe_trail: &str) -> Result<PathBuf> {
+    let stem = slugify(
+        Path::new(safe_trail)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(safe_trail),
+    );
     let cryst_dir =
         crate::fsutil::verify_anchored_dir_chain(ws_root, ".autocrank/lab/crystallize")?;
     Ok(cryst_dir.join(format!("{thread}--{stem}.json")))
 }
 
+fn load_matching_plan_file(
+    path: &Path,
+    thread: &str,
+    safe_trail: &str,
+) -> Result<Option<CrystallizePlan>> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    let bytes = crate::fsutil::read_regular_file_bounded(
+        path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .with_context(|| format!("read staged crystallize plan {}", path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("decode staged crystallize plan {}", path.display()))?;
+    let plan: CrystallizePlan = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid staged plan JSON {}", path.display()))?;
+    if plan.schema != CRYSTALLIZE_SCHEMA_VERSION {
+        bail!("unsupported CrystallizePlan schema version {}", plan.schema);
+    }
+    if plan.thread != thread
+        || sanitize_flat_note_name(&plan.trail_file).ok().as_deref() != Some(safe_trail)
+    {
+        return Ok(None);
+    }
+    Ok(Some(plan))
+}
+
+fn remove_matching_plan_file(path: &Path, thread: &str, safe_trail: &str) -> Result<bool> {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return Ok(false);
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Ok(false);
+    }
+    if let Ok(bytes) =
+        crate::fsutil::read_regular_file_bounded(path, crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES)
+        && let Ok(plan) = serde_json::from_slice::<CrystallizePlan>(&bytes)
+        && (plan.thread != thread
+            || sanitize_flat_note_name(&plan.trail_file).ok().as_deref() != Some(safe_trail))
+    {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    Ok(true)
+}
+
 pub fn save_staged_plan(ws_root: &Path, plan: &CrystallizePlan) -> Result<PathBuf> {
+    let safe_trail = ensure_markdown_trail_name(&plan.trail_file)?;
     let _lab_dir = ensure_lab_dir_untracked(ws_root)?;
     let cryst_dir =
         crate::fsutil::verify_anchored_dir_chain(ws_root, ".autocrank/lab/crystallize")?;
@@ -233,6 +305,9 @@ pub fn save_staged_plan(ws_root: &Path, plan: &CrystallizePlan) -> Result<PathBu
     }
     let json = serde_json::to_vec_pretty(plan)?;
     atomic_write_bytes(&path, &json)?;
+    if let Ok(legacy) = legacy_staged_plan_path(ws_root, &plan.thread, &safe_trail) {
+        let _ = remove_matching_plan_file(&legacy, &plan.thread, &safe_trail);
+    }
     Ok(path)
 }
 
@@ -241,32 +316,22 @@ pub fn load_staged_plan(
     thread: &str,
     trail_file: &str,
 ) -> Result<Option<CrystallizePlan>> {
-    let path = staged_plan_path(ws_root, thread, trail_file)?;
-    if fs::symlink_metadata(&path).is_err() {
-        return Ok(None);
+    let safe_trail = sanitize_flat_note_name(trail_file)?;
+    let path = staged_plan_path(ws_root, thread, &safe_trail)?;
+    if let Some(plan) = load_matching_plan_file(&path, thread, &safe_trail)? {
+        return Ok(Some(plan));
     }
-    let bytes = crate::fsutil::read_regular_file_bounded(
-        &path,
-        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
-    )
-    .with_context(|| format!("read staged crystallize plan {}", path.display()))?;
-    let raw = String::from_utf8(bytes)
-        .with_context(|| format!("decode staged crystallize plan {}", path.display()))?;
-    let plan: CrystallizePlan = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid staged plan JSON {}", path.display()))?;
-    if plan.schema != CRYSTALLIZE_SCHEMA_VERSION {
-        bail!("unsupported CrystallizePlan schema version {}", plan.schema);
-    }
-    Ok(Some(plan))
+    let legacy = legacy_staged_plan_path(ws_root, thread, &safe_trail)?;
+    load_matching_plan_file(&legacy, thread, &safe_trail)
 }
 
 pub fn dismiss_staged_plan(ws_root: &Path, thread: &str, trail_file: &str) -> Result<bool> {
-    let path = staged_plan_path(ws_root, thread, trail_file)?;
-    if path.is_file() {
-        fs::remove_file(&path)?;
-        return Ok(true);
-    }
-    Ok(false)
+    let safe_trail = sanitize_flat_note_name(trail_file)?;
+    let path = staged_plan_path(ws_root, thread, &safe_trail)?;
+    let removed_new = remove_matching_plan_file(&path, thread, &safe_trail)?;
+    let legacy = legacy_staged_plan_path(ws_root, thread, &safe_trail)?;
+    let removed_legacy = remove_matching_plan_file(&legacy, thread, &safe_trail)?;
+    Ok(removed_new || removed_legacy)
 }
 
 /// Build a `CrystallizePlan` from a draft by automatically computing SHA-256 preconditions for
@@ -276,7 +341,7 @@ pub fn stage_plan_from_draft(ws: &Workspace, draft: CrystallizeDraft) -> Result<
         .threads
         .get(&draft.thread)
         .ok_or_else(|| anyhow!("unknown thread `{}`", draft.thread))?;
-    let trail_name = sanitize_flat_note_name(&draft.trail_file)?;
+    let trail_name = ensure_markdown_trail_name(&draft.trail_file)?;
     let trail_path = crate::fsutil::safe_join_strict_child_anchored(&td.dir, "notes", &trail_name)?;
     if !trail_path.is_file() {
         bail!("trail note `notes/{trail_name}` not found");
@@ -473,7 +538,7 @@ fn simulate_plan(
         .threads
         .get(&plan.thread)
         .ok_or_else(|| anyhow!("unknown thread `{}`", plan.thread))?;
-    let trail_name = sanitize_flat_note_name(&plan.trail_file)?;
+    let trail_name = ensure_markdown_trail_name(&plan.trail_file)?;
     let trail_path = crate::fsutil::safe_join_strict_child_anchored(&td.dir, "notes", &trail_name)?;
     let (stale_preconditions, disk_trail_raw) = check_preconditions(&td.dir, plan, &trail_path);
     let mut trail_raw = opts
@@ -717,6 +782,19 @@ fn simulate_create_new(
     if args.title.trim().is_empty() {
         blockers.push("card title cannot be empty".to_string());
     }
+    if args.title.contains('\n') || args.title.contains('\r') {
+        blockers.push("card title must be a single line".to_string());
+    }
+    for (field, val) in [
+        ("title", args.title),
+        ("statement", args.statement),
+        ("proof", args.proof),
+        ("notes", args.notes),
+    ] {
+        if let Err(msg) = crate::fsutil::validate_no_control_bytes(val, field) {
+            blockers.push(msg);
+        }
+    }
     if args.statement.len() > MAX_SEED_BYTES {
         blockers.push("statement exceeds 64 KB limit".to_string());
     }
@@ -848,6 +926,9 @@ fn simulate_update_proof(
             existing.frontmatter.kind.label()
         ));
     }
+    if let Err(msg) = crate::fsutil::validate_no_control_bytes(proof, "proof") {
+        blockers.push(msg);
+    }
     let heading = if existing.frontmatter.kind == CardKind::DeadEnd {
         "Obstruction"
     } else {
@@ -902,6 +983,9 @@ fn simulate_link_existing(
 
     let mut fm = existing.frontmatter.clone();
     let trimmed = target.trim().to_string();
+    if let Err(msg) = crate::fsutil::validate_no_control_bytes(&trimmed, field_raw) {
+        blockers.push(msg);
+    }
     match field {
         CardLinkField::Deps => push_unique(&mut fm.deps, trimmed),
         CardLinkField::Targets => {
@@ -997,16 +1081,18 @@ fn simulate_attach_check(
     if dest_abs.exists() || ctx.check_copies.iter().any(|(p, _)| p == &dest_abs) {
         blockers.push(format!("destination check `{dest_rel}` already exists"));
     }
-    if check_id.trim().is_empty()
-        || existing
-            .frontmatter
-            .checks
-            .iter()
-            .any(|c| c.id == check_id.trim())
-    {
+    let cid_trim = check_id.trim();
+    if !is_valid_slug(cid_trim) {
         blockers.push(format!(
-            "check id `{check_id}` is empty or already bound on `{target_slug}`"
+            "invalid check id `{check_id}` (must be a lowercase slug)"
         ));
+    } else if existing.frontmatter.checks.iter().any(|c| c.id == cid_trim) {
+        blockers.push(format!(
+            "check id `{cid_trim}` is already bound on `{target_slug}`"
+        ));
+    }
+    if let Err(msg) = crate::fsutil::validate_no_control_bytes(description, "check description") {
+        blockers.push(msg);
     }
 
     let ext = Path::new(&safe_dest)

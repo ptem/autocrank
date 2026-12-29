@@ -219,11 +219,22 @@ pub fn render_workspace_context(ws: &Workspace) -> String {
                 e.summary()
             ));
         }
+        let mut mutual_pairs: std::collections::BTreeSet<(&str, &str)> =
+            std::collections::BTreeSet::new();
         for mc in &tg.mutual_couplings {
+            mutual_pairs.insert((mc.thread_a.as_str(), mc.thread_b.as_str()));
+            mutual_pairs.insert((mc.thread_b.as_str(), mc.thread_a.as_str()));
             out.push_str(&format!(
                 "- [WARN] Mutual dependency: `{}` <-> `{}` ({} ->, {} <-)\n",
                 mc.thread_a, mc.thread_b, mc.a_to_b_edges, mc.b_to_a_edges
             ));
+        }
+        for (prov, cons) in &tg.back_edges {
+            if !mutual_pairs.contains(&(prov.as_str(), cons.as_str())) {
+                out.push_str(&format!(
+                    "- [WARN] Thread cycle back-edge: `{prov}` -> `{cons}`\n"
+                ));
+            }
         }
     }
 

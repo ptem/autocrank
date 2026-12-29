@@ -640,11 +640,16 @@ fn render_figure_panel(
         )
     };
 
+    let open_raw_href = if first.ext == "html" {
+        format!("{first_url}?view=1")
+    } else {
+        first_url.clone()
+    };
     let open_raw_link = if mode.is_static_export() {
         String::new()
     } else {
         format!(
-            r#"<a id="lab-fig-open-raw" class="lab-mini-link" href="{first_url}" target="_blank" rel="noopener">Open</a>"#
+            r#"<a id="lab-fig-open-raw" class="lab-mini-link" href="{open_raw_href}" target="_blank" rel="noopener">Open</a>"#
         )
     };
 
