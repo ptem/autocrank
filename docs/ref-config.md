@@ -212,6 +212,7 @@ stdin_prompt = true
 | `AUTOCRANK_STATE_DIR` | Override server registry directory (`servers/`). |
 | `AUTOCRANK_SPOOL_DIR` | Override `~/.local/share/autocrank/spools/` local spool blob store. |
 | `AUTOCRANK_OFFLINE` | When set (`1`), disables automatic remote `git fetch` checks when opening `/sync` in the web app. |
+| `AUTOCRANK_USE_ENV_PROXY` | When set (`1`, `true`, or `yes`) outside Cook workers, honors ambient `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` env vars and system DNS for arXiv, DOI, PDF, spool, and upgrade fetches (disabled by default for SSRF protection). |
 | `AUTOCRANK_ALLOW_API_BILLING` | When set (`1`, `true`, or `yes`) in an interactive human shell, overrides the default `quota_only` runner billing guard for that invocation (same effect as `--allow-api-billing`). |
 | `AUTOCRANK_MANUSCRIPT_CHAR_CAP` | Override whole-manuscript blind audit character cap (`0` = unlimited, default `700000`). |
 | `AUTOCRANK_INSTALL_DIR` / `AUTOCRANK_VERSION` | Target directory and pinned release tag for `install.sh`. |

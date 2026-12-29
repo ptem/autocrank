@@ -587,6 +587,10 @@ fn claude_dev_stream_json_cook_worker_env_and_path_prepend() {
         prep.env_overrides
             .contains(&(COOK_WORKER_ENV.to_string(), "1".to_string()))
     );
+    assert!(
+        prep.env_removals
+            .contains(&crate::fetch::USE_ENV_PROXY_ENV.to_string())
+    );
 
     // Respect explicit user permission flags without injecting a duplicate flag
     let custom_perm_cmd = vec![

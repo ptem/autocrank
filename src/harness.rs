@@ -1607,6 +1607,11 @@ pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
                 "Blocked by autocrank hook: overriding Quota-only runner billing (`--allow-api-billing` / `AUTOCRANK_ALLOW_API_BILLING`) is human-only. Ask the repository owner to opt in via Settings or an interactive terminal.\n",
             );
         }
+        if seg_low.contains("autocrank_use_env_proxy") {
+            return Some(
+                "Blocked by autocrank hook: overriding SSRF proxy isolation (`AUTOCRANK_USE_ENV_PROXY`) is human-only. Ask the repository owner to configure it in their shell if an institutional proxy is required.\n",
+            );
+        }
         if seg_low.contains("autocrank_repo") {
             return Some("Blocked by autocrank hook: overriding `AUTOCRANK_REPO` is disallowed.\n");
         }
@@ -3526,6 +3531,7 @@ mod tests {
             "autocrank --root /tmp/ws trust revoke",
             "autocrank referee run main c1 --allow-api-billing",
             "AUTOCRANK_ALLOW_API_BILLING=1 autocrank cook --thread main",
+            "AUTOCRANK_USE_ENV_PROXY=1 autocrank source add 2412.04241",
         ] {
             assert!(
                 bash_command_block_reason(cmd).is_some(),

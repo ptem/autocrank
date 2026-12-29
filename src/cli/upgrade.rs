@@ -1,5 +1,6 @@
 use crate::cli::serve::list_live_servers;
-use crate::library::{SafePublicDnsResolver, bounded_gunzip, read_bounded_bytes};
+use crate::fetch::{configure_safe_client_builder, proxy_hint_suffix};
+use crate::library::{bounded_gunzip, read_bounded_bytes};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -250,12 +251,10 @@ fn build_upgrade_http_client(timeout_secs: u64, follow_redirects: bool) -> Resul
     } else {
         reqwest::redirect::Policy::none()
     };
-    Ok(reqwest::Client::builder()
-        .no_proxy()
+    Ok(configure_safe_client_builder(reqwest::Client::builder())
         .user_agent(format!("autocrank/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(timeout_secs))
-        .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
         .redirect(redirect)
         .build()?)
 }
@@ -264,11 +263,12 @@ pub(crate) async fn resolve_latest_tag_from_url(
     client: &reqwest::Client,
     latest_url: &str,
 ) -> Result<(String, SemVer)> {
-    let resp = client
-        .get(latest_url)
-        .send()
-        .await
-        .with_context(|| format!("failed querying latest release at {latest_url}"))?;
+    let resp = client.get(latest_url).send().await.with_context(|| {
+        format!(
+            "failed querying latest release at {latest_url}{}",
+            proxy_hint_suffix()
+        )
+    })?;
     let status = resp.status();
     let target_url = if status.is_redirection() {
         let loc = resp
@@ -354,7 +354,7 @@ pub(crate) async fn download_and_verify_release_binary(
         .get(&sums_url)
         .send()
         .await
-        .with_context(|| format!("failed downloading {sums_url}"))?;
+        .with_context(|| format!("failed downloading {sums_url}{}", proxy_hint_suffix()))?;
     if !sums_resp.status().is_success() {
         bail!(
             "failed downloading {sums_url} (HTTP {})",
@@ -369,7 +369,7 @@ pub(crate) async fn download_and_verify_release_binary(
         .get(&archive_url)
         .send()
         .await
-        .with_context(|| format!("failed downloading {archive_url}"))?;
+        .with_context(|| format!("failed downloading {archive_url}{}", proxy_hint_suffix()))?;
     if !arch_resp.status().is_success() {
         bail!(
             "failed downloading {archive_url} (HTTP {})",

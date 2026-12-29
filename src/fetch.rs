@@ -189,16 +189,95 @@ pub(crate) fn redact_url_for_display(raw: &str) -> String {
     }
 }
 
+pub const USE_ENV_PROXY_ENV: &str = "AUTOCRANK_USE_ENV_PROXY";
+
+fn parse_env_bool(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn is_cook_worker_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    })
+}
+
+fn env_proxy_allowed_from(use_proxy: Option<&str>, cook_worker: Option<&str>) -> bool {
+    !is_cook_worker_value(cook_worker) && parse_env_bool(use_proxy)
+}
+
+/// Returns `true` only when the user explicitly opted into routing fetches through ambient
+/// `HTTP(S)_PROXY` / `ALL_PROXY` environment variables outside Cook worker subprocesses.
+pub(crate) fn env_proxy_allowed() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    env_proxy_allowed_from(
+        std::env::var(USE_ENV_PROXY_ENV).ok().as_deref(),
+        std::env::var("AUTOCRANK_COOK_WORKER").ok().as_deref(),
+    )
+}
+
+fn env_proxy_configured() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn proxy_hint_suffix_from(
+    proxy_allowed: bool,
+    proxy_configured: bool,
+    cook_worker: bool,
+) -> &'static str {
+    if !proxy_allowed && proxy_configured && !cook_worker {
+        " (ambient HTTP(S)_PROXY is ignored by default for SSRF safety; set AUTOCRANK_USE_ENV_PROXY=1 to route through your configured proxy)"
+    } else {
+        ""
+    }
+}
+
+/// Actionable error suffix when an ambient proxy env var is configured but ignored by default.
+pub(crate) fn proxy_hint_suffix() -> &'static str {
+    let cook_worker =
+        !cfg!(test) && is_cook_worker_value(std::env::var("AUTOCRANK_COOK_WORKER").ok().as_deref());
+    proxy_hint_suffix_from(env_proxy_allowed(), env_proxy_configured(), cook_worker)
+}
+
+/// Apply SSRF-safe proxy and DNS settings to a `reqwest::ClientBuilder`.
+/// By default, disables ambient proxies (`.no_proxy()`) and pins DNS through
+/// `SafePublicDnsResolver`. When `AUTOCRANK_USE_ENV_PROXY=1` is explicitly set (outside Cook
+/// workers), honors system proxy env vars and system DNS so private-LAN institutional proxies
+/// can connect while target-URL and redirect host policies still enforce HTTPS public hosts.
+pub(crate) fn configure_safe_client_builder(
+    builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    if env_proxy_allowed() {
+        builder
+    } else {
+        builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
+    }
+}
+
 pub fn build_safe_http_client(
     policy: HttpFetchPolicy,
     timeout_secs: u64,
 ) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
+    Ok(configure_safe_client_builder(reqwest::Client::builder())
         .user_agent("autocrank/0.1 (math research workbench)")
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(timeout_secs))
-        .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
         .redirect(build_redirect_policy(policy))
         .build()?)
 }
@@ -207,12 +286,10 @@ fn build_safe_streaming_http_client(
     policy: HttpFetchPolicy,
     read_timeout_secs: u64,
 ) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
+    Ok(configure_safe_client_builder(reqwest::Client::builder())
         .user_agent("autocrank/0.1 (math research workbench)")
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
-        .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
         .redirect(build_redirect_policy(policy))
         .build()?)
 }
@@ -266,8 +343,13 @@ pub async fn download_url_to_tempfile_sha256(
     let total_deadline = started + std::time::Duration::from_secs(MAX_STREAM_DOWNLOAD_SECS);
     let mut resp = tokio::time::timeout_at(total_deadline, client.get(parsed).send())
         .await
-        .map_err(|_| anyhow::anyhow!("{label} download timed out waiting for headers"))?
-        .with_context(|| format!("GET {label} `{safe_display}`"))?;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{label} download timed out waiting for headers{}",
+                proxy_hint_suffix()
+            )
+        })?
+        .with_context(|| format!("GET {label} `{safe_display}`{}", proxy_hint_suffix()))?;
     if !resp.status().is_success() {
         bail!("{label} download failed with HTTP {}", resp.status());
     }
@@ -346,5 +428,15 @@ mod tests {
             &url::Url::parse("https://stacks.math.columbia.edu/spools/stacks.spool").unwrap()
         ));
         assert_eq!(crate::fsutil::sha256_bytes(b"").len(), 64);
+        assert!(!env_proxy_allowed_from(None, None));
+        assert!(!env_proxy_allowed_from(Some("0"), None));
+        assert!(env_proxy_allowed_from(Some("1"), None));
+        assert!(env_proxy_allowed_from(Some("true"), Some("")));
+        assert!(env_proxy_allowed_from(Some("yes"), Some("false")));
+        assert!(!env_proxy_allowed_from(Some("1"), Some("1")));
+        assert!(proxy_hint_suffix_from(false, true, false).contains("AUTOCRANK_USE_ENV_PROXY=1"));
+        assert!(proxy_hint_suffix_from(false, true, true).is_empty());
+        assert!(proxy_hint_suffix_from(true, true, false).is_empty());
+        assert!(proxy_hint_suffix_from(false, false, false).is_empty());
     }
 }

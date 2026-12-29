@@ -741,6 +741,9 @@ pub fn prepare_cli_invocation(
         draft
             .env_overrides
             .push((COOK_WORKER_ENV.into(), "1".into()));
+        draft
+            .env_removals
+            .push(crate::fetch::USE_ENV_PROXY_ENV.into());
         draft.policy_flags.push("cook_worker_env".into());
     }
 

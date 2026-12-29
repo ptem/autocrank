@@ -64,7 +64,10 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
     }
 
     if !has_pdf && !has_tex {
-        bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
+        bail!(
+            "failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable){}",
+            crate::fetch::proxy_hint_suffix()
+        );
     }
     if has_pdf && !has_tex {
         let _ = sync_pdf_text_cache(&lib_dir, slug, &pdf_path, src.skips_text_index()).await;
@@ -111,11 +114,12 @@ pub async fn hydrate_url_pdf(
     let dest = crate::fsutil::safe_join_strict_child_anchored(root, "library/blobs", &pdf_sub)?;
 
     let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
-    let resp = client
-        .get(parsed_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
+    let resp = client.get(parsed_url).send().await.with_context(|| {
+        format!(
+            "failed to fetch `{trimmed}`{}",
+            crate::fetch::proxy_hint_suffix()
+        )
+    })?;
     let status = resp.status();
     if !status.is_success() {
         bail!("HTTP {status} fetching `{trimmed}`");

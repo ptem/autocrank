@@ -144,11 +144,11 @@ pub(super) const MAX_EPRINT_FETCH_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_EPRINT_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_EPRINT_FILES: usize = 2_000;
 
+pub(crate) use crate::fetch::read_bounded_bytes;
 pub(super) use crate::fetch::{
     HttpFetchPolicy as LibraryHttpPolicy, build_safe_http_client as build_safe_library_http_client,
     is_safe_public_https_url,
 };
-pub(crate) use crate::fetch::{SafePublicDnsResolver, read_bounded_bytes};
 
 #[cfg(test)]
 use crate::fetch::is_safe_public_ip;
@@ -680,7 +680,10 @@ pub async fn add_arxiv_source(
     let has_tex = download_arxiv_eprint_if_available(&client, arxiv_id, &tex_dir).await?;
 
     if !metadata_ok && !has_pdf && !has_tex {
-        bail!("failed to reach arXiv for `{arxiv_id}` (offline or rate-limited)");
+        bail!(
+            "failed to reach arXiv for `{arxiv_id}` (offline or rate-limited){}",
+            crate::fetch::proxy_hint_suffix()
+        );
     }
 
     // Extract page text cache if born-digital PDF and no TeX
@@ -1067,11 +1070,12 @@ pub async fn add_url_pdf_with_options(
     let slug = resolve_pdf_source_slug(&index, &blobs_dir, stem, opts.explicit_id)?;
 
     let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
-    let resp = client
-        .get(parsed_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
+    let resp = client.get(parsed_url).send().await.with_context(|| {
+        format!(
+            "failed to fetch `{trimmed}`{}",
+            crate::fetch::proxy_hint_suffix()
+        )
+    })?;
     let status = resp.status();
     if !status.is_success() {
         bail!("HTTP {status} fetching `{trimmed}`");
@@ -1909,7 +1913,10 @@ pub async fn add_doi_source(
                 );
             }
             Err(e).with_context(|| {
-                format!("failed to fetch BibTeX for DOI `{doi}` (pass `--citation \"...\"` to register offline)")
+                format!(
+                    "failed to fetch BibTeX for DOI `{doi}` (pass `--citation \"...\"` to register offline){}",
+                    crate::fetch::proxy_hint_suffix()
+                )
             })
         }
     }
