@@ -144,6 +144,12 @@ fn render_blockers_section(ctx: &CardModalCtx<'_>) -> String {
             render_inline_math_text(msg)
         ));
     }
+    if blockers.len() > 8 {
+        rows.push_str(&format!(
+            r#"<div class="cm-flat-blocker mute">+{} more</div>"#,
+            blockers.len() - 8
+        ));
+    }
     format!(
         r#"<div class="cm-hr-sec">
   <div class="cm-hr-head"><span class="cm-hr-lbl">Blockers ({})</span></div>

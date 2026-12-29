@@ -376,6 +376,7 @@ fn is_local_only_ignored_path(rel: &str) -> bool {
     const PREFIXES: &[&str] = &[
         ".ledger/",
         ".autocrank/",
+        ".autocrank-tx-",
         ".autocrank-worktrees/",
         ".direnv/",
         ".lake/",
@@ -598,9 +599,26 @@ fn classify_active_claim(
             };
         }
         Some(PrimaryIssue::RefereeGap) => {
+            let human = ev_opt.and_then(|e| e.human_signoff.as_ref());
             let detail = ev_opt
-                .and_then(|e| e.referee.as_ref())
-                .filter(|r| st.matches_receipt_hash(&r.claim_hash))
+                .and_then(|e| {
+                    e.all_referee_passes()
+                        .into_iter()
+                        .find(|r| {
+                            r.verdict == RefereeVerdict::Gap
+                                && st.matches_receipt_hash(&r.claim_hash)
+                                && !human.is_some_and(|h| {
+                                    st.matches_receipt_hash(&h.claim_hash)
+                                        && !h.note.trim().is_empty()
+                                        && h.waives_gap_hash(&r.finding_hash())
+                                })
+                        })
+                        .or_else(|| {
+                            e.referee
+                                .as_ref()
+                                .filter(|r| st.matches_receipt_hash(&r.claim_hash))
+                        })
+                })
                 .and_then(|r| r.lead_finding(140))
                 .unwrap_or_else(|| "Open referee GAP on current hash.".into());
             return ClaimTier::SectionZero {
@@ -1586,6 +1604,9 @@ fn collect_source_dependents(
         });
         let mut direct_seeds: Vec<(String, String)> = Vec::new();
         for raw_src in &doc.frontmatter.sources {
+            if crate::identifiers::parse_spool_ref(raw_src).is_some() {
+                continue;
+            }
             let (sid, ex_opt) = parse_source_ref(raw_src);
             if let Some(ex_slug) = ex_opt {
                 direct_seeds.push((sid.to_string(), ex_slug.to_string()));

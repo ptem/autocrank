@@ -276,6 +276,7 @@ pub fn compute_effective_priorities(
 }
 
 /// Helper: is an upstream card (and its own ancestors) ready so downstream claims are unblocked?
+/// Iterative post-order traversal so arbitrarily deep dependency chains never overflow the stack.
 fn is_upstream_tree_ready(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
@@ -286,41 +287,62 @@ fn is_upstream_tree_ready(
     if let Some(&res) = memo.get(key) {
         return res;
     }
-    if !visiting.insert(key.clone()) {
-        return false;
-    }
-    let Some(td) = ws.threads.get(&key.thread) else {
-        visiting.remove(key);
-        return false;
-    };
-    let Some(doc) = td.claims.get(&key.card) else {
-        visiting.remove(key);
-        return false;
-    };
-    if doc.frontmatter.lifecycle != Lifecycle::Active {
-        visiting.remove(key);
-        memo.insert(key.clone(), false);
-        return false;
-    }
-    let Some(st) = eval.card(&key.thread, &key.card) else {
-        visiting.remove(key);
-        return false;
-    };
-
-    let self_ok = st.is_ready();
-
-    let deps_ok = self_ok
-        && doc.frontmatter.deps.iter().all(|raw| {
-            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
-                return is_spool_dep_ready(ws, mount, item_id);
+    let mut stack: Vec<(CardKey, bool)> = vec![(key.clone(), false)];
+    while let Some((cur, expanded)) = stack.pop() {
+        if memo.contains_key(&cur) {
+            if expanded {
+                visiting.remove(&cur);
             }
-            let (dt, dc) = parse_card_ref(&key.thread, raw);
-            is_upstream_tree_ready(ws, eval, &CardKey::new(dt, dc), memo, visiting)
-        });
-
-    visiting.remove(key);
-    memo.insert(key.clone(), deps_ok);
-    deps_ok
+            continue;
+        }
+        if !expanded {
+            if !visiting.insert(cur.clone()) {
+                continue;
+            }
+            let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+                visiting.remove(&cur);
+                continue;
+            };
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                visiting.remove(&cur);
+                memo.insert(cur, false);
+                continue;
+            }
+            let Some(st) = eval.card(&cur.thread, &cur.card) else {
+                visiting.remove(&cur);
+                continue;
+            };
+            if !st.is_ready() {
+                visiting.remove(&cur);
+                memo.insert(cur, false);
+                continue;
+            }
+            stack.push((cur.clone(), true));
+            for raw in doc.frontmatter.deps.iter().rev() {
+                if crate::identifiers::parse_spool_ref(raw).is_some() {
+                    continue;
+                }
+                let (dt, dc) = parse_card_ref(&cur.thread, raw);
+                let dk = CardKey::new(dt, dc);
+                if !memo.contains_key(&dk) && !visiting.contains(&dk) {
+                    stack.push((dk, false));
+                }
+            }
+        } else {
+            visiting.remove(&cur);
+            let deps_ok = ws.card(&cur.thread, &cur.card).is_some_and(|doc| {
+                doc.frontmatter.deps.iter().all(|raw| {
+                    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                        return is_spool_dep_ready(ws, mount, item_id);
+                    }
+                    let (dt, dc) = parse_card_ref(&cur.thread, raw);
+                    memo.get(&CardKey::new(dt, dc)).copied().unwrap_or(false)
+                })
+            });
+            memo.insert(cur, deps_ok);
+        }
+    }
+    memo.get(key).copied().unwrap_or(false)
 }
 
 /// True when an `@<mount>/<id>` spool dependency is mounted, pinned cleanly, not suspect,

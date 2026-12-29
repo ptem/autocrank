@@ -8,7 +8,7 @@ pub use templates::{default_agents_md, default_claude_md};
 use crate::merkle::evaluate_workspace;
 use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex};
 use crate::workspace::Workspace;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -177,20 +177,60 @@ pub fn write_harness_files(
         (".agents/hooks.json", agy_hooks_json()),
     ];
 
-    // Pre-validate and prepare all target contents in memory before writing any file so corrupt
-    // existing `.claude/settings.json` or `.agents/hooks.json` fails cleanly with zero partial writes.
+    // Pre-validate anchored parent chains, reject symlinks (including dangling ones), and prepare
+    // all target contents in memory before mutating anything via `FsTransaction` so corrupt JSON
+    // or filesystem errors leave zero half-upgraded harness state.
+    let root_canon = root
+        .canonicalize()
+        .with_context(|| format!("canonicalize workspace root {}", root.display()))?;
     let mut planned_writes: Vec<(PathBuf, String)> = Vec::new();
     for (rel, content) in files {
-        let dest = root.join(rel);
-        if dest.exists() && !force {
+        let rel_path = Path::new(rel);
+        let dest = if let Some(parent_rel) = rel_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| p.to_str())
+        {
+            let parent_dir = crate::workspace::verify_anchored_dir_chain(&root_canon, parent_rel)?;
+            let fname = rel_path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("invalid harness relative path `{rel}`"))?;
+            parent_dir.join(fname)
+        } else {
+            root_canon.join(rel)
+        };
+        let existing_file = match fs::symlink_metadata(&dest) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    bail!(
+                        "refusing symlink or non-regular harness file {}",
+                        dest.display()
+                    );
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", dest.display())),
+        };
+        if existing_file && !force {
             report.skipped.push(dest);
             continue;
         }
-        let final_content = if dest.exists() && force && rel == ".claude/settings.json" {
-            let existing_raw = fs::read_to_string(&dest)?;
+        let final_content = if existing_file && force && rel == ".claude/settings.json" {
+            let bytes = crate::workspace::read_regular_file_bounded(
+                &dest,
+                crate::workspace::MAX_WORKSPACE_TEXT_FILE_BYTES,
+            )?;
+            let existing_raw = String::from_utf8(bytes)
+                .with_context(|| format!("decode UTF-8 in {}", dest.display()))?;
             merge_claude_settings_json(&existing_raw, content)?
-        } else if dest.exists() && force && rel == ".agents/hooks.json" {
-            let existing_raw = fs::read_to_string(&dest)?;
+        } else if existing_file && force && rel == ".agents/hooks.json" {
+            let bytes = crate::workspace::read_regular_file_bounded(
+                &dest,
+                crate::workspace::MAX_WORKSPACE_TEXT_FILE_BYTES,
+            )?;
+            let existing_raw = String::from_utf8(bytes)
+                .with_context(|| format!("decode UTF-8 in {}", dest.display()))?;
             merge_agy_hooks_json(&existing_raw, content)?
         } else {
             content.to_string()
@@ -198,13 +238,15 @@ pub fn write_harness_files(
         planned_writes.push((dest, final_content));
     }
 
+    let mut tx = crate::workspace::FsTransaction::new(&root_canon);
     for (dest, final_content) in planned_writes {
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+            tx.create_dir_all(parent)?;
         }
-        crate::workspace::atomic_write_bytes(&dest, final_content.as_bytes())?;
+        tx.overwrite(&dest, final_content.as_bytes())?;
         report.written.push(dest);
     }
+    tx.commit();
 
     Ok(report)
 }
@@ -3559,6 +3601,56 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join(".claude/settings.json")).unwrap(),
             "{broken json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_harness_files_rejects_symlinks_secret_exfil_and_rolls_back_on_blocked_dir() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.json");
+        fs::write(&secret, r#"{"PROD_API_KEY": "sk-secret"}"#).unwrap();
+
+        // 1. Symlinked `.claude` directory outside workspace is rejected with zero outside writes.
+        let ws1 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws1.path().join(".claude")).unwrap();
+        assert!(write_harness_files(ws1.path(), "sym1", false).is_err());
+        assert!(
+            !outside.path().join("skills").exists(),
+            "must never write skills outside workspace via symlinked .claude"
+        );
+
+        // 2. Symlinked `.claude/settings.json` fails closed without exfiltrating secret.
+        let ws2 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws2.path().join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&secret, ws2.path().join(".claude/settings.json")).unwrap();
+        assert!(write_harness_files(ws2.path(), "sym2", true).is_err());
+        assert!(
+            fs::symlink_metadata(ws2.path().join(".claude/settings.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked settings.json must not be replaced with exfiltrated secret"
+        );
+
+        // 3. Dangling symlink `.claude/settings.json` fails closed even with force=false.
+        let ws3 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws3.path().join(".claude")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing.json"),
+            ws3.path().join(".claude/settings.json"),
+        )
+        .unwrap();
+        assert!(write_harness_files(ws3.path(), "sym3", false).is_err());
+
+        // 4. Regular file blocking `.agents` fails closed without leaving half-written `AGENTS.md`.
+        let ws4 = tempfile::tempdir().unwrap();
+        fs::write(ws4.path().join("AGENTS.md"), "custom user agents doc").unwrap();
+        fs::write(ws4.path().join(".agents"), "blocker file").unwrap();
+        assert!(write_harness_files(ws4.path(), "sym4", true).is_err());
+        assert_eq!(
+            fs::read_to_string(ws4.path().join("AGENTS.md")).unwrap(),
+            "custom user agents doc"
         );
     }
 }

@@ -3,7 +3,9 @@ use super::{
     expand_lakefile_candidates_on_disk, is_valid_lean_decl_name, module_derived_root,
     module_to_rel_lean, resolve_lean_workdir, workspace_rel_path,
 };
-use crate::fsutil::{safe_join, sha256_bytes};
+use crate::fsutil::{
+    MAX_WORKSPACE_TEXT_FILE_BYTES, read_regular_file_bounded, safe_join, sha256_bytes,
+};
 use crate::model::{CheckKind, CheckSpec};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -327,13 +329,15 @@ impl LeanEvalCache {
         if let Some(entry) = self.lean_files.get(canon_path) {
             return entry.clone();
         }
-        let info = fs::read(canon_path).ok().map(|bytes| {
-            let sha256 = sha256_bytes(&bytes);
-            let imports = std::str::from_utf8(&bytes)
-                .map(parse_lean_imports_fast)
-                .unwrap_or_default();
-            CachedLeanFile { sha256, imports }
-        });
+        let info = read_regular_file_bounded(canon_path, MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .ok()
+            .map(|bytes| {
+                let sha256 = sha256_bytes(&bytes);
+                let imports = std::str::from_utf8(&bytes)
+                    .map(parse_lean_imports_fast)
+                    .unwrap_or_default();
+                CachedLeanFile { sha256, imports }
+            });
         self.lean_files
             .insert(canon_path.to_path_buf(), info.clone());
         info
@@ -343,7 +347,9 @@ impl LeanEvalCache {
         if let Some(entry) = self.non_lean_sha.get(path) {
             return entry.clone();
         }
-        let sha = fs::read(path).ok().map(|b| sha256_bytes(&b));
+        let sha = read_regular_file_bounded(path, MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .ok()
+            .map(|b| sha256_bytes(&b));
         self.non_lean_sha.insert(path.to_path_buf(), sha.clone());
         sha
     }

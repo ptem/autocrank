@@ -762,12 +762,30 @@ fn merge_referee_passes(
         }
     }
 
+    let check_match_rank = |r: &RefereeRecord| -> u8 {
+        let Some(cur) = ctx.current_check_hashes else {
+            return 0;
+        };
+        if cur.is_empty() {
+            return 0;
+        }
+        if r.check_file_hashes == *cur {
+            2
+        } else if !r.check_file_hashes.is_empty() {
+            // Preserve concrete mismatching check hashes ahead of empty legacy passes so a newer
+            // unhashed legacy receipt never masks an unreviewed bound-check modification.
+            1
+        } else {
+            0
+        }
+    };
     let governing = deduped
         .iter()
         .max_by(|a, b| {
             a.verdict
                 .severity()
                 .cmp(&b.verdict.severity())
+                .then_with(|| check_match_rank(a).cmp(&check_match_rank(b)))
                 .then_with(|| a.recorded_at.cmp(&b.recorded_at))
                 .then_with(|| cmp_referee_pass_tie(a, b))
         })

@@ -1255,15 +1255,25 @@ fn e2e_next_for_prereqs_priority_and_source_edit_cli() {
         "audit --json must expose per-card interface_hash: {aud_cards:?}"
     );
 
-    // 3. Record a referee receipt on `main/leaf` via fenced stdin, then test `source edit` dependent-card guard
-    let rc = run_ac_stdin(
+    // 3. Non-TTY piped `referee record --stdin` with `VERDICT: PASS` must be refused, while
+    //    `VERDICT: GAP` records cleanly without a TTY; then test `source edit` dependent-card guard.
+    let rc_pass_blocked = run_ac_stdin(
         root,
         &["referee", "record", "main", "leaf", "--reviewer", "e2e-ref"],
         "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: PASS\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Verified.\n```\n",
     );
     assert!(
+        !rc_pass_blocked.status.success(),
+        "non-TTY piped `referee record` with VERDICT: PASS must fail closed"
+    );
+    let rc = run_ac_stdin(
+        root,
+        &["referee", "record", "main", "leaf", "--reviewer", "e2e-ref"],
+        "```autocrank-verdict\nVERDICT: GAP\nPROOF_AUDIT: FAIL\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: PASS\nCRITICAL_ERRORS: none\nGAPS:\n- Missing boundary case in [P:1].\nSUMMARY: Needs boundary case.\n```\n",
+    );
+    assert!(
         rc.status.success(),
-        "referee record failed:\n{}",
+        "referee record GAP failed:\n{}",
         String::from_utf8_lossy(&rc.stderr)
     );
 

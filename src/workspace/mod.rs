@@ -5,7 +5,8 @@ mod git_paths;
 mod init;
 
 pub(crate) use crate::fsutil::{
-    FenceState, is_h2_heading, match_h2_keyword, serialize_toml_frontmatter,
+    FenceState, FsTransaction, MAX_WORKSPACE_TEXT_FILE_BYTES, is_h2_heading, match_h2_keyword,
+    read_regular_file_bounded, serialize_toml_frontmatter, verify_anchored_dir_chain,
     write_new_file_exclusive,
 };
 pub use crate::fsutil::{
@@ -1095,7 +1096,15 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
-    let notes_dir = root.join("threads").join(thread).join("notes");
+    let thread_dir = crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}"))?;
+    let thread_toml = thread_dir.join("thread.toml");
+    if !fs::symlink_metadata(&thread_toml)
+        .is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+    {
+        bail!("unknown thread `{thread}`");
+    }
+    let notes_dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/notes"))?;
     fs::create_dir_all(&notes_dir)?;
     let trimmed = name.trim();
     let trimmed_path = Path::new(trimmed);
@@ -1120,11 +1129,20 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
     let slug = unique_slug_in(&notes_dir, &slugify(base), ext);
     let fname = format!("{slug}{ext}");
     let path = notes_dir.join(&fname);
+    let tex_title = trimmed
+        .replace('\\', "\\textbackslash{}")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+        .replace('_', "\\_")
+        .replace('%', "\\%")
+        .replace('&', "\\&")
+        .replace('#', "\\#")
+        .replace('$', "\\$");
     let content = match ext {
         ".tex" => format!(
             "\\documentclass[11pt]{{article}}\n\
              \\usepackage{{amsmath,amssymb,amsthm}}\n\
-             \\title{{{trimmed}}}\n\
+             \\title{{{tex_title}}}\n\
              \\begin{{document}}\n\
              \\maketitle\n\n\
              \\end{{document}}\n"
@@ -1196,7 +1214,13 @@ pub fn update_claim_link(
     let cards_dir =
         crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))?;
     let path = cards_dir.join(format!("{claim}.md"));
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let raw_bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .with_context(|| format!("read {}", path.display()))?;
+    let raw = String::from_utf8(raw_bytes)
+        .with_context(|| format!("decode UTF-8 in {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
     let old_fm = fm.clone();
     if field == CardLinkField::LeanFile {
@@ -2076,25 +2100,7 @@ pub(crate) fn apply_card_statement_lock_to_evidence(
             .is_some_and(|old| old != cur_sh.as_str());
         let iface_broken =
             ev.locked_interface_hash.is_some() && ev.locked_interface_hash != interface_hash;
-        let lean_broken = ev.locked_lean_signatures.iter().any(|(cid, pinned)| {
-            let spec_present = doc
-                .frontmatter
-                .checks
-                .iter()
-                .any(|c| c.id == *cid && c.kind == CheckKind::FormalProof);
-            if !spec_present {
-                return true;
-            }
-            ev.checks.get(cid).is_some_and(|rec| {
-                rec.kind == CheckKind::FormalProof
-                    && rec.passed
-                    && rec
-                        .lean_signature
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|cur| cur != pinned.trim())
-            })
-        });
+        let lean_broken = crate::model::lean_sig_lock_status(doc, ev).0;
 
         // Unbroken existing lock: strictly additive backfill only (never evict or overwrite
         // existing pinned Lean signatures when a check is temporarily stale or failing).

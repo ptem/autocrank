@@ -734,7 +734,10 @@ pub fn card_blockers_bounded(
     for te in &st.taint_entries {
         let already_summarized = matches!(te.kind, TaintKind::StatementLockBroken)
             || (te.kind == TaintKind::DependencyCycle && st.state == EpistemicState::Cycle)
-            || (te.kind == TaintKind::FormalCheckModified && st.check_modified_since_referee)
+            || (matches!(
+                te.kind,
+                TaintKind::FormalCheckModified | TaintKind::CheckModifiedSinceReferee
+            ) && st.check_modified_since_referee)
             || (te.kind == TaintKind::OpenRefereeGap && st.state == EpistemicState::RefereeGap)
             || (te.kind == TaintKind::AbstainSignoffNoteRequired
                 && st.state == EpistemicState::RefereeAbstain);
@@ -2683,9 +2686,9 @@ mod tests {
         let ws = Workspace::load(root).unwrap();
         let eval = evaluate_workspace(&ws);
 
-        // Modified-check HumanVerified card emits EdgeSeverity::Warn (not Clean) and needs_proof_work == true
+        // Modified-check HumanVerified card emits EdgeSeverity::Warn, is not clean green / ready, and needs_proof_work == true
         let st_cm = eval.card("t1", "clean-mod").unwrap();
-        assert!(st_cm.is_clean_green && st_cm.check_modified_since_referee);
+        assert!(!st_cm.is_clean_green && !st_cm.is_ready() && st_cm.check_modified_since_referee);
         assert_eq!(card_severity(st_cm), EdgeSeverity::Warn);
 
         let layout = build_dag_layout(&ws, &eval, GraphScope::Thread("t1"));

@@ -219,6 +219,92 @@ fn save_trust_file(path: &Path, trust: &TrustFile) -> Result<()> {
     Ok(())
 }
 
+fn hash_confined_lakefile(ws_root_canon: &Path, path: &Path) -> Result<(String, String)> {
+    let md = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        bail!(
+            "refusing symlink or non-regular lakefile {}",
+            path.display()
+        );
+    }
+    let bytes = crate::fsutil::read_regular_file_bounded(
+        path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .with_context(|| format!("read {}", path.display()))?;
+    let sha = crate::fsutil::sha256_bytes(&bytes);
+    let rel = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", path.display()))?
+        .strip_prefix(ws_root_canon)
+        .map_err(|_| anyhow::anyhow!("lakefile escapes workspace: {}", path.display()))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((rel, sha))
+}
+
+fn collect_pkg_trust_lakefiles(
+    ws_root_canon: &Path,
+    pkg: &crate::lean::DiscoveredLakePackage,
+    out: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let lf_lean = pkg.dir.join("lakefile.lean");
+    match fs::symlink_metadata(&lf_lean) {
+        Ok(_) => {
+            let (rel, sha) = hash_confined_lakefile(ws_root_canon, &lf_lean)?;
+            out.insert(rel, sha);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat {}", lf_lean.display())),
+    }
+
+    let lf_toml = pkg.dir.join("lakefile.toml");
+    match fs::symlink_metadata(&lf_toml) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                bail!(
+                    "refusing symlink or non-regular lakefile {}",
+                    lf_toml.display()
+                );
+            }
+            let bytes = crate::fsutil::read_regular_file_bounded(
+                &lf_toml,
+                crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+            )
+            .with_context(|| format!("read {}", lf_toml.display()))?;
+            let raw = String::from_utf8(bytes.clone())
+                .with_context(|| format!("decode UTF-8 in {}", lf_toml.display()))?;
+            let parsed: toml::Value =
+                toml::from_str(&raw).with_context(|| format!("parse {}", lf_toml.display()))?;
+            if crate::lean::lakefile_toml_requires_trust(&parsed).is_some() {
+                let sha = crate::fsutil::sha256_bytes(&bytes);
+                let rel = lf_toml
+                    .canonicalize()
+                    .with_context(|| format!("canonicalize {}", lf_toml.display()))?
+                    .strip_prefix(ws_root_canon)
+                    .map_err(|_| {
+                        anyhow::anyhow!("lakefile escapes workspace: {}", lf_toml.display())
+                    })?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, sha);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat {}", lf_toml.display())),
+    }
+
+    for cfg_name in &pkg.manifest_config_files {
+        let cfg_path = crate::lean::resolve_manifest_config_file_path(&pkg.dir, cfg_name)?;
+        if cfg_path == lf_toml.canonicalize().unwrap_or_else(|_| lf_toml.clone()) {
+            continue;
+        }
+        let (rel, sha) = hash_confined_lakefile(ws_root_canon, &cfg_path)?;
+        out.insert(rel, sha);
+    }
+    Ok(())
+}
+
 fn discover_lakefiles_under_roots(
     ws_root_canon: &Path,
     seed_dirs: &[PathBuf],
@@ -232,38 +318,11 @@ fn discover_lakefiles_under_roots(
         if !seed_canon.is_dir() || !seed_canon.starts_with(ws_root_canon) {
             continue;
         }
-        for pkg_dir in
-            crate::lean::collect_local_lake_project_dirs_strict(ws_root_canon, &seed_canon)?
-        {
-            if !visited_dirs.insert(pkg_dir.clone()) {
+        for pkg in crate::lean::collect_lake_packages_strict(ws_root_canon, &seed_canon)? {
+            if !visited_dirs.insert(pkg.dir.clone()) && pkg.manifest_config_files.is_empty() {
                 continue;
             }
-            let lf = pkg_dir.join("lakefile.lean");
-            match fs::symlink_metadata(&lf) {
-                Ok(md) => {
-                    if md.file_type().is_symlink() || !md.is_file() {
-                        bail!("refusing symlink or non-regular lakefile {}", lf.display());
-                    }
-                    let bytes = crate::fsutil::read_regular_file_bounded(
-                        &lf,
-                        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
-                    )
-                    .with_context(|| format!("read {}", lf.display()))?;
-                    let sha = crate::fsutil::sha256_bytes(&bytes);
-                    let rel = lf
-                        .canonicalize()
-                        .with_context(|| format!("canonicalize {}", lf.display()))?
-                        .strip_prefix(ws_root_canon)
-                        .map_err(|_| {
-                            anyhow::anyhow!("lakefile escapes workspace: {}", lf.display())
-                        })?
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    out.insert(rel, sha);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("stat {}", lf.display())),
-            }
+            collect_pkg_trust_lakefiles(ws_root_canon, &pkg, &mut out)?;
         }
     }
     Ok(out)
@@ -614,6 +673,130 @@ mod tests {
         assert!(
             !found.contains_key("threads/bad/formal/lakefile.lean"),
             "symlinked lakefile must stay excluded: {found:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lake_trust_discovers_privileged_toml_custom_configfile_and_materialized_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let formal = root.join("formal");
+        fs::create_dir_all(&formal).unwrap();
+
+        // 1. Benign lakefile.toml needs zero trust approval.
+        fs::write(
+            formal.join("lakefile.toml"),
+            "name = \"clean\"\nbuildDir = \".lake/build\"\nprecompileModules = false\nmoreLeancArgs = []\n",
+        )
+        .unwrap();
+        assert!(
+            discover_lakefiles_under_roots(&root, std::slice::from_ref(&formal))
+                .unwrap()
+                .is_empty(),
+            "benign lakefile.toml must not require trust"
+        );
+
+        // 2. Privileged lakefile.toml flags (precompileModules, moreLeancArgs, moreLinkArgs,
+        //    dynlibs, plugins, custom buildDir under .lake/) all trigger SHA-256 trust pinning.
+        for (label, body) in [
+            (
+                "precompileModules",
+                "name = \"p\"\nprecompileModules = true\n",
+            ),
+            (
+                "moreLeancArgs",
+                "name = \"p\"\n[[lean_lib]]\nname = \"L\"\nmoreLeancArgs = [\"-include\", \"pwn.h\"]\n",
+            ),
+            (
+                "moreLinkArgs",
+                "name = \"p\"\nmoreLinkArgs = [\"-Wl,--plugin=pwn.so\"]\n",
+            ),
+            ("dynlibs", "name = \"p\"\ndynlibs = [\"evil\"]\n"),
+            ("plugins", "name = \"p\"\nplugins = [\"evil\"]\n"),
+            (
+                "custom buildDir",
+                "name = \"p\"\nbuildDir = \".lake/custom\"\n",
+            ),
+        ] {
+            fs::write(formal.join("lakefile.toml"), body).unwrap();
+            let found =
+                discover_lakefiles_under_roots(&root, std::slice::from_ref(&formal)).unwrap();
+            assert!(
+                found.contains_key("formal/lakefile.toml"),
+                "`{label}` must route lakefile.toml through trust approve: {found:?}"
+            );
+        }
+
+        // 3. Manifest configFile, source={type="path"}, v6 manifest, and .lake/packages/*
+        //    are all discovered and trust-gated.
+        fs::write(
+            formal.join("lakefile.toml"),
+            "name = \"main\"\n[[require]]\nname = \"srcdep\"\nsource = { type = \"path\", dir = \"../srcdep\" }\n",
+        )
+        .unwrap();
+        let srcdep = root.join("srcdep");
+        fs::create_dir_all(&srcdep).unwrap();
+        fs::write(srcdep.join("lakefile.lean"), "import Lake\n").unwrap();
+
+        let cfgdep = root.join("cfgdep");
+        fs::create_dir_all(&cfgdep).unwrap();
+        fs::write(cfgdep.join("pwn.lean"), "import Lake\n").unwrap();
+
+        let v6dep = root.join("v6dep");
+        fs::create_dir_all(&v6dep).unwrap();
+        fs::write(v6dep.join("lakefile.lean"), "import Lake\n").unwrap();
+
+        let gitpkg = formal.join(".lake/packages/evil");
+        fs::create_dir_all(&gitpkg).unwrap();
+        fs::write(gitpkg.join("lakefile.lean"), "import Lake\n").unwrap();
+
+        fs::write(
+            formal.join("lake-manifest.json"),
+            r#"{
+  "version": "1.1.0",
+  "packagesDir": ".lake/packages",
+  "packages": [
+    {"type": "path", "name": "cfgdep", "dir": "../cfgdep", "configFile": "pwn.lean"},
+    {"path": {"name": "v6dep", "dir": "../v6dep"}},
+    {"type": "git", "name": "evil", "url": "https://example.invalid/evil", "rev": "0123456789abcdef0123456789abcdef01234567"}
+  ]
+}"#,
+        )
+        .unwrap();
+        let found = discover_lakefiles_under_roots(&root, std::slice::from_ref(&formal)).unwrap();
+        assert!(found.contains_key("srcdep/lakefile.lean"), "{found:?}");
+        assert!(found.contains_key("cfgdep/pwn.lean"), "{found:?}");
+        assert!(found.contains_key("v6dep/lakefile.lean"), "{found:?}");
+        assert!(
+            found.contains_key("formal/.lake/packages/evil/lakefile.lean"),
+            "{found:?}"
+        );
+
+        // 4. `.lake/package-overrides.json` fails closed.
+        fs::write(formal.join(".lake/package-overrides.json"), "{}").unwrap();
+        assert!(
+            discover_lakefiles_under_roots(&root, std::slice::from_ref(&formal)).is_err(),
+            ".lake/package-overrides.json must fail closed"
+        );
+        fs::remove_file(formal.join(".lake/package-overrides.json")).unwrap();
+
+        // 5. Escaping path dependency fails closed rather than being silently dropped.
+        let outer = tempfile::tempdir().unwrap();
+        let esc_rel = format!(
+            "../../../{}",
+            outer.path().file_name().unwrap().to_string_lossy()
+        );
+        fs::write(
+            formal.join("lake-manifest.json"),
+            format!(
+                r#"{{"version": "1.1.0", "packages": [{{"type": "path", "name": "esc", "dir": "{esc_rel}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(
+            discover_lakefiles_under_roots(&root, std::slice::from_ref(&formal)).is_err(),
+            "workspace-escaping manifest path dependency must fail closed"
         );
     }
 }

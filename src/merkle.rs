@@ -57,32 +57,38 @@ impl WorkspaceEvaluation {
 }
 
 /// Find every card participating in a directed dependency cycle (SCC of size >= 2 or self-loop)
-/// over non-`DeadEnd` `deps` edges in deterministic O(V + E) time using Tarjan's SCC algorithm.
+/// over non-`DeadEnd` `deps` edges in deterministic O(V + E) time using iterative Tarjan's SCC.
 pub(crate) fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
-    struct Tarjan<'a> {
+    struct TarjanFrame {
+        v: CardKey,
+        idx: usize,
+        deps: Vec<CardKey>,
+        next_dep: usize,
+        self_loop: bool,
+    }
+    struct TarjanState<'a> {
         ws: &'a Workspace,
         next_index: usize,
         indices: BTreeMap<CardKey, usize>,
         lowlink: BTreeMap<CardKey, usize>,
-        stack: Vec<CardKey>,
+        scc_stack: Vec<CardKey>,
         on_stack: BTreeSet<CardKey>,
         cycles: BTreeSet<CardKey>,
     }
 
-    impl Tarjan<'_> {
-        fn strongconnect(&mut self, v: &CardKey) {
+    impl TarjanState<'_> {
+        fn push_node(&mut self, v: CardKey, call_stack: &mut Vec<TarjanFrame>) {
             let idx = self.next_index;
             self.next_index += 1;
             self.indices.insert(v.clone(), idx);
             self.lowlink.insert(v.clone(), idx);
-            self.stack.push(v.clone());
+            self.scc_stack.push(v.clone());
             self.on_stack.insert(v.clone());
-
-            let mut self_loop = false;
+            let mut deps = Vec::new();
             if let Some(doc) = self.ws.card(&v.thread, &v.card)
                 && doc.frontmatter.kind != CardKind::DeadEnd
             {
-                let mut deps: Vec<CardKey> = doc
+                deps = doc
                     .frontmatter
                     .deps
                     .iter()
@@ -93,65 +99,86 @@ pub(crate) fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
                     .collect();
                 deps.sort();
                 deps.dedup();
-                for w in deps {
-                    if w == *v {
-                        self_loop = true;
-                    }
-                    if !self.indices.contains_key(&w) {
-                        self.strongconnect(&w);
-                        if let Some(w_low) = self.lowlink.get(&w).copied()
-                            && let Some(v_low) = self.lowlink.get_mut(v)
-                            && w_low < *v_low
-                        {
-                            *v_low = w_low;
-                        }
-                    } else if self.on_stack.contains(&w)
-                        && let Some(w_idx) = self.indices.get(&w).copied()
-                        && let Some(v_low) = self.lowlink.get_mut(v)
-                        && w_idx < *v_low
-                    {
-                        *v_low = w_idx;
-                    }
-                }
             }
+            call_stack.push(TarjanFrame {
+                v,
+                idx,
+                deps,
+                next_dep: 0,
+                self_loop: false,
+            });
+        }
 
-            if self.lowlink.get(v).copied() == Some(idx) {
+        fn finish_frame(&mut self, finished: TarjanFrame, parent: Option<&CardKey>) {
+            let finished_low = self.lowlink.get(&finished.v).copied();
+            if finished_low == Some(finished.idx) {
                 let mut scc = Vec::new();
-                while let Some(w) = self.stack.pop() {
+                while let Some(w) = self.scc_stack.pop() {
                     self.on_stack.remove(&w);
-                    let done = w == *v;
+                    let done = w == finished.v;
                     scc.push(w);
                     if done {
                         break;
                     }
                 }
-                if scc.len() >= 2 || self_loop {
-                    for node in scc {
-                        self.cycles.insert(node);
+                if scc.len() >= 2 || finished.self_loop {
+                    self.cycles.extend(scc);
+                }
+            }
+            if let Some(pv) = parent
+                && let Some(child_low) = finished_low
+                && let Some(p_low) = self.lowlink.get_mut(pv)
+                && child_low < *p_low
+            {
+                *p_low = child_low;
+            }
+        }
+
+        fn visit_iterative(&mut self, root: CardKey) {
+            let mut call_stack = Vec::new();
+            self.push_node(root, &mut call_stack);
+            while let Some(frame) = call_stack.last_mut() {
+                if frame.next_dep < frame.deps.len() {
+                    let w = frame.deps[frame.next_dep].clone();
+                    frame.next_dep += 1;
+                    if w == frame.v {
+                        frame.self_loop = true;
                     }
+                    if !self.indices.contains_key(&w) {
+                        self.push_node(w, &mut call_stack);
+                    } else if self.on_stack.contains(&w)
+                        && let Some(w_idx) = self.indices.get(&w).copied()
+                        && let Some(v_low) = self.lowlink.get_mut(&frame.v)
+                        && w_idx < *v_low
+                    {
+                        *v_low = w_idx;
+                    }
+                } else if let Some(finished) = call_stack.pop() {
+                    let parent = call_stack.last().map(|p| &p.v);
+                    self.finish_frame(finished, parent);
                 }
             }
         }
     }
 
-    let mut tarjan = Tarjan {
+    let mut state = TarjanState {
         ws,
         next_index: 0,
         indices: BTreeMap::new(),
         lowlink: BTreeMap::new(),
-        stack: Vec::new(),
+        scc_stack: Vec::new(),
         on_stack: BTreeSet::new(),
         cycles: BTreeSet::new(),
     };
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
-            let key = CardKey::new(t_slug, c_id);
-            if !tarjan.indices.contains_key(&key) {
-                tarjan.strongconnect(&key);
+            let root = CardKey::new(t_slug, c_id);
+            if !state.indices.contains_key(&root) {
+                state.visit_iterative(root);
             }
         }
     }
-    tarjan.cycles
+    state.cycles
 }
 
 struct CachedProofResolution {
@@ -306,8 +333,7 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
             let key = CardKey::new(t_slug, c_id);
-            let mut visiting = BTreeSet::new();
-            derive_card(&derive_ctx, &key, &mut visiting, &mut all_states);
+            derive_card(&derive_ctx, &key, &mut all_states);
         }
     }
 
@@ -596,7 +622,26 @@ fn hash_card_sources(
 /// - For `Definition` and `Example`: also hashes direct `deps`' `interface_hash`es and `sources`.
 /// - For `Claim`: hashes direct `Definition` `deps`' `interface_hash`es only (omitting `Claim.sources`
 ///   and `DEF`s behind `Claim` `deps` so lock-before-prove and upstream proof refactors never cascade).
-fn compute_interface_hash(
+fn interface_hash_deps_for(ws: &Workspace, key: &CardKey) -> Vec<CardKey> {
+    let Some(claim) = ws.card(&key.thread, &key.card) else {
+        return Vec::new();
+    };
+    let kind = claim.frontmatter.kind;
+    if kind == CardKind::DeadEnd || claim.frontmatter.deps.is_empty() {
+        return Vec::new();
+    }
+    sorted_dep_keys(&key.thread, &claim.frontmatter.deps)
+        .into_iter()
+        .filter(|dk| {
+            matches!(kind, CardKind::Definition | CardKind::Example)
+                || ws
+                    .card(&dk.thread, &dk.card)
+                    .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
+        })
+        .collect()
+}
+
+fn compute_interface_hash_leaf(
     ws: &Workspace,
     key: &CardKey,
     cache: &mut BTreeMap<CardKey, String>,
@@ -647,18 +692,17 @@ fn compute_interface_hash(
     }
 
     if kind != CardKind::DeadEnd && !claim.frontmatter.deps.is_empty() {
-        let dep_keys = sorted_dep_keys(&key.thread, &claim.frontmatter.deps);
-        let mut dep_entries: Vec<(String, String)> = dep_keys
-            .iter()
-            .filter(|dk| {
-                matches!(kind, CardKind::Definition | CardKind::Example)
-                    || ws
-                        .card(&dk.thread, &dk.card)
-                        .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
-            })
+        let mut dep_entries: Vec<(String, String)> = interface_hash_deps_for(ws, key)
+            .into_iter()
             .map(|dk| {
-                let ih = compute_interface_hash(ws, dk, cache, cycles);
-                (dk.card.clone(), ih)
+                let ih = if cycles.contains(&dk) {
+                    "CYCLE".to_string()
+                } else if let Some(h) = cache.get(&dk) {
+                    h.clone()
+                } else {
+                    format!("MISSING:{dk}")
+                };
+                (dk.card, ih)
             })
             .collect();
         dep_entries.sort();
@@ -693,6 +737,44 @@ fn compute_interface_hash(
     let digest = hex::encode(hasher.finalize());
     cache.insert(key.clone(), digest.clone());
     digest
+}
+
+fn compute_interface_hash(
+    ws: &Workspace,
+    key: &CardKey,
+    cache: &mut BTreeMap<CardKey, String>,
+    cycles: &BTreeSet<CardKey>,
+) -> String {
+    let mut stack: Vec<(CardKey, bool)> = vec![(key.clone(), false)];
+    while let Some((cur, expanded)) = stack.pop() {
+        if cache.contains_key(&cur) {
+            continue;
+        }
+        if cycles.contains(&cur) {
+            cache.insert(cur, "CYCLE".to_string());
+            continue;
+        }
+        if !expanded {
+            if ws.card(&cur.thread, &cur.card).is_none() {
+                continue;
+            }
+            stack.push((cur.clone(), true));
+            for dk in interface_hash_deps_for(ws, &cur).into_iter().rev() {
+                if !cache.contains_key(&dk) && !cycles.contains(&dk) {
+                    stack.push((dk, false));
+                }
+            }
+        } else {
+            compute_interface_hash_leaf(ws, &cur, cache, cycles);
+        }
+    }
+    if cycles.contains(key) {
+        "CYCLE".to_string()
+    } else if let Some(h) = cache.get(key) {
+        h.clone()
+    } else {
+        format!("MISSING:{key}")
+    }
 }
 
 /// Canonical length-prefixed `autocrank-merkle-v2` card hash: binds `interface_hash`, `## Proof`,
@@ -798,9 +880,7 @@ fn compute_hash_v2(
     digest
 }
 
-/// Legacy `autocrank-merkle-v1` card hash (folds full upstream `merkle_hash` and `source_notation`)
-/// retained strictly for read-time backward compatibility, 3-way merges, and `migrate-hashes` restamping.
-fn compute_hash_v1(
+fn compute_hash_v1_leaf(
     ws: &Workspace,
     key: &CardKey,
     opts: HashOptions,
@@ -845,6 +925,15 @@ fn compute_hash_v1(
     }
 
     let dep_keys = sorted_dep_keys(&key.thread, &claim.frontmatter.deps);
+    let lookup_dep_hash = |dk: &CardKey, hashes: &BTreeMap<CardKey, String>| -> String {
+        if cycles.contains(dk) {
+            "CYCLE".to_string()
+        } else if let Some(h) = hashes.get(dk) {
+            h.clone()
+        } else {
+            format!("MISSING:{dk}")
+        }
+    };
 
     if opts.thread_qualified_deps {
         let mut labeled: Vec<(String, CardKey)> = dep_keys
@@ -857,7 +946,7 @@ fn compute_hash_v1(
                 hasher.update(b"\nDEAD_DEP:");
                 hasher.update(dep_label.as_bytes());
             } else {
-                let dh = compute_hash_v1(ws, dk, opts, hashes, cycles, proof_cache);
+                let dh = lookup_dep_hash(dk, hashes);
                 hasher.update(b"\nDEP:");
                 hasher.update(dep_label.as_bytes());
                 hasher.update(b"=");
@@ -875,7 +964,7 @@ fn compute_hash_v1(
         let mut dep_entries: Vec<(String, String)> = dep_keys
             .iter()
             .map(|dk| {
-                let dh = compute_hash_v1(ws, dk, opts, hashes, cycles, proof_cache);
+                let dh = lookup_dep_hash(dk, hashes);
                 (dk.card.clone(), dh)
             })
             .collect();
@@ -911,6 +1000,49 @@ fn compute_hash_v1(
     let digest = hex::encode(hasher.finalize());
     hashes.insert(key.clone(), digest.clone());
     digest
+}
+
+/// Legacy `autocrank-merkle-v1` card hash (folds full upstream `merkle_hash` and `source_notation`)
+/// retained strictly for read-time backward compatibility, 3-way merges, and `migrate-hashes` restamping.
+fn compute_hash_v1(
+    ws: &Workspace,
+    key: &CardKey,
+    opts: HashOptions,
+    hashes: &mut BTreeMap<CardKey, String>,
+    cycles: &BTreeSet<CardKey>,
+    proof_cache: &mut ProofHashCache,
+) -> String {
+    let mut stack: Vec<(CardKey, bool)> = vec![(key.clone(), false)];
+    while let Some((cur, expanded)) = stack.pop() {
+        if hashes.contains_key(&cur) || cycles.contains(&cur) {
+            continue;
+        }
+        if !expanded {
+            let Some(claim) = ws.card(&cur.thread, &cur.card) else {
+                continue;
+            };
+            stack.push((cur.clone(), true));
+            if claim.frontmatter.kind != CardKind::DeadEnd {
+                for dk in sorted_dep_keys(&cur.thread, &claim.frontmatter.deps)
+                    .into_iter()
+                    .rev()
+                {
+                    if !hashes.contains_key(&dk) && !cycles.contains(&dk) {
+                        stack.push((dk, false));
+                    }
+                }
+            }
+        } else {
+            compute_hash_v1_leaf(ws, &cur, opts, hashes, cycles, proof_cache);
+        }
+    }
+    if cycles.contains(key) {
+        "CYCLE".to_string()
+    } else if let Some(h) = hashes.get(key) {
+        h.clone()
+    } else {
+        format!("MISSING:{key}")
+    }
 }
 
 fn hash_single_convention_entry(
@@ -1141,6 +1273,17 @@ fn hash_excerpt_extras(
     }
 }
 
+fn lean_signature_matches_target(sig: &str, target: &str) -> bool {
+    let trimmed = sig.trim();
+    let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let Some(rest) = without_at.strip_prefix(target) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(".{")
+        || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '{' | '(' | '['))
+}
+
 /// Validate that a stored `CheckReceipt` matches the declared `CheckSpec` metadata (`kind`,
 /// `spec_hash` when present) and, for passing `formal_proof` checks, carries standard Lean axioms.
 pub fn is_check_receipt_valid_for_spec(spec: &CheckSpec, rec: &CheckReceipt) -> bool {
@@ -1161,6 +1304,25 @@ pub fn is_check_receipt_valid_for_spec(spec: &CheckSpec, rec: &CheckReceipt) -> 
             .all(|a| crate::lean::STANDARD_LEAN_AXIOMS.contains(&a.as_str()))
         {
             return false;
+        }
+        if rec.spec_hash.is_none() {
+            if spec.fresh_checker {
+                return false;
+            }
+            if let Some(target) = spec
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(sig) = rec
+                    .lean_signature
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && !lean_signature_matches_target(sig, target)
+            {
+                return false;
+            }
         }
     }
     true
@@ -1935,13 +2097,12 @@ fn validate_card_references(
     }
 }
 
-/// Phase 2 of `derive_card`: recursively derive upstream deps and propagate typed taints.
+/// Read already-derived upstream dependencies and propagate typed taints for `derive_card`.
 fn propagate_upstream_taints(
     ctx: &DeriveContext<'_>,
     key: &CardKey,
     claim: &ClaimDoc,
-    visiting: &mut BTreeSet<CardKey>,
-    states: &mut BTreeMap<CardKey, DerivedClaimState>,
+    states: &BTreeMap<CardKey, DerivedClaimState>,
     acc: &mut CardTaintAcc,
 ) {
     let kind = claim.frontmatter.kind;
@@ -1974,7 +2135,6 @@ fn propagate_upstream_taints(
         if kind == CardKind::DeadEnd {
             continue;
         }
-        derive_card(ctx, &dk, visiting, states);
         let Some(up) = states.get(&dk) else {
             continue;
         };
@@ -2000,6 +2160,7 @@ fn propagate_upstream_taints(
             continue;
         }
         let dep_is_pending = !up_clean_role
+            && !up.has_failed_check
             && matches!(
                 up.state,
                 EpistemicState::Untested | EpistemicState::NeedsReferee | EpistemicState::Stale
@@ -2063,7 +2224,13 @@ fn propagate_upstream_taints(
                 && matches!(
                     ut.kind,
                     TaintKind::UpstreamStatus | TaintKind::UpstreamPending
-                ) {
+                )
+                && ut.message.starts_with("upstream ")
+                && ut
+                    .origin
+                    .as_deref()
+                    .is_none_or(|orig| !orig.starts_with('@'))
+            {
                 let tail = ut.message.find(" (").map_or("", |i| &ut.message[i..]);
                 let disp = ut.origin.as_deref().map_or_else(
                     || dk.display_for(&key.thread),
@@ -2187,19 +2354,46 @@ fn evaluate_card_evidence(
     let referee = ev.and_then(|e| e.referee.as_ref());
     let referee_current = referee.is_some_and(|r| matches_receipt(&r.claim_hash));
     let referee_stale = referee.is_some_and(|r| !matches_receipt(&r.claim_hash));
-    let referee_verdict = referee.map(|r| r.verdict);
+    let referee_verdict = referee.and_then(|r| {
+        if r.is_precheck() && r.verdict == RefereeVerdict::Pass {
+            None
+        } else {
+            Some(r.verdict)
+        }
+    });
 
     let check_modified_since_referee = referee_current
-        && referee.is_some_and(|rr| {
-            if rr.check_file_hashes.is_empty() {
-                claim
-                    .frontmatter
-                    .checks
-                    .iter()
-                    .any(|c| c.kind == CheckKind::FormalProof)
-            } else {
-                cur_check_hashes != rr.check_file_hashes
+        && ev.is_some_and(|e| {
+            let current_passes: Vec<&RefereeRecord> = e
+                .all_referee_passes()
+                .into_iter()
+                .filter(|p| !p.is_precheck() && matches_receipt(&p.claim_hash))
+                .collect();
+            // If any current non-precheck PASS explicitly audited the exact current check hashes,
+            // do not let a stale sibling pass spuriously poison it.
+            if !cur_check_hashes.is_empty()
+                && current_passes.iter().any(|p| {
+                    p.verdict == RefereeVerdict::Pass && p.check_file_hashes == cur_check_hashes
+                })
+            {
+                return false;
             }
+            referee.is_some_and(|rr| {
+                if rr.check_file_hashes.is_empty() {
+                    let has_known_mismatch = current_passes.iter().any(|p| {
+                        !p.check_file_hashes.is_empty() && p.check_file_hashes != cur_check_hashes
+                    });
+                    has_known_mismatch
+                        || (has_passed_formal
+                            && claim
+                                .frontmatter
+                                .checks
+                                .iter()
+                                .any(|c| c.kind == CheckKind::FormalProof))
+                } else {
+                    cur_check_hashes != rr.check_file_hashes
+                }
+            })
         });
 
     let human = ev.and_then(|e| e.human_signoff.as_ref());
@@ -2222,15 +2416,26 @@ fn evaluate_card_evidence(
             excerpt_ref: None,
         });
     }
-    if kind == CardKind::Claim && has_passed_formal && check_modified_since_referee {
-        acc.push_taint(TaintEntry {
-            category: TaintCategory::Structural,
-            kind: TaintKind::FormalCheckModified,
-            message: "formal check added or modified since last referee pass".into(),
-            direct: true,
-            origin: None,
-            excerpt_ref: None,
-        });
+    if kind == CardKind::Claim && check_modified_since_referee {
+        if has_passed_formal {
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::FormalCheckModified,
+                message: "formal check added or modified since last referee pass".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
+        } else {
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::CheckModifiedSinceReferee,
+                message: "bound check modified since last referee pass".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
+        }
     }
     let current_gap_passes: Vec<&RefereeRecord> = ev
         .map(|e| {
@@ -2499,43 +2704,7 @@ fn classify_epistemic_state(
     (state, label, tone, is_clean_green)
 }
 
-/// Inspect a card's pinned `locked_lean_signatures` against its frontmatter checks and receipts.
-/// Returns `(is_broken, current_state_by_pinned_check_id)` where each entry records
-/// `(formal_check_spec_present, current_passing_lean_signature)`.
-pub(crate) fn lean_sig_lock_status(
-    doc: &ClaimDoc,
-    ev: &EvidenceFile,
-) -> (bool, BTreeMap<String, (bool, Option<String>)>) {
-    let mut broken = false;
-    let mut snapshot = BTreeMap::new();
-    for (check_id, pinned_sig) in &ev.locked_lean_signatures {
-        let spec_present = doc
-            .frontmatter
-            .checks
-            .iter()
-            .any(|c| c.id == *check_id && c.kind == CheckKind::FormalProof);
-        let cur_sig = if spec_present {
-            ev.checks
-                .get(check_id)
-                .filter(|rec| rec.kind == CheckKind::FormalProof && rec.passed)
-                .and_then(|rec| rec.lean_signature.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else {
-            None
-        };
-        if !spec_present
-            || cur_sig
-                .as_deref()
-                .is_some_and(|cur| cur != pinned_sig.trim())
-        {
-            broken = true;
-        }
-        snapshot.insert(check_id.clone(), (spec_present, cur_sig));
-    }
-    (broken, snapshot)
-}
+pub(crate) use crate::model::lean_sig_lock_status;
 
 /// Collect only fresh, valid passing `formal_proof` check Lean theorem signatures for a card
 /// (matching current Merkle hash, check spec, and file+imports hash).
@@ -2625,8 +2794,66 @@ pub(crate) fn fresh_formal_lean_signatures(
 
 fn derive_card(
     ctx: &DeriveContext<'_>,
+    root_key: &CardKey,
+    states: &mut BTreeMap<CardKey, DerivedClaimState>,
+) {
+    if states.contains_key(root_key) {
+        return;
+    }
+    let mut stack: Vec<(CardKey, bool)> = vec![(root_key.clone(), false)];
+    let mut visiting: BTreeSet<CardKey> = BTreeSet::new();
+
+    while let Some((key, expanded)) = stack.pop() {
+        if states.contains_key(&key) {
+            if expanded {
+                visiting.remove(&key);
+            }
+            continue;
+        }
+        if !expanded {
+            if ctx.cycles.contains(&key) || !visiting.insert(key.clone()) {
+                derive_card_single(ctx, &key, true, states);
+                continue;
+            }
+            stack.push((key.clone(), true));
+            if let Some(claim) = ctx.ws.card(&key.thread, &key.card)
+                && claim.frontmatter.kind != CardKind::DeadEnd
+            {
+                for raw_dep in claim.frontmatter.deps.iter().rev() {
+                    if crate::identifiers::parse_spool_ref(raw_dep).is_some() {
+                        continue;
+                    }
+                    let (dep_t, dep_c) = parse_card_ref(&key.thread, raw_dep);
+                    if ctx
+                        .ws
+                        .threads
+                        .get(dep_t)
+                        .is_none_or(|td| !td.claims.contains_key(dep_c))
+                    {
+                        continue;
+                    }
+                    let dk = CardKey::new(dep_t, dep_c);
+                    if states.contains_key(&dk) {
+                        continue;
+                    }
+                    if ctx.cycles.contains(&dk) || visiting.contains(&dk) {
+                        derive_card_single(ctx, &dk, true, states);
+                    } else {
+                        stack.push((dk, false));
+                    }
+                }
+            }
+        } else {
+            visiting.remove(&key);
+            derive_card_single(ctx, &key, false, states);
+        }
+    }
+}
+
+fn derive_card_single(
+    ctx: &DeriveContext<'_>,
     key: &CardKey,
-    visiting: &mut BTreeSet<CardKey>,
+    is_cycle: bool,
     states: &mut BTreeMap<CardKey, DerivedClaimState>,
 ) {
     if states.contains_key(key) {
@@ -2686,7 +2913,7 @@ fn derive_card(
     };
     let statement_lock_broken = lock_break != LockBreakKind::None;
 
-    if ctx.cycles.contains(key) || !visiting.insert(key.clone()) {
+    if is_cycle {
         let cyc_entry = TaintEntry {
             category: TaintCategory::Structural,
             kind: TaintKind::DependencyCycle,
@@ -2731,7 +2958,7 @@ fn derive_card(
 
     let mut acc = CardTaintAcc::default();
     validate_card_references(ctx, key, thread, claim, lock_break, &mut acc);
-    propagate_upstream_taints(ctx, key, claim, visiting, states, &mut acc);
+    propagate_upstream_taints(ctx, key, claim, states, &mut acc);
     let legacy_refs: Vec<&str> = legacy_merkle_hash
         .as_deref()
         .into_iter()
@@ -2746,6 +2973,7 @@ fn derive_card(
         &mut ctx.lean_cache.borrow_mut(),
         &mut acc,
     );
+    acc.entries.sort_by_key(|e| e.display_priority());
     let (state, label, tone, is_clean_green) = classify_epistemic_state(
         kind,
         &ev_summary,
@@ -2755,7 +2983,6 @@ fn derive_card(
     );
     let taints: Vec<String> = acc.entries.iter().map(|e| e.message.clone()).collect();
 
-    visiting.remove(key);
     let st = DerivedClaimState {
         merkle_hash,
         legacy_merkle_hash,
@@ -3029,7 +3256,8 @@ mod tests {
         let ev2 = evaluate_workspace(&ws2);
         let st2 = ev2.card("t1", "base").unwrap();
         assert_eq!(st2.merkle_hash, h1);
-        assert!(st2.is_clean_green);
+        assert!(!st2.is_clean_green);
+        assert!(!st2.is_ready());
         assert!(!st2.has_passed_falsification);
         assert!(st2.check_modified_since_referee);
     }
@@ -5422,10 +5650,11 @@ Formal.
             "DeadEnd card must not block creating a real audit card: {from_ex:?}"
         );
 
-        // Modified non-formal check keeps clean green on HumanVerified AND surfaces in Frontier as Stale
+        // Modified non-formal check taints HumanVerified (`!is_clean_green`, `!is_ready()`) AND surfaces in Frontier as Stale.
         let st_mod = eval.card("t1", "mod-check").unwrap();
         assert!(st_mod.check_modified_since_referee);
-        assert!(st_mod.is_clean_green);
+        assert!(!st_mod.is_clean_green);
+        assert!(!st_mod.is_ready());
         let frontier = compute_next_frontier(&ws, &eval, Some("t1"));
         assert!(
             frontier
@@ -6614,5 +6843,273 @@ future_card = "c-extra"
             q[0].has_erratum,
             "expected SignoffItem.has_erratum=true for erratum source taint"
         );
+    }
+
+    #[test]
+    fn lean_sig_lock_breaks_on_missing_signature_and_legacy_receipt_validates_target_and_fresh() {
+        let mut spec = CheckSpec {
+            id: "lean1".into(),
+            kind: CheckKind::FormalProof,
+            path: "formal/Main.lean".into(),
+            runner: None,
+            description: String::new(),
+            target: Some("hard_thm".into()),
+            module: Some("Main".into()),
+            fresh_checker: false,
+        };
+        let mut rec = CheckReceipt {
+            check_id: "lean1".into(),
+            kind: CheckKind::FormalProof,
+            claim_hash: "h".into(),
+            file_hash: "f".into(),
+            spec_hash: None,
+            passed: true,
+            exit_code: 0,
+            ran_at: Utc::now(),
+            duration_ms: 1,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            failure_kind: None,
+            lean_axioms: Some(vec![]),
+            lean_signature: Some("@trivial_thm : True".into()),
+            lean_import_hashes: BTreeMap::new(),
+        };
+        assert!(
+            !is_check_receipt_valid_for_spec(&spec, &rec),
+            "legacy receipt for @trivial_thm must not validate spec target hard_thm"
+        );
+        // Prefix boundary: target "Foo" must not match "@Foo.bar : True", but must match "@Foo.{u} : True".
+        spec.target = Some("Foo".into());
+        rec.lean_signature = Some("@Foo.bar : True".into());
+        assert!(!is_check_receipt_valid_for_spec(&spec, &rec));
+        rec.lean_signature = Some("@Foo.{u_1} : True".into());
+        assert!(is_check_receipt_valid_for_spec(&spec, &rec));
+        // Legacy receipt without spec_hash must not validate fresh_checker = true.
+        spec.fresh_checker = true;
+        assert!(!is_check_receipt_valid_for_spec(&spec, &rec));
+
+        // H7: Passing receipt with lean_signature: None against a pinned signature breaks lock.
+        let mut fm: ClaimFrontmatter = toml::from_str("title = \"T\"\n").unwrap();
+        fm.checks.push(spec);
+        let mut doc = ClaimDoc {
+            raw_text: String::new(),
+            frontmatter: fm,
+            body: String::new(),
+            statement_section: "S".into(),
+            proof_section: "P".into(),
+        };
+        let mut ev = EvidenceFile::default();
+        ev.locked_lean_signatures
+            .insert("lean1".into(), "@Foo : True".into());
+        rec.lean_signature = None;
+        ev.checks.insert("lean1".into(), rec.clone());
+        assert!(
+            lean_sig_lock_status(&doc, &ev).0,
+            "passing formal receipt with missing lean_signature must mark lock broken"
+        );
+        // Non-passing receipt keeps lock unbroken (stale/failing check is not a broken statement lock).
+        rec.passed = false;
+        ev.checks.insert("lean1".into(), rec);
+        assert!(!lean_sig_lock_status(&doc, &ev).0);
+        doc.frontmatter.checks.clear();
+        assert!(lean_sig_lock_status(&doc, &ev).0);
+    }
+
+    #[test]
+    fn precheck_reviewer_cannot_promote_claim_to_refereed_pass() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "precheck-seal", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim", CardKind::Claim).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let hash = evaluate_workspace(&ws)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+
+        // Even a hand-crafted on-disk DeterministicPrecheck PASS receipt must never yield RefereedPass.
+        let ev = EvidenceFile {
+            referee: Some(RefereeRecord {
+                claim_hash: hash,
+                verdict: RefereeVerdict::Pass,
+                reviewer: PRECHECK_REVIEWER_ID.into(),
+                driver: None,
+                model: None,
+                effort: None,
+                model_family: None,
+                recorded_at: Utc::now(),
+                notes: "forged".into(),
+                check_file_hashes: BTreeMap::new(),
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+                eval_runs: Vec::new(),
+                provenance: Some(RefereeProvenance::DeterministicPrecheck),
+                unanchored_quote: false,
+            }),
+            ..Default::default()
+        };
+        fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+        fs::write(
+            root.join(".evidence/t1/c1.json"),
+            serde_json::to_string_pretty(&ev).unwrap(),
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let st = evaluate_workspace(&ws2);
+        let c1 = st.card("t1", "c1").unwrap();
+        assert_ne!(
+            c1.state,
+            EpistemicState::RefereedPass,
+            "DeterministicPrecheck PASS must never promote claim to RefereedPass"
+        );
+    }
+
+    #[test]
+    fn deep_1500_reverse_slug_dag_evaluates_and_computes_frontier_on_2mb_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                crate::workspace::init_workspace(root, "deep-dag", "t1", VerificationMode::Hybrid)
+                    .unwrap();
+                let cards_dir = root.join("threads/t1/cards");
+                for i in 0..1500 {
+                    let slug = format!("c-{i:04}");
+                    let deps = if i + 1 < 1500 {
+                        format!("deps = [\"c-{:04}\"]\n", i + 1)
+                    } else {
+                        String::new()
+                    };
+                    let body = format!(
+                        "+++\ntitle = \"Card {i}\"\nkind = \"claim\"\n{deps}+++\n\n## Statement\n\nS {i}.\n\n## Proof\n\nP {i}.\n"
+                    );
+                    fs::write(cards_dir.join(format!("{slug}.md")), body).unwrap();
+                }
+                let ws = Workspace::load(root).unwrap();
+                let eval = evaluate_workspace(&ws);
+                assert_eq!(eval.threads["t1"].states.len(), 1500);
+                assert_eq!(
+                    eval.card("t1", "c-0000").unwrap().state,
+                    EpistemicState::Untested
+                );
+                let frontier =
+                    crate::frontier::compute_next_frontier_for(&ws, &eval, None, None);
+                assert_eq!(frontier.len(), 1);
+                assert_eq!(frontier[0].card, "c-1499");
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn upstream_failed_check_survives_pending_cap_and_hard_taints_sort_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "taint-prio", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "u0", "Root failing", CardKind::Claim).unwrap();
+        fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        fs::write(root.join("threads/t1/checks/s.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/u0.md"),
+            "+++\ntitle = \"Root failing\"\nkind = \"claim\"\n\n[[checks]]\nid = \"s1\"\nkind = \"sanity\"\npath = \"checks/s.sh\"\n+++\n\n## Statement\nS0.\n\n## Proof\nP0.\n",
+        )
+        .unwrap();
+        // Create 6 pending siblings + a dead end + a 2-hop chain from u0.
+        for i in 0..6 {
+            crate::workspace::create_card(
+                root,
+                "t1",
+                &format!("p{i}"),
+                &format!("Pending {i}"),
+                CardKind::Claim,
+            )
+            .unwrap();
+        }
+        crate::workspace::create_card(root, "t1", "dead1", "Dead 1", CardKind::DeadEnd).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/u1.md"),
+            "+++\ntitle = \"Mid\"\nkind = \"claim\"\ndeps = [\"u0\"]\n+++\n\n## Statement\nS1.\n\n## Proof\nP1.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/u2.md"),
+            "+++\ntitle = \"Leaf\"\nkind = \"claim\"\ndeps = [\"p0\", \"p1\", \"p2\", \"p3\", \"p4\", \"p5\", \"u1\", \"dead1\"]\n+++\n\n## Statement\nS2.\n\n## Proof\nP2.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let h_u0 = evaluate_workspace(&ws0)
+            .card("t1", "u0")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        ws0.save_evidence(
+            "t1",
+            "u0",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "s1".into(),
+                    CheckReceipt {
+                        check_id: "s1".into(),
+                        kind: CheckKind::Sanity,
+                        claim_hash: h_u0,
+                        file_hash: sha256_file(&root.join("threads/t1/checks/s.sh")).unwrap(),
+                        spec_hash: None,
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: "boom".into(),
+                        ran_at: Utc::now(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                        lean_import_hashes: BTreeMap::new(),
+                        failure_kind: None,
+                    },
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let u1 = eval.card("t1", "u1").unwrap();
+        assert!(
+            u1.taint_entries
+                .iter()
+                .any(|t| t.kind == TaintKind::UpstreamStatus && t.message.contains("u0")),
+            "failed check on Untested upstream must be UpstreamStatus, got {:?}",
+            u1.taint_entries
+        );
+        let u2 = eval.card("t1", "u2").unwrap();
+        assert!(
+            u2.taint_entries
+                .iter()
+                .any(|t| t.kind == TaintKind::UpstreamStatus && t.message.contains("u0")),
+            "upstream failed check must survive 2 hops & pending cap: {:?}",
+            u2.taint_entries
+        );
+        // Hard blockers (`DeadDep`, `UpstreamStatus`) must sort ahead of `UpstreamPending`.
+        let first_pending = u2
+            .taint_entries
+            .iter()
+            .position(|t| t.kind == TaintKind::UpstreamPending)
+            .unwrap();
+        let dead_pos = u2
+            .taint_entries
+            .iter()
+            .position(|t| t.kind == TaintKind::DeadDep)
+            .unwrap();
+        let fail_pos = u2
+            .taint_entries
+            .iter()
+            .position(|t| t.kind == TaintKind::UpstreamStatus)
+            .unwrap();
+        assert!(dead_pos < first_pending && fail_pos < first_pending);
     }
 }

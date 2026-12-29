@@ -2,11 +2,15 @@ mod eval_cache;
 pub use eval_cache::LeanEvalCache;
 pub(crate) use eval_cache::extra_lean_fingerprint_roots;
 
-use crate::fsutil::{safe_join, sha256_bytes};
+use crate::fsutil::{
+    MAX_WORKSPACE_TEXT_FILE_BYTES, lexical_clean_path, read_regular_file_bounded, safe_join,
+    sha256_bytes,
+};
 pub use crate::identifiers::is_valid_lean_decl_name;
 use crate::identifiers::{CardKey, parse_card_ref};
 use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
 use crate::workspace::{ThreadData, Workspace};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -526,6 +530,999 @@ pub(crate) fn split_lean_module_segments(module: &str) -> Option<Vec<String>> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredLakePackage {
+    pub dir: PathBuf,
+    pub manifest_config_files: BTreeSet<String>,
+    pub is_local_workspace_pkg: bool,
+    pub manifest_git_rev: Option<String>,
+    pub packages_dir_rel: PathBuf,
+}
+
+pub(crate) fn validate_lake_build_dir_str(trimmed: &str, source_path: &Path) -> Result<PathBuf> {
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!(
+            "refusing Lake `buildDir = \"{trimmed}\"` in {} escaping package root",
+            source_path.display()
+        );
+    }
+    let cleaned = lexical_clean_path(rel);
+    if !cleaned.starts_with(Path::new(".lake"))
+        || cleaned == Path::new(".lake")
+        || cleaned.starts_with(Path::new(".lake/packages"))
+        || cleaned.starts_with(Path::new(".lake/config"))
+    {
+        bail!(
+            "refusing Lake `buildDir = \"{trimmed}\"` in {} (must be a subdirectory under `.lake/` other than `.lake/packages` or `.lake/config`)",
+            source_path.display()
+        );
+    }
+    Ok(cleaned)
+}
+
+pub(crate) fn validate_lake_packages_dir_str(trimmed: &str, source_path: &Path) -> Result<PathBuf> {
+    let rel = Path::new(trimmed);
+    if trimmed.is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!(
+            "refusing Lake `packagesDir = \"{trimmed}\"` in {} (must stay under `.lake/`)",
+            source_path.display()
+        );
+    }
+    let cleaned = lexical_clean_path(rel);
+    if !cleaned.starts_with(Path::new(".lake")) || cleaned == Path::new(".lake") {
+        bail!(
+            "refusing Lake `packagesDir = \"{trimmed}\"` in {} (must be a subdirectory under `.lake/`)",
+            source_path.display()
+        );
+    }
+    Ok(cleaned)
+}
+
+/// Return a human-readable reason if a parsed `lakefile.toml` uses privileged native/build
+/// settings (`precompileModules`, `precompileImports`, `moreLeancArgs`, `weakLeancArgs`,
+/// `moreLinkArgs`, `weakLinkArgs`, `dynlibs`, `plugins`, or non-default `buildDir`) that require
+/// machine-local SHA-256 trust approval via `autocrank trust approve`.
+pub(crate) fn lakefile_toml_requires_trust(val: &toml::Value) -> Option<String> {
+    match val {
+        toml::Value::Table(map) => {
+            for (k, v) in map {
+                match k.as_str() {
+                    "precompileModules" | "precompileImports" => {
+                        if v != &toml::Value::Boolean(false) {
+                            return Some(format!("`{k}` enabled in `lakefile.toml`"));
+                        }
+                    }
+                    "moreLeancArgs" | "weakLeancArgs" | "moreLinkArgs" | "weakLinkArgs"
+                    | "dynlibs" | "plugins" => {
+                        let is_empty_arr = v.as_array().is_some_and(Vec::is_empty);
+                        if !is_empty_arr {
+                            return Some(format!("`{k}` configured in `lakefile.toml`"));
+                        }
+                    }
+                    "buildDir" => {
+                        let is_default = v.as_str().is_some_and(|s| {
+                            let t = s.trim();
+                            t.is_empty()
+                                || lexical_clean_path(Path::new(t)) == Path::new(".lake/build")
+                        });
+                        if !is_default {
+                            return Some("custom `buildDir` configured in `lakefile.toml`".into());
+                        }
+                    }
+                    _ => {
+                        if let Some(reason) = lakefile_toml_requires_trust(v) {
+                            return Some(reason);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        toml::Value::Array(items) => items.iter().find_map(lakefile_toml_requires_trust),
+        _ => None,
+    }
+}
+
+fn read_optional_regular_utf8(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                bail!(
+                    "refusing symlink or non-regular Lake file {}",
+                    path.display()
+                );
+            }
+            let bytes = read_regular_file_bounded(path, MAX_WORKSPACE_TEXT_FILE_BYTES)
+                .with_context(|| format!("read {}", path.display()))?;
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("decode UTF-8 in {}", path.display()))?;
+            Ok(Some(text))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+fn is_local_lake_git_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file:") {
+        return true;
+    }
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+    {
+        return false;
+    }
+    // SCP-style remote URL (`git@github.com:org/repo.git`) has `:` before any `/`.
+    if let Some(colon) = trimmed.find(':')
+        && !trimmed[..colon].contains('/')
+        && !trimmed[..colon].contains('\\')
+        && !trimmed.starts_with('.')
+        && colon > 1
+    {
+        return false;
+    }
+    true
+}
+
+fn is_hex_git_rev(rev: &str) -> bool {
+    let t = rev.trim();
+    t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_safe_rel_subpath(raw: &str, label: &str, source_path: &Path) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        bail!(
+            "refusing invalid Lake `{label}` value `{trimmed}` in {}",
+            source_path.display()
+        );
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!(
+            "refusing escaping Lake `{label}` value `{trimmed}` in {}",
+            source_path.display()
+        );
+    }
+    let cleaned = lexical_clean_path(rel);
+    if cleaned.as_os_str().is_empty() || cleaned == Path::new(".") {
+        bail!(
+            "refusing empty Lake `{label}` value `{trimmed}` in {}",
+            source_path.display()
+        );
+    }
+    Ok(cleaned)
+}
+
+/// Resolve a Lake manifest `configFile` name inside `pkg_dir` (checking exact path, then
+/// `<stem>.lean` and `<stem>.toml` when no extension is present), failing closed on symlinks,
+/// path escapes, or missing files.
+pub(crate) fn resolve_manifest_config_file_path(pkg_dir: &Path, cfg_name: &str) -> Result<PathBuf> {
+    let rel = validate_safe_rel_subpath(cfg_name, "configFile", pkg_dir)?;
+    let mut candidates = vec![rel.clone()];
+    if rel.extension().is_none() {
+        let s = rel.to_string_lossy();
+        candidates.push(PathBuf::from(format!("{s}.lean")));
+        candidates.push(PathBuf::from(format!("{s}.toml")));
+    }
+    for cand_rel in candidates {
+        let mut cur = pkg_dir.to_path_buf();
+        let mut missing = false;
+        let comps: Vec<_> = cand_rel.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            let Component::Normal(seg) = comp else {
+                bail!("refusing non-normal `configFile` component in `{cfg_name}`");
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() {
+                        bail!(
+                            "refusing symlink in Lake `configFile` path {}",
+                            cur.display()
+                        );
+                    }
+                    let is_last = idx + 1 == comps.len();
+                    if is_last && !md.is_file() {
+                        bail!("refusing non-regular Lake `configFile` {}", cur.display());
+                    }
+                    if !is_last && !md.is_dir() {
+                        missing = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing = true;
+                    break;
+                }
+                Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+            }
+        }
+        if !missing {
+            let canon = cur
+                .canonicalize()
+                .with_context(|| format!("canonicalize {}", cur.display()))?;
+            if !canon.starts_with(pkg_dir) {
+                bail!(
+                    "refusing Lake `configFile` escaping package dir: {}",
+                    canon.display()
+                );
+            }
+            return Ok(canon);
+        }
+    }
+    bail!(
+        "declared Lake manifest `configFile = \"{cfg_name}\"` not found under {}",
+        pkg_dir.display()
+    );
+}
+
+#[derive(Debug)]
+struct LakeDepSpec {
+    raw_path: String,
+    is_local_workspace_pkg: bool,
+    config_file: Option<String>,
+    git_rev: Option<String>,
+}
+
+fn normalize_local_lake_git_url(url: &str, source_path: &Path) -> Result<String> {
+    let t = url.trim();
+    if let Some(rest) = t.strip_prefix("file://") {
+        if rest.starts_with('/') {
+            return Ok(rest.to_string());
+        }
+        if let Some(local) = rest.strip_prefix("localhost/") {
+            return Ok(format!("/{local}"));
+        }
+        bail!(
+            "unsupported non-local `file://` Lake git URL `{t}` in {}",
+            source_path.display()
+        );
+    }
+    if let Some(rest) = t.strip_prefix("file:/") {
+        return Ok(format!("/{rest}"));
+    }
+    Ok(t.to_string())
+}
+
+fn extract_lakefile_toml_deps_strict(
+    toml_path: &Path,
+    raw: &str,
+) -> Result<(PathBuf, Vec<LakeDepSpec>)> {
+    let val: toml::Value = toml::from_str(raw)
+        .with_context(|| format!("parse Lake config {}", toml_path.display()))?;
+    let packages_dir_rel = match val.get("packagesDir") {
+        Some(v) => {
+            let Some(s) = v.as_str() else {
+                bail!(
+                    "`lakefile.toml` `packagesDir` in {} must be a string",
+                    toml_path.display()
+                );
+            };
+            validate_lake_packages_dir_str(s.trim(), toml_path)?
+        }
+        None => PathBuf::from(".lake/packages"),
+    };
+    let mut deps = Vec::new();
+    if let Some(reqs) = val.get("require").and_then(|v| v.as_array()) {
+        for req in reqs {
+            if let Some(path_v) = req.get("path") {
+                let Some(s) = path_v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    bail!(
+                        "`lakefile.toml` `[[require]]` `path` in {} must be a non-empty string",
+                        toml_path.display()
+                    );
+                };
+                deps.push(LakeDepSpec {
+                    raw_path: s.to_string(),
+                    is_local_workspace_pkg: true,
+                    config_file: None,
+                    git_rev: None,
+                });
+            }
+            if let Some(src) = req.get("source") {
+                let Some(tbl) = src.as_table() else {
+                    bail!(
+                        "`lakefile.toml` `[[require]]` `source` in {} must be a table",
+                        toml_path.display()
+                    );
+                };
+                let src_type = tbl.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if src_type == "path" {
+                    let dir_s = tbl
+                        .get("dir")
+                        .or_else(|| tbl.get("path"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let Some(s) = dir_s else {
+                        bail!(
+                            "`lakefile.toml` `[[require]]` `source` with `type = \"path\"` in {} missing string `dir`",
+                            toml_path.display()
+                        );
+                    };
+                    deps.push(LakeDepSpec {
+                        raw_path: s.to_string(),
+                        is_local_workspace_pkg: true,
+                        config_file: None,
+                        git_rev: None,
+                    });
+                } else if src_type == "git"
+                    && let Some(url) = tbl.get("url").and_then(|v| v.as_str())
+                    && is_local_lake_git_url(url)
+                {
+                    deps.push(LakeDepSpec {
+                        raw_path: normalize_local_lake_git_url(url, toml_path)?,
+                        is_local_workspace_pkg: true,
+                        config_file: None,
+                        git_rev: None,
+                    });
+                }
+            }
+            if let Some(git_url) = req.get("git").and_then(|v| v.as_str())
+                && is_local_lake_git_url(git_url)
+            {
+                deps.push(LakeDepSpec {
+                    raw_path: normalize_local_lake_git_url(git_url, toml_path)?,
+                    is_local_workspace_pkg: true,
+                    config_file: None,
+                    git_rev: None,
+                });
+            }
+        }
+    }
+    Ok((packages_dir_rel, deps))
+}
+
+fn extract_lakefile_lean_dep_paths(raw: &str) -> Vec<String> {
+    let mut rels = Vec::new();
+    let cleaned = strip_lean_comments(raw);
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if let Some(after_req) = trimmed.strip_prefix("require")
+            && after_req.starts_with(char::is_whitespace)
+            && let Some(from_idx) = after_req.find(" from ")
+        {
+            let after_from = after_req[from_idx + " from ".len()..].trim_start();
+            let candidate = if let Some(after_git) = after_from.strip_prefix("git")
+                && after_git.starts_with(char::is_whitespace)
+            {
+                after_git.trim_start()
+            } else {
+                after_from
+            };
+            if let Some(inner) = candidate.strip_prefix('"')
+                && let Some(end_q) = inner.find('"')
+            {
+                let req_path = inner[..end_q].trim();
+                if !req_path.is_empty() && is_local_lake_git_url(req_path) {
+                    let clean = req_path.strip_prefix("file://").unwrap_or(req_path);
+                    rels.push(clean.to_string());
+                }
+            }
+        }
+    }
+    rels
+}
+
+fn extract_manifest_config_file_opt(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    manifest_p: &Path,
+) -> Result<Option<String>> {
+    match obj.get("configFile") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                validate_safe_rel_subpath(trimmed, "configFile", manifest_p)?;
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => bail!(
+            "`lake-manifest.json` `configFile` in {} must be a string",
+            manifest_p.display()
+        ),
+    }
+}
+
+fn extract_lake_manifest_deps_strict(
+    pkg_dir: &Path,
+    default_packages_dir: &Path,
+) -> Result<(PathBuf, Vec<LakeDepSpec>)> {
+    let manifest_p = pkg_dir.join("lake-manifest.json");
+    let Some(raw) = read_optional_regular_utf8(&manifest_p)? else {
+        return Ok((default_packages_dir.to_path_buf(), Vec::new()));
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", manifest_p.display()))?;
+    let Some(root_obj) = val.as_object() else {
+        bail!(
+            "`lake-manifest.json` in {} must be a JSON object",
+            manifest_p.display()
+        );
+    };
+    let packages_dir_rel = match root_obj.get("packagesDir") {
+        None | Some(serde_json::Value::Null) => default_packages_dir.to_path_buf(),
+        Some(serde_json::Value::String(s)) => {
+            validate_lake_packages_dir_str(s.trim(), &manifest_p)?
+        }
+        Some(_) => bail!(
+            "`lake-manifest.json` `packagesDir` in {} must be a string",
+            manifest_p.display()
+        ),
+    };
+    let Some(pkgs_v) = root_obj.get("packages") else {
+        return Ok((packages_dir_rel, Vec::new()));
+    };
+    let Some(pkgs) = pkgs_v.as_array() else {
+        bail!(
+            "`lake-manifest.json` `packages` in {} must be an array",
+            manifest_p.display()
+        );
+    };
+    let mut deps = Vec::new();
+    for pkg in pkgs {
+        let Some(obj) = pkg.as_object() else {
+            bail!(
+                "`lake-manifest.json` package entry in {} must be an object",
+                manifest_p.display()
+            );
+        };
+        // Support both v7+ flat entries (`{"type": "path"|"git", ...}`) and v6 nested enum
+        // entries (`{"path": {...}}` / `{"git": {...}}`).
+        let (kind, inner) = if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
+            (t, obj)
+        } else if let Some(p_obj) = obj.get("path").and_then(|v| v.as_object()) {
+            ("path", p_obj)
+        } else if let Some(g_obj) = obj.get("git").and_then(|v| v.as_object()) {
+            ("git", g_obj)
+        } else {
+            bail!(
+                "unrecognized package entry schema in {}",
+                manifest_p.display()
+            );
+        };
+        let config_file = extract_manifest_config_file_opt(inner, &manifest_p)?;
+        match kind {
+            "path" => {
+                let Some(dir) = inner
+                    .get("dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    bail!(
+                        "path package entry in {} missing string `dir`",
+                        manifest_p.display()
+                    );
+                };
+                deps.push(LakeDepSpec {
+                    raw_path: dir.to_string(),
+                    is_local_workspace_pkg: true,
+                    config_file,
+                    git_rev: None,
+                });
+            }
+            "git" | "reservoir" => {
+                let url = inner.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if !url.is_empty() && is_local_lake_git_url(url) {
+                    let clean = normalize_local_lake_git_url(url, &manifest_p)?;
+                    deps.push(LakeDepSpec {
+                        raw_path: clean,
+                        is_local_workspace_pkg: true,
+                        config_file: config_file.clone(),
+                        git_rev: None,
+                    });
+                }
+                let pkg_name = inner
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let raw_dir = inner
+                    .get("dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let sub_dir = match inner.get("subDir") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+                    Some(serde_json::Value::String(s)) => {
+                        Some(validate_safe_rel_subpath(s, "subDir", &manifest_p)?)
+                    }
+                    Some(_) => bail!(
+                        "git package `subDir` in {} must be a string",
+                        manifest_p.display()
+                    ),
+                };
+                let mut rel_target = if let Some(d) = raw_dir {
+                    let cleaned = validate_safe_rel_subpath(d, "dir", &manifest_p)?;
+                    if cleaned.starts_with(Path::new(".lake")) {
+                        cleaned
+                    } else {
+                        packages_dir_rel.join(cleaned)
+                    }
+                } else if let Some(name) = pkg_name {
+                    packages_dir_rel.join(validate_safe_rel_subpath(name, "name", &manifest_p)?)
+                } else {
+                    continue;
+                };
+                if let Some(sub) = sub_dir {
+                    rel_target = rel_target.join(sub);
+                }
+                let rev = inner
+                    .get("rev")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|r| is_hex_git_rev(r))
+                    .map(str::to_string);
+                deps.push(LakeDepSpec {
+                    raw_path: rel_target.to_string_lossy().into_owned(),
+                    is_local_workspace_pkg: false,
+                    config_file,
+                    git_rev: rev,
+                });
+            }
+            other => {
+                bail!(
+                    "unsupported package type `{other}` in {}",
+                    manifest_p.display()
+                );
+            }
+        }
+    }
+    Ok((packages_dir_rel, deps))
+}
+
+fn check_no_lake_package_overrides(pkg_dir: &Path, packages_dir_rel: &Path) -> Result<()> {
+    let mut candidates = vec![pkg_dir.join(".lake/package-overrides.json")];
+    if let Some(parent) = packages_dir_rel.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let alt = pkg_dir.join(parent).join("package-overrides.json");
+        if !candidates.contains(&alt) {
+            candidates.push(alt);
+        }
+    }
+    for ov in candidates {
+        match fs::symlink_metadata(&ov) {
+            Ok(_) => {
+                bail!(
+                    "refusing Lake package overrides file `{}`; remove `.lake/package-overrides.json` and declare dependencies in `lakefile.toml` / `lake-manifest.json`",
+                    ov.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("stat {}", ov.display())),
+        }
+    }
+    Ok(())
+}
+
+fn resolve_dep_dir_confined(
+    ws_root_canon: &Path,
+    cur_pkg_dir: &Path,
+    raw_path: &str,
+    must_exist: bool,
+) -> Result<Option<PathBuf>> {
+    let p = Path::new(raw_path);
+    if p.is_absolute() {
+        bail!(
+            "refusing absolute Lake dependency path `{raw_path}` referenced from {}",
+            cur_pkg_dir.display()
+        );
+    }
+    let joined = cur_pkg_dir.join(p);
+    match fs::symlink_metadata(&joined) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                bail!(
+                    "refusing symlinked Lake dependency directory `{}`",
+                    joined.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !must_exist {
+                return Ok(None);
+            }
+            let cleaned = lexical_clean_path(&joined);
+            if !cleaned.starts_with(ws_root_canon) {
+                bail!(
+                    "refusing Lake dependency path `{raw_path}` escaping workspace root `{}`",
+                    ws_root_canon.display()
+                );
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("stat {}", joined.display())),
+    }
+    let canon = joined
+        .canonicalize()
+        .with_context(|| format!("canonicalize Lake dependency {}", joined.display()))?;
+    if !canon.starts_with(ws_root_canon) {
+        bail!(
+            "refusing Lake dependency path `{raw_path}` resolving outside workspace root `{}`: {}",
+            ws_root_canon.display(),
+            canon.display()
+        );
+    }
+    if !canon.is_dir() {
+        return Ok(None);
+    }
+    Ok(Some(canon))
+}
+
+fn scan_materialized_packages_dir(
+    ws_root_canon: &Path,
+    pkg_dir: &Path,
+    packages_dir_rel: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut cur = pkg_dir.to_path_buf();
+    for comp in packages_dir_rel.components() {
+        let Component::Normal(seg) = comp else {
+            bail!(
+                "refusing non-normal `packagesDir` component in {}",
+                packages_dir_rel.display()
+            );
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    bail!(
+                        "refusing symlink or non-directory Lake `packagesDir` at {}",
+                        cur.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+        }
+    }
+    let mut dirs = Vec::new();
+    let rd = fs::read_dir(&cur).with_context(|| format!("read_dir {}", cur.display()))?;
+    let mut entries = Vec::new();
+    for item in rd {
+        entries.push(item.with_context(|| format!("read_dir entry in {}", cur.display()))?);
+    }
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let p = entry.path();
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("file_type {}", p.display()))?;
+        if ft.is_symlink() {
+            bail!(
+                "refusing symlinked package entry under Lake `packagesDir`: {}",
+                p.display()
+            );
+        }
+        if ft.is_dir() {
+            let canon = p
+                .canonicalize()
+                .with_context(|| format!("canonicalize {}", p.display()))?;
+            if !canon.starts_with(ws_root_canon) {
+                bail!(
+                    "refusing Lake package escaping workspace: {}",
+                    canon.display()
+                );
+            }
+            dirs.push(canon);
+        }
+    }
+    Ok(dirs)
+}
+
+const MAX_LOCAL_LAKE_PKGS: usize = 64;
+const MAX_TOTAL_LAKE_PKGS: usize = 128;
+
+fn read_pkg_dep_specs(
+    cur_dir: &Path,
+    cur_is_local: bool,
+    cur_cfgs: &[String],
+) -> Result<(PathBuf, Vec<LakeDepSpec>)> {
+    let mut packages_dir_rel = PathBuf::from(".lake/packages");
+    let mut dep_specs: Vec<LakeDepSpec> = Vec::new();
+
+    let lf_toml = cur_dir.join("lakefile.toml");
+    if let Some(raw_toml) = read_optional_regular_utf8(&lf_toml)? {
+        let (pd, deps) = extract_lakefile_toml_deps_strict(&lf_toml, &raw_toml)?;
+        packages_dir_rel = pd;
+        dep_specs.extend(deps);
+    }
+    let lf_lean = cur_dir.join("lakefile.lean");
+    if let Some(raw_lean) = read_optional_regular_utf8(&lf_lean)? {
+        for rel in extract_lakefile_lean_dep_paths(&raw_lean) {
+            dep_specs.push(LakeDepSpec {
+                raw_path: rel,
+                is_local_workspace_pkg: cur_is_local,
+                config_file: None,
+                git_rev: None,
+            });
+        }
+    }
+    for cfg_name in cur_cfgs {
+        let cfg_path = resolve_manifest_config_file_path(cur_dir, cfg_name)?;
+        if cfg_path == lf_toml || cfg_path == lf_lean {
+            continue;
+        }
+        let Some(raw_cfg) = read_optional_regular_utf8(&cfg_path)? else {
+            continue;
+        };
+        if cfg_path.extension().and_then(|e| e.to_str()) == Some("toml") {
+            let (pd, deps) = extract_lakefile_toml_deps_strict(&cfg_path, &raw_cfg)?;
+            packages_dir_rel = pd;
+            dep_specs.extend(deps);
+        } else {
+            for rel in extract_lakefile_lean_dep_paths(&raw_cfg) {
+                dep_specs.push(LakeDepSpec {
+                    raw_path: rel,
+                    is_local_workspace_pkg: cur_is_local,
+                    config_file: None,
+                    git_rev: None,
+                });
+            }
+        }
+    }
+    let (manifest_pd, manifest_deps) =
+        extract_lake_manifest_deps_strict(cur_dir, &packages_dir_rel)?;
+    packages_dir_rel = manifest_pd;
+    dep_specs.extend(manifest_deps);
+    check_no_lake_package_overrides(cur_dir, &packages_dir_rel)?;
+    Ok((packages_dir_rel, dep_specs))
+}
+
+struct LakePkgGraphState {
+    packages: Vec<DiscoveredLakePackage>,
+    index_by_dir: BTreeMap<PathBuf, usize>,
+    worklist: VecDeque<usize>,
+    local_count: usize,
+}
+
+impl LakePkgGraphState {
+    fn new(workdir_canon: &Path) -> Self {
+        let mut index_by_dir = BTreeMap::new();
+        index_by_dir.insert(workdir_canon.to_path_buf(), 0);
+        let mut worklist = VecDeque::new();
+        worklist.push_back(0);
+        Self {
+            packages: vec![DiscoveredLakePackage {
+                dir: workdir_canon.to_path_buf(),
+                manifest_config_files: BTreeSet::new(),
+                is_local_workspace_pkg: true,
+                manifest_git_rev: None,
+                packages_dir_rel: PathBuf::from(".lake/packages"),
+            }],
+            index_by_dir,
+            worklist,
+            local_count: 1,
+        }
+    }
+
+    fn record_dep(
+        &mut self,
+        workdir_canon: &Path,
+        dep_canon: PathBuf,
+        dep_is_local: bool,
+        config_file: Option<String>,
+        git_rev: Option<String>,
+    ) -> Result<()> {
+        if let Some(&existing_idx) = self.index_by_dir.get(&dep_canon) {
+            let entry = &mut self.packages[existing_idx];
+            let mut needs_revisit = false;
+            if dep_is_local && !entry.is_local_workspace_pkg {
+                if self.local_count >= MAX_LOCAL_LAKE_PKGS {
+                    bail!(
+                        "local Lake package graph under `{}` exceeded {MAX_LOCAL_LAKE_PKGS}-package safety cap; refusing unverified partial scan",
+                        workdir_canon.display()
+                    );
+                }
+                entry.is_local_workspace_pkg = true;
+                self.local_count += 1;
+                needs_revisit = true;
+            }
+            if let Some(cf) = config_file
+                && entry.manifest_config_files.insert(cf)
+            {
+                needs_revisit = true;
+            }
+            if entry.manifest_git_rev.is_none() {
+                entry.manifest_git_rev = git_rev;
+            } else if git_rev.is_some() && entry.manifest_git_rev != git_rev {
+                entry.manifest_git_rev = None;
+            }
+            if needs_revisit && !self.worklist.contains(&existing_idx) {
+                self.worklist.push_back(existing_idx);
+            }
+            return Ok(());
+        }
+        if dep_is_local && self.local_count >= MAX_LOCAL_LAKE_PKGS {
+            bail!(
+                "local Lake package graph under `{}` exceeded {MAX_LOCAL_LAKE_PKGS}-package safety cap; refusing unverified partial scan",
+                workdir_canon.display()
+            );
+        }
+        if self.packages.len() >= MAX_TOTAL_LAKE_PKGS {
+            bail!(
+                "Lake package graph under `{}` exceeded {MAX_TOTAL_LAKE_PKGS}-package safety cap; refusing unverified partial scan",
+                workdir_canon.display()
+            );
+        }
+        let mut cfgs = BTreeSet::new();
+        if let Some(cf) = config_file {
+            cfgs.insert(cf);
+        }
+        let idx = self.packages.len();
+        self.packages.push(DiscoveredLakePackage {
+            dir: dep_canon.clone(),
+            manifest_config_files: cfgs,
+            is_local_workspace_pkg: dep_is_local,
+            manifest_git_rev: git_rev,
+            packages_dir_rel: PathBuf::from(".lake/packages"),
+        });
+        self.index_by_dir.insert(dep_canon, idx);
+        self.worklist.push_back(idx);
+        if dep_is_local {
+            self.local_count += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Transitively discover every Lake package reachable from `workdir_canon` inside `ws_root_canon`:
+/// - Root package and transitive local path dependencies (`lakefile.toml` `path` / `source.dir`,
+///   `lakefile.lean` `require ... from "..."`, `lake-manifest.json` v6/v7+ `path`, local git URLs),
+/// - Materialized external dependencies under `<pkg>/<packagesDir>/*` and manifest `git` entries.
+///
+/// Fails closed on `.lake/package-overrides.json`, workspace-escaping/absolute path dependencies,
+/// symlinks, malformed configs/manifests, unrecognized manifest schemas, or cap overflow.
+pub(crate) fn collect_lake_packages_strict(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Result<Vec<DiscoveredLakePackage>> {
+    let mut state = LakePkgGraphState::new(workdir_canon);
+    while let Some(idx) = state.worklist.pop_front() {
+        let cur_dir = state.packages[idx].dir.clone();
+        let cur_is_local = state.packages[idx].is_local_workspace_pkg;
+        let cur_cfgs: Vec<String> = state.packages[idx]
+            .manifest_config_files
+            .iter()
+            .cloned()
+            .collect();
+        let (packages_dir_rel, dep_specs) = read_pkg_dep_specs(&cur_dir, cur_is_local, &cur_cfgs)?;
+        state.packages[idx].packages_dir_rel = packages_dir_rel.clone();
+
+        for dep in dep_specs {
+            let dep_is_local = cur_is_local && dep.is_local_workspace_pkg;
+            let Some(dep_canon) =
+                resolve_dep_dir_confined(ws_root_canon, &cur_dir, &dep.raw_path, dep_is_local)?
+            else {
+                continue;
+            };
+            state.record_dep(
+                workdir_canon,
+                dep_canon,
+                dep_is_local,
+                dep.config_file,
+                dep.git_rev,
+            )?;
+        }
+        for mat_dir in scan_materialized_packages_dir(ws_root_canon, &cur_dir, &packages_dir_rel)? {
+            if !state.index_by_dir.contains_key(&mat_dir) {
+                state.record_dep(workdir_canon, mat_dir, false, None, None)?;
+            }
+        }
+    }
+    Ok(state.packages)
+}
+
+/// Return true iff an external `.lake/packages/<dep>` package is backed by a real git checkout
+/// inside `.lake/packages/` whose `HEAD` matches the 40-hex `rev` pinned in `lake-manifest.json`.
+pub(crate) async fn is_verified_lake_git_checkout(pkg: &DiscoveredLakePackage) -> bool {
+    let Some(expected_rev) = pkg.manifest_git_rev.as_deref() else {
+        return false;
+    };
+    let mut cur = pkg.dir.as_path();
+    let mut git_root = None;
+    for _ in 0..4 {
+        if fs::symlink_metadata(cur.join(".git")).is_ok() {
+            git_root = Some(cur.to_path_buf());
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.file_name().and_then(|n| n.to_str()) == Some("packages") {
+            break;
+        }
+        cur = parent;
+    }
+    let Some(git_root) = git_root else {
+        return false;
+    };
+    match crate::git::run_git_raw(&git_root, &["rev-parse", "--verify", "HEAD"], Some(10)).await {
+        Ok(out) if out.success() => out.stdout.trim().eq_ignore_ascii_case(expected_rev),
+        _ => false,
+    }
+}
+
+/// Fail closed if any file under `<pkg>/.lake` (including `.lake/packages/**` or `.lake/build/**`)
+/// is tracked in Git for any local Lake package in `ws_root_canon`.
+pub(crate) async fn check_no_git_tracked_lake_dirs(
+    ws_root_canon: &Path,
+    workdir_canon: &Path,
+) -> Result<Option<String>> {
+    if crate::git::resolve_git_dirs(ws_root_canon).is_none() {
+        return Ok(None);
+    }
+    let pkgs = collect_lake_packages_strict(ws_root_canon, workdir_canon)?;
+    let mut rel_paths: Vec<String> = Vec::new();
+    for pkg in pkgs.iter().filter(|p| p.is_local_workspace_pkg) {
+        let Ok(pkg_rel) = pkg.dir.strip_prefix(ws_root_canon) else {
+            continue;
+        };
+        let dot_lake = if pkg_rel.as_os_str().is_empty() {
+            ".lake".to_string()
+        } else {
+            format!("{}/.lake", pkg_rel.to_string_lossy().replace('\\', "/"))
+        };
+        if !rel_paths.contains(&dot_lake) {
+            rel_paths.push(dot_lake);
+        }
+    }
+    if rel_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut git_args: Vec<&str> = vec!["ls-files", "-z", "--"];
+    git_args.extend(rel_paths.iter().map(String::as_str));
+    let out = crate::git::run_git_raw(ws_root_canon, &git_args, Some(10)).await?;
+    if !out.success() {
+        return Ok(None);
+    }
+    if let Some(first) = out.stdout.split('\0').find(|s| !s.is_empty()) {
+        return Ok(Some(format!(
+            "tracked file `{first}` found under `.lake/`; `.lake/` must never be tracked in Git (remove with `git rm -r --cached`)"
+        )));
+    }
+    Ok(None)
+}
+
 fn extract_lakefile_local_dep_paths_from_texts(
     lakefile_toml: Option<&str>,
     lakefile_lean: Option<&str>,
@@ -544,28 +1541,23 @@ fn extract_lakefile_local_dep_paths_from_texts(
             {
                 rels.push(rel.to_string());
             }
+            if let Some(src) = req.get("source").and_then(|v| v.as_table())
+                && src.get("type").and_then(|v| v.as_str()) == Some("path")
+                && let Some(rel) = src
+                    .get("dir")
+                    .or_else(|| src.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
+            {
+                rels.push(rel.to_string());
+            }
         }
     }
     if let Some(raw) = lakefile_lean {
-        let cleaned = strip_lean_comments(raw);
-        for line in cleaned.lines() {
-            let trimmed = line.trim();
-            if let Some(after_req) = trimmed.strip_prefix("require")
-                && after_req.starts_with(char::is_whitespace)
-                && let Some(from_idx) = after_req.find(" from ")
-            {
-                let after_from = after_req[from_idx + " from ".len()..].trim_start();
-                if let Some(inner) = after_from.strip_prefix('"')
-                    && let Some(end_q) = inner.find('"')
-                {
-                    let req_path = inner[..end_q].trim();
-                    if !req_path.is_empty()
-                        && !req_path.contains("://")
-                        && !Path::new(req_path).is_absolute()
-                    {
-                        rels.push(req_path.to_string());
-                    }
-                }
+        for req_path in extract_lakefile_lean_dep_paths(raw) {
+            if !Path::new(&req_path).is_absolute() {
+                rels.push(req_path);
             }
         }
     }
@@ -575,7 +1567,7 @@ fn extract_lakefile_local_dep_paths_from_texts(
 fn extract_lake_manifest_path_deps(pkg_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let manifest_p = pkg_dir.join("lake-manifest.json");
-    let Ok(raw) = fs::read_to_string(&manifest_p) else {
+    let Ok(Some(raw)) = read_optional_regular_utf8(&manifest_p) else {
         return out;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -585,12 +1577,16 @@ fn extract_lake_manifest_path_deps(pkg_dir: &Path) -> Vec<String> {
         return out;
     };
     for pkg in pkgs {
-        if pkg.get("type").and_then(|v| v.as_str()) == Some("path")
-            && let Some(dir) = pkg
-                .get("dir")
+        let dir_opt = if pkg.get("type").and_then(|v| v.as_str()) == Some("path") {
+            pkg.get("dir").and_then(|v| v.as_str())
+        } else {
+            pkg.get("path")
+                .and_then(|v| v.get("dir"))
                 .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
+        };
+        if let Some(dir) = dir_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
         {
             out.push(dir.to_string());
         }
@@ -599,8 +1595,9 @@ fn extract_lake_manifest_path_deps(pkg_dir: &Path) -> Vec<String> {
 }
 
 /// Transitively collect workspace-local Lake project roots reachable via `lakefile.toml`
-/// (`[[require]] path = "..."`), `lakefile.lean` (`require ... from "..."`), and
-/// `lake-manifest.json` (`"type": "path"`) within `ws_root_canon` using bounded 64-package BFS.
+/// (`[[require]] path = "..."` / `source = { type = "path", dir = "..." }`), `lakefile.lean`
+/// (`require ... from "..."`), and `lake-manifest.json` (v6/v7+ path deps) within `ws_root_canon`
+/// using bounded 64-package BFS.
 /// Returns `(roots, truncated)` so security-critical callers can fail closed when truncated.
 pub(crate) fn collect_local_lake_project_dirs_checked(
     ws_root_canon: &Path,
@@ -613,8 +1610,12 @@ pub(crate) fn collect_local_lake_project_dirs_checked(
     while cursor < roots.len() {
         let cur = roots[cursor].clone();
         cursor += 1;
-        let toml_txt = fs::read_to_string(cur.join("lakefile.toml")).ok();
-        let lean_txt = fs::read_to_string(cur.join("lakefile.lean")).ok();
+        let toml_txt = read_optional_regular_utf8(&cur.join("lakefile.toml"))
+            .ok()
+            .flatten();
+        let lean_txt = read_optional_regular_utf8(&cur.join("lakefile.lean"))
+            .ok()
+            .flatten();
         let mut rels =
             extract_lakefile_local_dep_paths_from_texts(toml_txt.as_deref(), lean_txt.as_deref());
         rels.extend(extract_lake_manifest_path_deps(&cur));
@@ -635,20 +1636,17 @@ pub(crate) fn collect_local_lake_project_dirs_checked(
     (roots, truncated)
 }
 
-/// Strict variant of `collect_local_lake_project_dirs_checked` that fails closed when more than
-/// 64 workspace-local Lake packages are reachable.
+/// Strict variant returning only workspace-local Lake project roots (`is_local_workspace_pkg`)
+/// from `collect_lake_packages_strict`, failing closed on overrides, escaping deps, or cap overflow.
 pub(crate) fn collect_local_lake_project_dirs_strict(
     ws_root_canon: &Path,
     workdir_canon: &Path,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let (roots, truncated) = collect_local_lake_project_dirs_checked(ws_root_canon, workdir_canon);
-    if truncated {
-        anyhow::bail!(
-            "local Lake package graph under `{}` exceeded 64-package safety cap; refusing unverified partial scan",
-            workdir_canon.display()
-        );
-    }
-    Ok(roots)
+) -> Result<Vec<PathBuf>> {
+    Ok(collect_lake_packages_strict(ws_root_canon, workdir_canon)?
+        .into_iter()
+        .filter(|p| p.is_local_workspace_pkg)
+        .map(|p| p.dir)
+        .collect())
 }
 
 pub(crate) fn collect_local_lake_project_dirs(
@@ -668,8 +1666,12 @@ fn expand_lakefile_candidates_on_disk(
         .unwrap_or_else(|_| workdir.to_path_buf());
     let (pkg_dirs, truncated) = collect_local_lake_project_dirs_checked(ws_canon, &workdir_canon);
     for pkg_dir in pkg_dirs {
-        let toml_txt = fs::read_to_string(pkg_dir.join("lakefile.toml")).ok();
-        let lean_txt = fs::read_to_string(pkg_dir.join("lakefile.lean")).ok();
+        let toml_txt = read_optional_regular_utf8(&pkg_dir.join("lakefile.toml"))
+            .ok()
+            .flatten();
+        let lean_txt = read_optional_regular_utf8(&pkg_dir.join("lakefile.lean"))
+            .ok()
+            .flatten();
         for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
             candidates.push(pkg_dir.join(&rel));
         }

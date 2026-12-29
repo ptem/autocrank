@@ -69,6 +69,7 @@ fn is_card_directly_unsettled(st: &DerivedClaimState) -> bool {
             | EpistemicState::Example
     ) || st.statement_lock_broken
         || st.has_failed_check
+        || st.check_modified_since_referee
         || st.taint_entries.iter().any(|t| {
             t.direct
                 && matches!(

@@ -85,15 +85,19 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             } else {
                 st.taints.join("; ")
             };
+            let safe_title = doc
+                .frontmatter
+                .title
+                .replace(['\r', '\n'], " ")
+                .replace('|', "\\|");
             out.push_str(&format!(
-                "| `{cid}` ({}) | `{}` | {} | **{}** | `{}` | {} | {} |\n",
-                doc.frontmatter.title.replace('|', "\\|"),
+                "| `{cid}` ({safe_title}) | `{}` | {} | **{}** | `{}` | {} | {} |\n",
                 doc.frontmatter.kind.label(),
                 doc.frontmatter.lifecycle,
                 st.label,
                 st.short_hash,
-                ref_col.replace('|', "\\|"),
-                taint_col.replace('|', "\\|")
+                ref_col.replace(['\r', '\n'], " ").replace('|', "\\|"),
+                taint_col.replace(['\r', '\n'], " ").replace('|', "\\|")
             ));
         }
         out.push('\n');
@@ -102,7 +106,10 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             .claims
             .iter()
             .filter(|(id, doc)| {
-                doc.frontmatter.kind == CardKind::Claim && eval.states[*id].is_clean_green
+                doc.frontmatter.kind == CardKind::Claim
+                    && doc.frontmatter.lifecycle == Lifecycle::Active
+                    && eval.states[*id].is_clean_green
+                    && !eval.states[*id].check_modified_since_referee
             })
             .map(|(id, _)| id.as_str())
             .collect();
@@ -114,6 +121,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
                 doc.is_active_work_card()
                     && (st.statement_lock_broken
                         || st.has_failed_check
+                        || st.check_modified_since_referee
                         || st.has_blocking_taint()
                         || matches!(
                             st.state,
