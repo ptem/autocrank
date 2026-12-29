@@ -1662,67 +1662,13 @@ fn generate_lock_token() -> String {
     }
 }
 
-fn dir_is_writable_for_locks(dir: &Path) -> bool {
-    let probe = dir.join(format!(
-        ".write-probe-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) =>
-        {
-            false
-        }
-        Err(_) => true,
-    }
-}
-
-/// Deterministic lock directory for `root`:
-/// - Main Git checkouts (where `<root>/.git` is a local directory) store locks in
-///   `<root>/.git/autocrank-locks/<ws_key>/` (inside `<root>` and invisible to `git status`),
-///   falling back to `<root>/.autocrank/locks/` only if `.git` is read-only.
-/// - Linked worktrees (where `<root>/.git` is a file pointing outside `<root>`) and `--no-git`
-///   workspaces deterministically use `<root>/.autocrank/locks/` so unsandboxed host processes and
-///   workspace-write sandboxed workers always agree on one lock location without split-brain.
+/// Deterministic lock directory for `root`: always `<root>/.autocrank/locks/` (anchored against
+/// symlinks, gitignored by `init`, and excluded from staging) so host processes, sandboxed agents
+/// with read-only `.git`, linked worktrees, and `--no-git` workspaces all coordinate on one file.
 fn resolve_domain_lock_dir(root: &Path) -> Result<PathBuf> {
     let root_canon = root
         .canonicalize()
         .with_context(|| format!("canonicalize workspace root {}", root.display()))?;
-    let dot_git = root_canon.join(".git");
-    if let Ok(md) = fs::symlink_metadata(&dot_git)
-        && !md.file_type().is_symlink()
-        && md.is_dir()
-        && let Ok(git_dir) = dot_git.canonicalize()
-    {
-        let ws_key = sha256_bytes(root_canon.to_string_lossy().as_bytes());
-        let dir = git_dir.join("autocrank-locks").join(&ws_key[..12]);
-        match fs::create_dir_all(&dir) {
-            Ok(()) if dir_is_writable_for_locks(&dir) => return Ok(dir),
-            Ok(()) => {
-                // Existing `.git/autocrank-locks/<key>` is read-only; fall back below.
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) => {}
-            Err(e) => {
-                return Err(e).with_context(|| format!("create lock dir {}", dir.display()));
-            }
-        }
-    }
     let dir = verify_anchored_dir_chain(&root_canon, ".autocrank/locks")?;
     fs::create_dir_all(&dir).with_context(|| format!("create lock dir {}", dir.display()))?;
     Ok(dir)
@@ -2382,23 +2328,23 @@ mod tests {
         }
         assert!(!lock_path.parent().unwrap().join("cards.lock").exists());
 
-        // 3. Git workspace stores locks inside `.git/autocrank-locks/` (outside working tree).
+        // 3. Main Git checkouts (whether `.git` is writable or read-only) and linked worktrees
+        //    all deterministically coordinate on `<root>/.autocrank/locks/` without split-brain.
         let git_ws = tempfile::tempdir().unwrap();
         fs::create_dir_all(git_ws.path().join(".git")).unwrap();
         let g_git = acquire_domain_lock(git_ws.path(), LockDomain::Cards).unwrap();
-        let git_lock_dir = g_git.path().parent().unwrap().to_path_buf();
         assert!(
             g_git.path().starts_with(
                 git_ws
                     .path()
                     .canonicalize()
                     .unwrap()
-                    .join(".git/autocrank-locks")
+                    .join(".autocrank/locks")
             )
         );
         drop(g_git);
 
-        // 4. Linked worktree (`.git` file) deterministically locks under `<wt>/.autocrank/locks/`.
+        // 4. Linked worktree (`.git` file) also deterministically locks under `<wt>/.autocrank/locks/`.
         let wt_ws = tempfile::tempdir().unwrap();
         fs::write(
             wt_ws.path().join(".git"),
@@ -2416,32 +2362,6 @@ mod tests {
             )
         );
         drop(g_wt);
-
-        // 5. Existing read-only `.git/autocrank-locks/<key>` falls back cleanly to `.autocrank/locks/`.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let orig_mode = fs::metadata(&git_lock_dir).unwrap().permissions().mode();
-            fs::set_permissions(&git_lock_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let ro_enforced = fs::write(git_lock_dir.join("root-probe"), b"").is_err();
-            let _ = fs::remove_file(git_lock_dir.join("root-probe"));
-            let g_ro = acquire_domain_lock(git_ws.path(), LockDomain::Cards).unwrap();
-            let fell_back = g_ro.path().starts_with(
-                git_ws
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .join(".autocrank/locks"),
-            );
-            drop(g_ro);
-            fs::set_permissions(&git_lock_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
-            if ro_enforced {
-                assert!(
-                    fell_back,
-                    "existing read-only .git lock dir must fall back to .autocrank/locks"
-                );
-            }
-        }
     }
 
     #[test]

@@ -286,7 +286,15 @@ fn discover_workspace_lakefiles(ws: &Workspace) -> BTreeMap<String, String> {
             }
         }
     }
-    discover_lakefiles_under_roots(&ws_root_canon, &seeds).unwrap_or_default()
+    let mut out = BTreeMap::new();
+    for seed in &seeds {
+        if let Ok(found) =
+            discover_lakefiles_under_roots(&ws_root_canon, std::slice::from_ref(seed))
+        {
+            out.extend(found);
+        }
+    }
+    out
 }
 
 /// Require explicit machine-local SHA-256 trust approval for any executable `lakefile.lean`
@@ -560,4 +568,52 @@ pub fn revoke_workspace_trust(ws_root: &Path) -> Result<bool> {
     }
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn bad_lakefile_seed_does_not_hide_healthy_thread_lakefiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "lake-trust",
+            "main",
+            crate::model::VerificationMode::Formal,
+        )
+        .unwrap();
+        let good_dir = root.join("threads/good/formal");
+        let bad_dir = root.join("threads/bad/formal");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(
+            root.join("threads/good/thread.toml"),
+            "title = \"Good\"\nquestion = \"Good?\"\nmode = \"formal\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/bad/thread.toml"),
+            "title = \"Bad\"\nquestion = \"Bad?\"\nmode = \"formal\"\n",
+        )
+        .unwrap();
+        fs::write(good_dir.join("lakefile.lean"), "import Lake\n").unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), "import Lake\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), bad_dir.join("lakefile.lean")).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let found = discover_workspace_lakefiles(&ws);
+        assert!(
+            found.contains_key("threads/good/formal/lakefile.lean"),
+            "healthy thread lakefile must still be discoverable: {found:?}"
+        );
+        assert!(
+            !found.contains_key("threads/bad/formal/lakefile.lean"),
+            "symlinked lakefile must stay excluded: {found:?}"
+        );
+    }
 }
