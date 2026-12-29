@@ -300,6 +300,7 @@ pub struct TriageS1Outcome {
     pub notes: String,
     pub truncated_items: Vec<TruncatedPacketItem>,
     pub eval_runtime_backend: Option<String>,
+    pub eval_rounds: usize,
     pub eval_runs: Vec<RefereeEvalRun>,
     pub invocation: DriverInvocation,
     pub snapshot: TriageS1Snapshot,
@@ -363,15 +364,20 @@ async fn finalize_triage_eval_invocation(
     opts: &TriageS1ExecOptions<'_>,
     started: Instant,
 ) -> TriageEvalFinalizeOutcome {
-    if inv
-        .policy_flags
-        .iter()
-        .any(|f| f == "referee_tool_call_detected")
-    {
+    if inv.has_executed_tool_calls() {
         return TriageEvalFinalizeOutcome::Failed {
-            ledger_outcome: "policy_violation",
+            ledger_outcome: "policy_breach",
             error: anyhow!(
-                "triage_s1 blind audit rejected (policy violation: referee_tool_call_detected)"
+                "blind triage_s1 invoked external tools (policy violation: referee_tool_call_detected)"
+            ),
+            invocation: inv,
+        };
+    }
+    if inv.is_length_truncated() {
+        return TriageEvalFinalizeOutcome::Failed {
+            ledger_outcome: "truncated_max_tokens",
+            error: anyhow!(
+                "blind triage_s1 hit output token limit (`finish_reason = \"length\"`, `truncated_max_tokens`)"
             ),
             invocation: inv,
         };
@@ -466,15 +472,20 @@ async fn finalize_triage_eval_invocation(
             };
             let txt2 = inv2.text.clone();
             merge_retry_invocation(&mut inv, inv2);
-            if inv
-                .policy_flags
-                .iter()
-                .any(|f| f == "referee_tool_call_detected")
-            {
+            if inv.has_executed_tool_calls() {
                 return TriageEvalFinalizeOutcome::Failed {
-                    ledger_outcome: "policy_violation",
+                    ledger_outcome: "policy_breach",
                     error: anyhow!(
-                        "triage_s1 blind audit rejected after formatting retry (policy violation: referee_tool_call_detected)"
+                        "blind triage_s1 invoked external tools during retry (policy violation: referee_tool_call_detected)"
+                    ),
+                    invocation: inv,
+                };
+            }
+            if inv.is_length_truncated() {
+                return TriageEvalFinalizeOutcome::Failed {
+                    ledger_outcome: "truncated_max_tokens",
+                    error: anyhow!(
+                        "blind triage_s1 hit output token limit during retry (`finish_reason = \"length\"`, `truncated_max_tokens`)"
                     ),
                     invocation: inv,
                 };
@@ -542,7 +553,42 @@ pub async fn execute_triage_s1_pass(
         .map(|rt| rt.backend.label().to_string());
     let eval_runtime_unavailable = eval_budget_ok && probed_runtime.is_none();
 
+    let log_triage_ledger = |raw_outcome: &str, invocation: &DriverInvocation| {
+        let ledger_entry = crate::ledger::build_ledger_entry(
+            crate::ledger::LedgerEntryInput {
+                task_type: "triage_s1",
+                role: "referee",
+                thread: &prepared.snapshot.thread,
+                card: Some(&prepared.snapshot.claim),
+                claim_hash_before: Some(&prepared.snapshot.claim_hash),
+                claim_hash_after: Some(&prepared.snapshot.claim_hash),
+                driver: opts.driver_name,
+                effort: Some(opts.effort.as_str()),
+                raw_outcome,
+            },
+            invocation,
+        );
+        crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
+    };
+    let make_triage_failure = |error_kind: &'static str,
+                               message: String,
+                               invocation: Option<DriverInvocation>,
+                               eval_runtime_backend: Option<String>,
+                               eval_rounds: usize,
+                               eval_executions: usize| {
+        anyhow::Error::new(super::exec::BlindAuditFailure {
+            error_kind,
+            message,
+            invocation,
+            eval_runtime_backend,
+            eval_rounds,
+            eval_executions,
+            truncated_items: prepared.budget.truncated_items.clone(),
+        })
+    };
+
     let mut eval_runs: Vec<RefereeEvalRun> = Vec::new();
+    let mut eval_rounds: usize = 0;
     let (parsed, mut inv) = if let Some(ref rt) = probed_runtime {
         match run_referee_eval_loop(RefereeEvalLoopParams {
             ws_root: opts.ws_root,
@@ -562,9 +608,11 @@ pub async fn execute_triage_s1_pass(
             RefereeEvalLoopOutcome::FinalTurn {
                 invocation,
                 eval_runs: runs,
+                eval_rounds: n_rounds,
                 last_prompt,
             } => {
                 eval_runs = runs;
+                eval_rounds = n_rounds;
                 match finalize_triage_eval_invocation(invocation, &last_prompt, opts, started).await
                 {
                     TriageEvalFinalizeOutcome::Parsed { parsed, invocation } => {
@@ -578,32 +626,36 @@ pub async fn execute_triage_s1_pass(
                         error,
                         invocation,
                     } => {
-                        let ledger_entry = crate::ledger::build_ledger_entry(
-                            crate::ledger::LedgerEntryInput {
-                                task_type: "triage_s1",
-                                role: "referee",
-                                thread: &prepared.snapshot.thread,
-                                card: Some(&prepared.snapshot.claim),
-                                claim_hash_before: Some(&prepared.snapshot.claim_hash),
-                                claim_hash_after: Some(&prepared.snapshot.claim_hash),
-                                driver: opts.driver_name,
-                                effort: Some(opts.effort.as_str()),
-                                raw_outcome: ledger_outcome,
-                            },
-                            &invocation,
-                        );
-                        crate::ledger::record_run_ledger_best_effort(
-                            opts.ledger_root,
-                            &ledger_entry,
-                        );
-                        return Err(error);
+                        log_triage_ledger(ledger_outcome, &invocation);
+                        return Err(make_triage_failure(
+                            ledger_outcome,
+                            error.to_string(),
+                            Some(invocation),
+                            eval_runtime_backend,
+                            eval_rounds,
+                            eval_runs.len(),
+                        ));
                     }
                 }
             }
             RefereeEvalLoopOutcome::Aborted {
                 cancelled: true, ..
             } => return Ok(TriageS1ExecResult::Cancelled),
-            RefereeEvalLoopOutcome::Aborted { error, .. } => bail!(error),
+            RefereeEvalLoopOutcome::Aborted {
+                invocation, error, ..
+            } => {
+                if let Some(ref inv) = invocation {
+                    log_triage_ledger("driver_error", inv);
+                }
+                return Err(make_triage_failure(
+                    "driver_error",
+                    error,
+                    invocation,
+                    eval_runtime_backend,
+                    eval_rounds,
+                    eval_runs.len(),
+                ));
+            }
         }
     } else {
         match invoke_blind_audit_with_repair(
@@ -638,22 +690,15 @@ pub async fn execute_triage_s1_pass(
                         .policy_flags
                         .push("eval_runtime_unavailable".into());
                 }
-                let ledger_entry = crate::ledger::build_ledger_entry(
-                    crate::ledger::LedgerEntryInput {
-                        task_type: "triage_s1",
-                        role: "referee",
-                        thread: &prepared.snapshot.thread,
-                        card: Some(&prepared.snapshot.claim),
-                        claim_hash_before: Some(&prepared.snapshot.claim_hash),
-                        claim_hash_after: Some(&prepared.snapshot.claim_hash),
-                        driver: opts.driver_name,
-                        effort: Some(opts.effort.as_str()),
-                        raw_outcome: ledger_outcome,
-                    },
-                    &invocation,
-                );
-                crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
-                return Err(error);
+                log_triage_ledger(ledger_outcome, &invocation);
+                return Err(make_triage_failure(
+                    ledger_outcome,
+                    error.to_string(),
+                    Some(invocation),
+                    eval_runtime_backend,
+                    eval_rounds,
+                    eval_runs.len(),
+                ));
             }
         }
     };
@@ -661,21 +706,7 @@ pub async fn execute_triage_s1_pass(
     if eval_runtime_unavailable {
         inv.policy_flags.push("eval_runtime_unavailable".into());
     }
-    let ledger_entry = crate::ledger::build_ledger_entry(
-        crate::ledger::LedgerEntryInput {
-            task_type: "triage_s1",
-            role: "referee",
-            thread: &prepared.snapshot.thread,
-            card: Some(&prepared.snapshot.claim),
-            claim_hash_before: Some(&prepared.snapshot.claim_hash),
-            claim_hash_after: Some(&prepared.snapshot.claim_hash),
-            driver: opts.driver_name,
-            effort: Some(opts.effort.as_str()),
-            raw_outcome: parsed.verdict.as_upper(),
-        },
-        &inv,
-    );
-    crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
+    log_triage_ledger(parsed.verdict.as_upper(), &inv);
 
     Ok(TriageS1ExecResult::Completed(Box::new(TriageS1Outcome {
         verdict: parsed.verdict,
@@ -686,6 +717,7 @@ pub async fn execute_triage_s1_pass(
         notes: parsed.notes,
         truncated_items: prepared.budget.truncated_items.clone(),
         eval_runtime_backend,
+        eval_rounds,
         eval_runs,
         invocation: inv,
         snapshot: prepared.snapshot.clone(),
@@ -940,6 +972,10 @@ printf '```autocrank-triage\\nVERDICT: F\\nCHECK_AUDIT: N/A\\nWITNESS: n = 40 gi
             wall_ms: 10,
             policy_flags: Vec::new(),
             warnings: Vec::new(),
+            finish_reason: None,
+            executed_tool_calls: Vec::new(),
+            denied_tool_calls: Vec::new(),
+            reasoning_text: None,
             raw_stdout: None,
         };
         let last_prompt = "[S:1] Conjecture statement.\nFOUND_EVAL_WITNESS=40\n";
@@ -1011,6 +1047,10 @@ printf '```autocrank-triage\\nVERDICT: F\\nCHECK_AUDIT: N/A\\nWITNESS: n = 40 gi
             wall_ms: 10,
             policy_flags: Vec::new(),
             warnings: Vec::new(),
+            finish_reason: None,
+            executed_tool_calls: Vec::new(),
+            denied_tool_calls: Vec::new(),
+            reasoning_text: None,
             raw_stdout: None,
         };
         let TriageEvalFinalizeOutcome::Failed {
@@ -1031,5 +1071,118 @@ printf '```autocrank-triage\\nVERDICT: F\\nCHECK_AUDIT: N/A\\nWITNESS: n = 40 gi
             err.to_string().contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn finalize_triage_aborts_on_executed_tool_or_length_but_allows_denied_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let retry_marker = dir.path().join("retry-ran");
+        let shim = dir.path().join("fail-if-retried.sh");
+        crate::test_support::write_exec_script(
+            &shim,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", retry_marker.display()),
+        );
+        let drv = DriverConfig::Cli {
+            cmd: vec![shim.to_string_lossy().into_owned()],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let opts = TriageS1ExecOptions {
+            ws_root: dir.path(),
+            ledger_root: dir.path(),
+            driver_name: "mock",
+            driver: &drv,
+            model: None,
+            effort: EffortLevel::High,
+            step_timeout: None,
+            log_tx: None,
+            cancel_rx: None,
+            enable_eval: false,
+            max_eval_rounds: 0,
+            allow_api_billing: false,
+        };
+
+        let valid_verdict = "```autocrank-triage\nVERDICT: SURVIVE\nCHECK_AUDIT: N/A\nWITNESS: none\nABSTAIN_REASON: none\nSUMMARY: Clean.\n```";
+
+        // 1. Executed tool call aborts immediately with `policy_breach`.
+        let breached = DriverInvocation {
+            text: valid_verdict.into(),
+            model: None,
+            harness: "mock".into(),
+            requests: Vec::new(),
+            wall_ms: 5,
+            policy_flags: vec!["referee_tool_call_detected".into()],
+            warnings: Vec::new(),
+            finish_reason: Some("stop".into()),
+            executed_tool_calls: vec!["run_command".into()],
+            denied_tool_calls: Vec::new(),
+            reasoning_text: None,
+            raw_stdout: None,
+        };
+        let TriageEvalFinalizeOutcome::Failed { ledger_outcome, .. } =
+            finalize_triage_eval_invocation(breached, "p", &opts, Instant::now()).await
+        else {
+            panic!("expected policy_breach on executed tool");
+        };
+        assert_eq!(ledger_outcome, "policy_breach");
+        assert!(!retry_marker.exists(), "must not retry on policy_breach");
+
+        // 2. Truncated max_tokens aborts immediately with `truncated_max_tokens` (no retry).
+        let truncated = DriverInvocation {
+            text: String::new(),
+            model: None,
+            harness: "mock".into(),
+            requests: vec![crate::model::TokenUsage {
+                input_tokens: 100,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 4096,
+                reasoning_tokens: 4096,
+            }],
+            wall_ms: 5,
+            policy_flags: vec!["truncated_max_tokens".into()],
+            warnings: Vec::new(),
+            finish_reason: Some("length".into()),
+            executed_tool_calls: Vec::new(),
+            denied_tool_calls: Vec::new(),
+            reasoning_text: None,
+            raw_stdout: None,
+        };
+        let TriageEvalFinalizeOutcome::Failed {
+            ledger_outcome,
+            invocation,
+            ..
+        } = finalize_triage_eval_invocation(truncated, "p", &opts, Instant::now()).await
+        else {
+            panic!("expected truncated_max_tokens failure");
+        };
+        assert_eq!(ledger_outcome, "truncated_max_tokens");
+        assert_eq!(invocation.requests[0].reasoning_tokens, 4096);
+        assert!(
+            !retry_marker.exists(),
+            "must not burn parse_retry on finish_reason == length"
+        );
+
+        // 3. Denied-only tool attempt keeps a valid recovered verdict.
+        let denied_only = DriverInvocation {
+            text: valid_verdict.into(),
+            model: None,
+            harness: "mock".into(),
+            requests: Vec::new(),
+            wall_ms: 5,
+            policy_flags: vec!["referee_tool_call_denied".into()],
+            warnings: Vec::new(),
+            finish_reason: Some("stop".into()),
+            executed_tool_calls: Vec::new(),
+            denied_tool_calls: vec!["run_command".into()],
+            reasoning_text: None,
+            raw_stdout: None,
+        };
+        let TriageEvalFinalizeOutcome::Parsed { parsed, .. } =
+            finalize_triage_eval_invocation(denied_only, "p", &opts, Instant::now()).await
+        else {
+            panic!("expected recovered Parsed outcome when tool attempt was denied");
+        };
+        assert_eq!(parsed.verdict, TriageS1Verdict::Survive);
     }
 }

@@ -487,9 +487,20 @@ impl RefereeEvalMode {
 pub const DEFAULT_REFEREE_EVAL_MAX_ROUNDS: u8 = 3;
 pub const MAX_REFEREE_EVAL_ROUNDS: u8 = 5;
 
+/// Machine-local per-model token pricing (USD per million tokens) for `--max-cost` budgets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_mtok_usd: f64,
+    pub output_per_mtok_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_mtok_usd: Option<f64>,
+}
+
 /// Optional local overrides stored in `~/.config/autocrank/settings.toml` (global)
 /// or gitignored `<repo>/.autocrank/local.toml` (per-repo).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LocalSettingsFile {
     /// Upstream auto-check cooldown in seconds when opening `/sync` (`0` = manual only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,6 +565,15 @@ pub struct LocalSettingsFile {
     /// Machine-local `[sandbox]` policy overrides (never stored in committed `project.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfigFile>,
+    /// Machine-local default token ceiling for `autocrank cook` runs (`--max-tokens` overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cook_tokens: Option<u64>,
+    /// Machine-local default USD cost ceiling for `autocrank cook` runs (`--max-cost` overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cook_cost_usd: Option<f64>,
+    /// Machine-local per-model USD pricing table (`[pricing.<model>]`) for `--max-cost` budgets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pricing: BTreeMap<String, ModelPricing>,
 }
 
 impl LocalSettingsFile {
@@ -603,11 +623,14 @@ impl LocalSettingsFile {
                 .sandbox
                 .as_ref()
                 .is_none_or(SandboxConfigFile::is_empty)
+            && self.max_cook_tokens.is_none()
+            && self.max_cook_cost_usd.is_none()
+            && self.pricing.is_empty()
     }
 }
 
 /// Fully resolved settings (built-in defaults <- `project.toml` <- global <- repo-local).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveSettings {
     pub sync_auto_check_secs: u64,
     pub default_dev_driver: Option<String>,
@@ -630,6 +653,9 @@ pub struct EffectiveSettings {
     pub referee_eval_max_rounds: u8,
     pub driver_billing: DriverBillingMode,
     pub sandbox: ResolvedSandboxConfig,
+    pub max_cook_tokens: Option<u64>,
+    pub max_cook_cost_usd: Option<f64>,
+    pub pricing: BTreeMap<String, ModelPricing>,
 }
 
 impl EffectiveSettings {
@@ -1021,6 +1047,12 @@ pub fn resolve_effective_settings(
         repo.sandbox.as_ref(),
         repo.allow_unsandboxed_lab_scripts,
     );
+    let max_cook_tokens = repo.max_cook_tokens.or(global.max_cook_tokens);
+    let max_cook_cost_usd = repo.max_cook_cost_usd.or(global.max_cook_cost_usd);
+    let mut pricing = global.pricing.clone();
+    for (k, v) in &repo.pricing {
+        pricing.insert(k.clone(), v.clone());
+    }
 
     EffectiveSettings {
         sync_auto_check_secs,
@@ -1043,6 +1075,9 @@ pub fn resolve_effective_settings(
         referee_eval_max_rounds,
         driver_billing,
         sandbox,
+        max_cook_tokens,
+        max_cook_cost_usd,
+        pricing,
     }
 }
 

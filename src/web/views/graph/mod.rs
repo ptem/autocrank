@@ -358,7 +358,7 @@ pub fn render_graph_page_with_layout(
     let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
         .iter()
         .copied()
-        .filter(|(_, cfg)| matches!(cfg, DriverConfig::Cli { .. }))
+        .filter(|(_, cfg)| crate::drivers::is_dev_capable(cfg))
         .collect();
 
     // Compute positive stage coordinate shift so left-column sources & top cycle arcs never clip.

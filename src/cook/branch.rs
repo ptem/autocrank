@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CookBranchInfo {
     pub branch: String,
     pub branch_ref: String,
@@ -28,7 +28,7 @@ pub struct CookBranchInfo {
     pub changed_paths: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CookBranchCardSummary {
     pub thread: String,
     pub card: String,
@@ -38,7 +38,7 @@ pub struct CookBranchCardSummary {
     pub checks_summary: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CookBranchInspection {
     pub info: CookBranchInfo,
     pub drift_reasons: Vec<String>,

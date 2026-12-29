@@ -82,7 +82,7 @@ impl SwarmStripSummary {
                     P::Abstained => abstained_ct += 1,
                     P::Conflict => conflict_ct += 1,
                     P::Falsified => falsified_ct += 1,
-                    P::Failed => failed_ct += 1,
+                    P::BudgetExhausted | P::Failed => failed_ct += 1,
                     P::Cancelled => cancelled_ct += 1,
                     _ => {}
                 }

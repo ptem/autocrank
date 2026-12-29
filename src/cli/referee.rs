@@ -1,3 +1,7 @@
+use crate::cli::telemetry::{
+    AuditTelemetry, AuditTelemetryInput, CLI_JSON_SCHEMA_VERSION, emit_audit_json_error,
+    wrap_json_command_result,
+};
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env, load_drivers};
 use crate::merkle::evaluate_workspace;
@@ -264,80 +268,120 @@ pub(crate) async fn run_referee_command(
             json,
             allow_api_billing,
         } => {
-            let root = resolve_root(cli_root)?;
-            let ws = Workspace::load(&root)?;
-            let target = if against_excerpt {
-                FidelityTarget::Excerpt
-            } else if let Some(r) = against {
-                FidelityTarget::GitRef(r)
-            } else {
-                FidelityTarget::Auto
-            };
-            let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
+            wrap_json_command_result(
+                json,
+                "fidelity_check",
+                async {
+                    let root = resolve_root(cli_root)?;
+                    let ws = Workspace::load(&root)?;
+                    let target = if against_excerpt {
+                        FidelityTarget::Excerpt
+                    } else if let Some(r) = against {
+                        FidelityTarget::GitRef(r)
+                    } else {
+                        FidelityTarget::Auto
+                    };
+                    let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
 
-            let eff = crate::settings::load_effective_settings(&ws);
-            let allow_api = crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
-            let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
-            let eff_level =
-                parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
-            let drivers = load_drivers(&root)?;
-            let drv = drivers
-                .drivers
-                .get(&driver_name)
-                .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
-            let exec_opts = FidelityExecOptions {
-                ws_root: &root,
-                ledger_root: &root,
-                driver_name: &driver_name,
-                driver: drv,
-                model,
-                effort: eff_level,
-                step_timeout: None,
-                log_tx: None,
-                cancel_rx: None,
-                evidence_lock: None,
-                persist_evidence: true,
-                allow_api_billing: allow_api,
-            };
-            let FidelityExecResult::Completed(out) =
-                execute_fidelity_pass(&prepared, &exec_opts).await?
-            else {
-                bail!("fidelity check cancelled");
-            };
-            if json {
-                let payload = serde_json::json!({
-                    "thread": thread,
-                    "card": claim,
-                    "baseline": out.baseline.label,
-                    "from_statement_hash": out.baseline.from_statement_hash,
-                    "to_statement_hash": out.baseline.to_statement_hash,
-                    "verdict": out.verdict.as_upper(),
-                    "summary": out.summary,
-                    "notes": out.notes,
-                    "driver": driver_name,
-                    "model": out.invocation.model,
-                    "effort": eff_level.as_str(),
-                    "harness": out.invocation.harness,
-                    "wall_ms": out.invocation.wall_ms,
-                    "requests": out.invocation.requests,
-                    "policy_flags": out.invocation.policy_flags,
-                    "warnings": out.invocation.warnings,
-                    "truncated_excerpts": out.baseline.truncated_excerpts,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                for w in &out.invocation.warnings {
-                    eprintln!("[warn] {w}");
+                    let eff = crate::settings::load_effective_settings(&ws);
+                    let allow_api =
+                        crate::cli::resolve_allow_api_billing_cli(&eff, allow_api_billing)?;
+                    let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
+                    let eff_level = parse_effort_flag(
+                        "--effort",
+                        effort.as_deref(),
+                        eff.default_referee_effort,
+                    )?;
+                    let drivers = load_drivers(&root)?;
+                    let drv = drivers
+                        .drivers
+                        .get(&driver_name)
+                        .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+                    let model_requested = model.clone();
+                    let exec_opts = FidelityExecOptions {
+                        ws_root: &root,
+                        ledger_root: &root,
+                        driver_name: &driver_name,
+                        driver: drv,
+                        model,
+                        effort: eff_level,
+                        step_timeout: None,
+                        log_tx: None,
+                        cancel_rx: None,
+                        evidence_lock: None,
+                        persist_evidence: true,
+                        allow_api_billing: allow_api,
+                    };
+                    let res = execute_fidelity_pass(&prepared, &exec_opts).await;
+                    let FidelityExecResult::Completed(out) = (match res {
+                        Ok(r) => r,
+                        Err(e) if json => {
+                            return Err(emit_audit_json_error(
+                                "fidelity_check",
+                                Some(&driver_name),
+                                Some(drv),
+                                model_requested.as_deref(),
+                                Some(eff_level),
+                                &e,
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    }) else {
+                        bail!("fidelity check cancelled");
+                    };
+                    if json {
+                        let telemetry = AuditTelemetry::from_invocation(AuditTelemetryInput {
+                            task_type: "fidelity_check",
+                            driver_name: &driver_name,
+                            driver_cfg: Some(drv),
+                            model_requested: model_requested.as_deref(),
+                            effort: Some(eff_level),
+                            invocation: &out.invocation,
+                            eval_runtime_backend: None,
+                            eval_rounds: 0,
+                            eval_executions: 0,
+                            truncated_items: &[],
+                        });
+                        let payload = serde_json::json!({
+                            "schema_version": CLI_JSON_SCHEMA_VERSION,
+                            "thread": thread,
+                            "card": claim,
+                            "baseline": out.baseline.label,
+                            "from_statement_hash": out.baseline.from_statement_hash,
+                            "to_statement_hash": out.baseline.to_statement_hash,
+                            "verdict": out.verdict.as_upper(),
+                            "summary": out.summary,
+                            "abstain_reason": out.abstain_reason,
+                            "notes": out.notes,
+                            "driver": driver_name,
+                            "model": out.invocation.model,
+                            "effort": eff_level.as_str(),
+                            "harness": out.invocation.harness,
+                            "wall_ms": out.invocation.wall_ms,
+                            "requests": out.invocation.requests,
+                            "policy_flags": out.invocation.policy_flags,
+                            "warnings": out.invocation.warnings,
+                            "truncated_excerpts": out.baseline.truncated_excerpts,
+                            "telemetry": telemetry,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        for w in &out.invocation.warnings {
+                            eprintln!("[warn] {w}");
+                        }
+                        let from_short = &out.baseline.from_statement_hash
+                            [..7.min(out.baseline.from_statement_hash.len())];
+                        let to_short = &out.baseline.to_statement_hash
+                            [..7.min(out.baseline.to_statement_hash.len())];
+                        println!(
+                            "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
+                            out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
+                        );
+                    }
+                    Ok(())
                 }
-                let from_short = &out.baseline.from_statement_hash
-                    [..7.min(out.baseline.from_statement_hash.len())];
-                let to_short =
-                    &out.baseline.to_statement_hash[..7.min(out.baseline.to_statement_hash.len())];
-                println!(
-                    "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
-                    out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
-                );
-            }
+                .await,
+            )?;
         }
     }
     Ok(())
@@ -365,15 +409,42 @@ fn format_precheck_findings_json(
         .collect()
 }
 
-fn print_referee_run_json(
-    thread: &str,
-    claim: &str,
-    driver_name: &str,
+struct RefereeRunJsonCtx<'a> {
+    thread: &'a str,
+    claim: &'a str,
+    driver_name: &'a str,
+    driver_cfg: &'a crate::drivers::DriverConfig,
+    model_requested: Option<&'a str>,
     eff_level: crate::model::EffortLevel,
-    precheck: &crate::prechecks::PrecheckReport,
-    out: &crate::referee::RefereePassOutcome,
-) -> Result<()> {
+    precheck: &'a crate::prechecks::PrecheckReport,
+    out: &'a crate::referee::RefereePassOutcome,
+}
+
+fn print_referee_run_json(ctx: RefereeRunJsonCtx<'_>) -> Result<()> {
+    let RefereeRunJsonCtx {
+        thread,
+        claim,
+        driver_name,
+        driver_cfg,
+        model_requested,
+        eff_level,
+        precheck,
+        out,
+    } = ctx;
+    let telemetry = AuditTelemetry::from_invocation(AuditTelemetryInput {
+        task_type: "referee",
+        driver_name,
+        driver_cfg: Some(driver_cfg),
+        model_requested,
+        effort: Some(eff_level),
+        invocation: &out.invocation,
+        eval_runtime_backend: out.eval_runtime_backend.as_deref(),
+        eval_rounds: out.eval_rounds,
+        eval_executions: out.eval_runs.len(),
+        truncated_items: &out.truncated_items,
+    });
     let payload = serde_json::json!({
+        "schema_version": CLI_JSON_SCHEMA_VERSION,
         "blocked_by_precheck": false,
         "thread": thread,
         "claim": claim,
@@ -389,11 +460,13 @@ fn print_referee_run_json(
         "harness": out.invocation.harness,
         "wall_ms": out.invocation.wall_ms,
         "notes": out.notes,
+        "abstain_reason": out.abstain_reason,
         "unanchored_quote": out.unanchored_quote,
         "proof_audit": out.proof_audit.map(|s| s.label()),
         "check_audit": out.check_audit.map(|s| s.label()),
         "excerpt_coverage": out.excerpt_coverage.map(|s| s.label()),
         "eval_runtime_backend": out.eval_runtime_backend,
+        "eval_rounds": out.eval_rounds,
         "eval_runs": out.eval_runs,
         "truncated_items": out.truncated_items,
         "precheck_warnings": format_precheck_findings_json(&precheck.warnings),
@@ -402,12 +475,18 @@ fn print_referee_run_json(
         "requests": out.invocation.requests,
         "changed_during_run": out.changed_during_run,
         "skipped_clobber": out.skipped_clobber,
+        "telemetry": telemetry,
     });
     println!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
 
 async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
+    let json = args.json;
+    wrap_json_command_result(json, "referee", run_referee_run_action_inner(args).await)
+}
+
+async fn run_referee_run_action_inner(args: RefereeRunCliArgs) -> Result<()> {
     let RefereeRunCliArgs {
         cli_root,
         thread,
@@ -423,6 +502,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
     if is_cook_worker_env() {
         if json {
             let payload = serde_json::json!({
+                "schema_version": CLI_JSON_SCHEMA_VERSION,
                 "skipped_cook_worker": true,
                 "thread": thread,
                 "claim": claim,
@@ -447,7 +527,10 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
             recorded,
         } => {
             if json {
+                let telemetry =
+                    AuditTelemetry::precheck_blocked("referee", crate::model::PRECHECK_REVIEWER_ID);
                 let payload = serde_json::json!({
+                    "schema_version": CLI_JSON_SCHEMA_VERSION,
                     "blocked_by_precheck": true,
                     "thread": thread,
                     "claim": claim,
@@ -460,6 +543,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
                     "notes": notes,
                     "precheck_blockers": format_precheck_findings_json(&precheck.blockers),
                     "precheck_warnings": format_precheck_findings_json(&precheck.warnings),
+                    "telemetry": telemetry,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
@@ -491,6 +575,7 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         .get(&driver_name)
         .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
 
+    let model_requested = model.clone();
     let enable_eval = !no_eval
         && eff.referee_eval != crate::settings::RefereeEvalMode::Off
         && eff.referee_eval_max_rounds > 0;
@@ -510,19 +595,34 @@ async fn run_referee_run_action(args: RefereeRunCliArgs) -> Result<()> {
         allow_api_billing: allow_api,
     };
     let RefereeExecResult::Completed(out) =
-        execute_prepared_referee_pass(&prepared, &exec_opts).await?
+        (match execute_prepared_referee_pass(&prepared, &exec_opts).await {
+            Ok(r) => r,
+            Err(e) if json => {
+                return Err(emit_audit_json_error(
+                    "referee",
+                    Some(&driver_name),
+                    Some(drv),
+                    model_requested.as_deref(),
+                    Some(eff_level),
+                    &e,
+                ));
+            }
+            Err(e) => return Err(e),
+        })
     else {
         unreachable!("CLI referee run has no cancellation channel");
     };
     if json {
-        return print_referee_run_json(
-            &thread,
-            &claim,
-            &driver_name,
+        return print_referee_run_json(RefereeRunJsonCtx {
+            thread: &thread,
+            claim: &claim,
+            driver_name: &driver_name,
+            driver_cfg: drv,
+            model_requested: model_requested.as_deref(),
             eff_level,
-            &prepared.precheck,
-            &out,
-        );
+            precheck: &prepared.precheck,
+            out: &out,
+        });
     }
     for w in &out.invocation.warnings {
         eprintln!("[warn] {w}");

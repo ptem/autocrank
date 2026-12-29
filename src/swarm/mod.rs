@@ -92,6 +92,7 @@ pub enum SwarmCardPhase {
     Gap,
     Abstained,
     Falsified,
+    BudgetExhausted,
     Conflict,
     Failed,
     Cancelled,
@@ -107,6 +108,7 @@ impl SwarmCardPhase {
                 | Self::Gap
                 | Self::Abstained
                 | Self::Falsified
+                | Self::BudgetExhausted
                 | Self::Conflict
                 | Self::Failed
                 | Self::Cancelled
@@ -361,6 +363,7 @@ struct WaveCardTask {
     allow_api_billing: bool,
     pinned_drivers: crate::drivers::DriversFile,
     pinned_referee_eval: (bool, u8),
+    budget: Arc<crate::cook::BudgetLedger>,
     cfg: SwarmConfig,
     sem: Arc<Semaphore>,
     sync_lock: Arc<AsyncMutex<()>>,
@@ -644,11 +647,8 @@ impl SwarmManager {
             .drivers
             .get(&cfg.dev_driver)
             .ok_or_else(|| anyhow!("Unknown dev driver `{}`", cfg.dev_driver))?;
-        if !matches!(dev_drv, DriverConfig::Cli { .. }) {
-            bail!(
-                "Cook dev driver `{}` must be a runnable CLI driver",
-                cfg.dev_driver
-            );
+        if !crate::drivers::is_dev_capable(dev_drv) {
+            bail!("Cook dev driver `{}` is not dev-capable", cfg.dev_driver);
         }
         if !is_driver_runnable(dev_drv) {
             bail!(
@@ -1100,6 +1100,7 @@ impl SwarmManager {
                 CookPhase::Gap => SwarmCardPhase::Gap,
                 CookPhase::Abstained => SwarmCardPhase::Abstained,
                 CookPhase::Falsified => SwarmCardPhase::Falsified,
+                CookPhase::BudgetExhausted => SwarmCardPhase::BudgetExhausted,
                 CookPhase::Stopped => SwarmCardPhase::Cancelled,
             };
             mgr_cb.update_card(&rid_cb, &th_cb, &cd_cb, |c| {
@@ -1125,6 +1126,8 @@ impl SwarmManager {
             second_opinion_model: task.cfg.second_opinion_model.clone(),
             second_opinion_effort: task.cfg.second_opinion_effort,
             allow_api_billing: task.allow_api_billing,
+            max_tokens: None,
+            max_cost_usd: None,
         };
 
         self.update_card(&task.run_id, &task.thread, &task.card, |c| {
@@ -1156,6 +1159,7 @@ impl SwarmManager {
                 sync_lock: Some(Arc::clone(&task.sync_lock)),
                 pinned_drivers: Some(task.pinned_drivers.clone()),
                 pinned_referee_eval: Some(task.pinned_referee_eval),
+                budget: Some(Arc::clone(&task.budget)),
             },
         )
         .await;
@@ -1170,68 +1174,95 @@ impl SwarmManager {
                     c.base_sha = Some(outcome.base_sha.clone());
                     c.step = outcome.steps_run;
                 });
-                if cancelled_now && outcome.final_phase == CookPhase::Stopped {
-                    let kept_worktree = outcome.worktree.exists();
-                    self.update_card(&task.run_id, &task.thread, &task.card, |c| {
-                        c.phase = SwarmCardPhase::Cancelled;
-                        if !kept_worktree {
-                            c.branch = None;
-                            c.worktree = None;
-                        }
-                        c.summary = "Cancelled".into();
-                        c.push_log("[cook] cancelled.".into());
-                    });
-                } else if outcome.final_phase == CookPhase::Passed {
-                    self.handle_passed_wave_card(&task, &outcome, cancelled_now)
-                        .await;
-                } else if outcome.final_phase == CookPhase::Falsified {
-                    self.update_card(&task.run_id, &task.thread, &task.card, |c| {
-                        c.phase = SwarmCardPhase::Falsified;
-                        c.summary = outcome.summary.clone();
-                        c.push_log(format!(
-                            "[cook] falsified (branch `{}` preserved): {}",
-                            outcome.branch, outcome.summary
-                        ));
-                    });
-                } else if outcome.final_phase == CookPhase::Abstained {
-                    self.update_card(&task.run_id, &task.thread, &task.card, |c| {
-                        c.phase = SwarmCardPhase::Abstained;
-                        c.summary = if outcome.summary.is_empty() {
-                            "Referee abstained (human review needed)".into()
-                        } else {
-                            outcome.summary.clone()
-                        };
-                        c.push_log(format!(
-                            "[cook] referee abstained (branch `{}` preserved; click Land to pull edits for human review): {}",
-                            outcome.branch, c.summary
-                        ));
-                    });
-                } else if outcome.final_phase == CookPhase::Stopped {
-                    self.update_card(&task.run_id, &task.thread, &task.card, |c| {
-                        c.phase = SwarmCardPhase::Gap;
-                        c.summary = if outcome.summary.is_empty() {
-                            "Stopped before referee completed (step limit reached; branch preserved)".into()
-                        } else {
-                            outcome.summary.clone()
-                        };
-                        c.push_log(format!(
-                            "[cook] stopped before referee completed (branch `{}` preserved): {}",
-                            outcome.branch, c.summary
-                        ));
-                    });
-                } else {
-                    self.update_card(&task.run_id, &task.thread, &task.card, |c| {
-                        c.phase = SwarmCardPhase::Gap;
-                        c.summary = if outcome.summary.is_empty() {
-                            "Referee GAP (branch preserved)".into()
-                        } else {
-                            outcome.summary.clone()
-                        };
-                        c.push_log(format!(
-                            "[cook] stopped with gap (branch `{}` preserved): {}",
-                            outcome.branch, c.summary
-                        ));
-                    });
+                match outcome.final_phase {
+                    CookPhase::Stopped if cancelled_now => {
+                        let kept_worktree = outcome.worktree.exists();
+                        self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                            c.phase = SwarmCardPhase::Cancelled;
+                            if !kept_worktree {
+                                c.branch = None;
+                                c.worktree = None;
+                            }
+                            c.summary = "Cancelled".into();
+                            c.push_log("[cook] cancelled.".into());
+                        });
+                    }
+                    CookPhase::Passed => {
+                        self.handle_passed_wave_card(&task, &outcome, cancelled_now)
+                            .await;
+                    }
+                    CookPhase::Falsified => {
+                        self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                            c.phase = SwarmCardPhase::Falsified;
+                            c.summary = outcome.summary.clone();
+                            c.push_log(format!(
+                                "[cook] falsified (branch `{}` preserved): {}",
+                                outcome.branch, outcome.summary
+                            ));
+                        });
+                    }
+                    CookPhase::Abstained => {
+                        self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                            c.phase = SwarmCardPhase::Abstained;
+                            c.summary = if outcome.summary.is_empty() {
+                                "Referee abstained (human review needed)".into()
+                            } else {
+                                outcome.summary.clone()
+                            };
+                            c.push_log(format!(
+                                "[cook] referee abstained (branch `{}` preserved; click Land to pull edits for human review): {}",
+                                outcome.branch, c.summary
+                            ));
+                        });
+                    }
+                    CookPhase::BudgetExhausted => {
+                        let kept_worktree = outcome.worktree.exists();
+                        self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                            c.phase = SwarmCardPhase::BudgetExhausted;
+                            if !kept_worktree {
+                                c.branch = None;
+                                c.worktree = None;
+                            }
+                            c.summary = if outcome.summary.is_empty() {
+                                "Token or cost budget exhausted".into()
+                            } else {
+                                outcome.summary.clone()
+                            };
+                            c.push_log(format!("[cook] budget exhausted: {}", c.summary));
+                        });
+                    }
+                    CookPhase::Stopped => {
+                        self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                            c.phase = SwarmCardPhase::Gap;
+                            c.summary = if outcome.summary.is_empty() {
+                                "Stopped before referee completed (step limit reached; branch preserved)".into()
+                            } else {
+                                outcome.summary.clone()
+                            };
+                            c.push_log(format!(
+                                "[cook] stopped before referee completed (branch `{}` preserved): {}",
+                                outcome.branch, c.summary
+                            ));
+                        });
+                    }
+                    CookPhase::Gap
+                    | CookPhase::Falsifying
+                    | CookPhase::Developing
+                    | CookPhase::Checking
+                    | CookPhase::Refereeing => {
+                        self.update_card(&task.run_id, &task.thread, &task.card, |c| {
+                            c.phase = SwarmCardPhase::Gap;
+                            c.summary = if outcome.summary.is_empty() {
+                                "Referee GAP (branch preserved)".into()
+                            } else {
+                                outcome.summary.clone()
+                            };
+                            c.push_log(format!(
+                                "[cook] stopped with gap (branch `{}` preserved): {}",
+                                outcome.branch, c.summary
+                            ));
+                        });
+                    }
                 }
             }
             Err(e) => {
@@ -1310,6 +1341,28 @@ impl SwarmManager {
         let (persist_unattended_consent, dedup_targets) = self
             .validate_and_preflight_wave_targets(&ws_root, &dev_drv, &cfg, grant_unattended_consent)
             .await?;
+
+        // Build and preflight ONE shared BudgetLedger across the entire wave so machine-local
+        // `max_cook_tokens` / `max_cook_cost_usd` ceilings bound aggregate wave spend.
+        let wave_budget = crate::cook::BudgetLedger::load_for_workspace(&ws_root, None, None)?;
+        let ref_drv = pinned_drivers
+            .drivers
+            .get(&cfg.referee_driver)
+            .ok_or_else(|| anyhow!("unknown referee driver `{}`", cfg.referee_driver))?;
+        let mut budget_participants: Vec<(&str, &DriverConfig, Option<&str>)> = vec![
+            ("dev driver", &dev_drv, cfg.dev_model.as_deref()),
+            ("referee driver", ref_drv, cfg.referee_model.as_deref()),
+        ];
+        if let Some(ref so_name) = cfg.second_opinion_driver
+            && let Some(so_drv) = pinned_drivers.drivers.get(so_name)
+        {
+            budget_participants.push((
+                "second-opinion driver",
+                so_drv,
+                cfg.second_opinion_model.as_deref(),
+            ));
+        }
+        wave_budget.preflight_models(&budget_participants)?;
 
         let concurrency = cfg.concurrency.clamp(1, 4);
         let max_steps = cfg.max_steps_per_card.clamp(1, 12);
@@ -1415,6 +1468,7 @@ impl SwarmManager {
                     allow_api_billing,
                     pinned_drivers: pinned_drivers.clone(),
                     pinned_referee_eval,
+                    budget: Arc::clone(&wave_budget),
                     cfg: cfg.clone(),
                     sem: Arc::clone(&sem),
                     sync_lock: Arc::clone(&sync_lock),

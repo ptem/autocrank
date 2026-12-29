@@ -1,3 +1,7 @@
+use crate::cli::telemetry::{
+    AuditTelemetry, AuditTelemetryInput, CLI_JSON_SCHEMA_VERSION, CliQuietExit,
+    emit_audit_json_error, wrap_json_command_result,
+};
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::drivers::load_drivers;
 use crate::merkle::evaluate_workspace;
@@ -72,6 +76,17 @@ pub(crate) async fn run_triage_command(
     cli_root: Option<PathBuf>,
     action: TriageAction,
 ) -> Result<()> {
+    let json = match &action {
+        TriageAction::Falsify { json, .. } => *json,
+    };
+    wrap_json_command_result(
+        json,
+        "triage_s1",
+        run_triage_command_inner(cli_root, action).await,
+    )
+}
+
+async fn run_triage_command_inner(cli_root: Option<PathBuf>, action: TriageAction) -> Result<()> {
     match action {
         TriageAction::Falsify {
             thread,
@@ -103,6 +118,7 @@ pub(crate) async fn run_triage_command(
                 let rep = run_triage_s1_prechecks(&ws, td, eval, &claim);
                 if json {
                     let payload = serde_json::json!({
+                        "schema_version": CLI_JSON_SCHEMA_VERSION,
                         "passed": !rep.has_blockers(),
                         "thread": thread,
                         "claim": claim,
@@ -119,6 +135,9 @@ pub(crate) async fn run_triage_command(
                     }
                 }
                 if rep.has_blockers() {
+                    if json {
+                        return Err(anyhow::Error::new(CliQuietExit { code: 1 }));
+                    }
                     bail!(
                         "triage pre-check failed with {} blocker(s)",
                         rep.blockers.len()
@@ -143,7 +162,12 @@ pub(crate) async fn run_triage_command(
                     notes,
                 } => {
                     if json {
+                        let telemetry = AuditTelemetry::precheck_blocked(
+                            "triage_s1",
+                            crate::model::PRECHECK_REVIEWER_ID,
+                        );
                         let payload = serde_json::json!({
+                            "schema_version": CLI_JSON_SCHEMA_VERSION,
                             "blocked_by_precheck": true,
                             "thread": thread,
                             "claim": claim,
@@ -154,6 +178,7 @@ pub(crate) async fn run_triage_command(
                             "notes": notes,
                             "precheck_blockers": format_precheck_findings_json(&precheck.blockers),
                             "precheck_warnings": format_precheck_findings_json(&precheck.warnings),
+                            "telemetry": telemetry,
                         });
                         println!("{}", serde_json::to_string_pretty(&payload)?);
                     } else {
@@ -183,6 +208,7 @@ pub(crate) async fn run_triage_command(
             let (enable_eval, max_eval_rounds) =
                 resolve_triage_eval_config(no_eval, eff.referee_eval, explicit_eval_rounds);
 
+            let model_requested = model.clone();
             let exec_opts = TriageS1ExecOptions {
                 ws_root: &root,
                 ledger_root: &root,
@@ -198,13 +224,39 @@ pub(crate) async fn run_triage_command(
                 allow_api_billing: allow_api,
             };
             let TriageS1ExecResult::Completed(out) =
-                execute_triage_s1_pass(&prepared, &exec_opts).await?
+                (match execute_triage_s1_pass(&prepared, &exec_opts).await {
+                    Ok(r) => r,
+                    Err(e) if json => {
+                        return Err(emit_audit_json_error(
+                            "triage_s1",
+                            Some(&driver_name),
+                            Some(drv),
+                            model_requested.as_deref(),
+                            Some(eff_level),
+                            &e,
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                })
             else {
                 bail!("triage falsify cancelled");
             };
 
             if json {
+                let telemetry = AuditTelemetry::from_invocation(AuditTelemetryInput {
+                    task_type: "triage_s1",
+                    driver_name: &driver_name,
+                    driver_cfg: Some(drv),
+                    model_requested: model_requested.as_deref(),
+                    effort: Some(eff_level),
+                    invocation: &out.invocation,
+                    eval_runtime_backend: out.eval_runtime_backend.as_deref(),
+                    eval_rounds: out.eval_rounds,
+                    eval_executions: out.eval_runs.len(),
+                    truncated_items: &out.truncated_items,
+                });
                 let payload = serde_json::json!({
+                    "schema_version": CLI_JSON_SCHEMA_VERSION,
                     "blocked_by_precheck": false,
                     "thread": thread,
                     "claim": claim,
@@ -223,12 +275,14 @@ pub(crate) async fn run_triage_command(
                     "harness": out.invocation.harness,
                     "wall_ms": out.invocation.wall_ms,
                     "eval_runtime_backend": out.eval_runtime_backend,
+                    "eval_rounds": out.eval_rounds,
                     "eval_runs": out.eval_runs,
                     "truncated_items": out.truncated_items,
                     "precheck_warnings": format_precheck_findings_json(&prepared.precheck.warnings),
                     "policy_flags": out.invocation.policy_flags,
                     "warnings": out.invocation.warnings,
                     "requests": out.invocation.requests,
+                    "telemetry": telemetry,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {

@@ -1,3 +1,7 @@
+use crate::cli::telemetry::{
+    AuditTelemetry, AuditTelemetryInput, CLI_JSON_SCHEMA_VERSION, CliQuietExit,
+    classify_error_kind, telemetry_from_error, wrap_json_command_result,
+};
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::drivers::load_drivers;
 use crate::manuscript::{
@@ -75,7 +79,36 @@ enum SlotAuditKind {
     Proof,
 }
 
+impl SlotAuditKind {
+    fn kind_str(self) -> &'static str {
+        match self {
+            Self::Fidelity => "fidelity",
+            Self::Proof => "proof",
+        }
+    }
+
+    fn task_type(self) -> &'static str {
+        match self {
+            Self::Fidelity => "manuscript_slot_fidelity",
+            Self::Proof => "manuscript_slot_proof",
+        }
+    }
+}
+
 async fn run_manuscript_slot_audit_command(
+    cli_root: Option<PathBuf>,
+    args: ManuscriptSlotAuditRunArgs,
+    kind: SlotAuditKind,
+) -> Result<()> {
+    let json = args.json;
+    wrap_json_command_result(
+        json,
+        kind.task_type(),
+        run_manuscript_slot_audit_command_inner(cli_root, args, kind).await,
+    )
+}
+
+async fn run_manuscript_slot_audit_command_inner(
     cli_root: Option<PathBuf>,
     args: ManuscriptSlotAuditRunArgs,
     kind: SlotAuditKind,
@@ -131,13 +164,10 @@ async fn run_manuscript_slot_audit_command(
 
     if targets.is_empty() {
         if args.json {
-            let kind_str = match kind {
-                SlotAuditKind::Fidelity => "fidelity",
-                SlotAuditKind::Proof => "proof",
-            };
             let payload = serde_json::json!({
+                "schema_version": CLI_JSON_SCHEMA_VERSION,
                 "slug": insp.slug,
-                "kind": kind_str,
+                "kind": kind.kind_str(),
                 "blocked": 0,
                 "results": [],
             });
@@ -155,6 +185,7 @@ async fn run_manuscript_slot_audit_command(
         return Ok(());
     }
 
+    let model_requested = args.model.clone();
     let exec_opts = SlotAuditExecOptions {
         ws_root: &ws.root,
         driver_name: &drv_name,
@@ -167,10 +198,8 @@ async fn run_manuscript_slot_audit_command(
         evidence_lock: None,
         allow_api_billing: allow_api,
     };
-    let kind_str = match kind {
-        SlotAuditKind::Fidelity => "fidelity",
-        SlotAuditKind::Proof => "proof",
-    };
+    let kind_str = kind.kind_str();
+    let task_type = kind.task_type();
     let mut blocked = 0usize;
     let mut json_rows: Vec<serde_json::Value> = Vec::new();
     for slot_id in &targets {
@@ -181,11 +210,24 @@ async fn run_manuscript_slot_audit_command(
                     .map(|r| match r {
                         SlotFidelityRunResult::Cancelled => None,
                         SlotFidelityRunResult::Completed(out) => {
+                            let telemetry = AuditTelemetry::from_invocation(AuditTelemetryInput {
+                                task_type,
+                                driver_name: &drv_name,
+                                driver_cfg: Some(drv_cfg),
+                                model_requested: model_requested.as_deref(),
+                                effort: Some(effort),
+                                invocation: &out.invocation,
+                                eval_runtime_backend: None,
+                                eval_rounds: 0,
+                                eval_executions: 0,
+                                truncated_items: &[],
+                            });
                             let row = serde_json::json!({
                                 "slot_id": out.slot_id,
                                 "verdict": out.record.verdict.to_string(),
                                 "is_blocking": out.record.verdict.is_blocking(),
                                 "summary": out.record.summary,
+                                "abstain_reason": out.abstain_reason,
                                 "notes": out.record.notes,
                                 "driver": out.record.driver,
                                 "model": out.record.model,
@@ -195,6 +237,7 @@ async fn run_manuscript_slot_audit_command(
                                 "requests": out.invocation.requests,
                                 "policy_flags": out.invocation.policy_flags,
                                 "warnings": out.invocation.warnings,
+                                "telemetry": telemetry,
                             });
                             Some((
                                 out.slot_id,
@@ -215,11 +258,24 @@ async fn run_manuscript_slot_audit_command(
                     .map(|r| match r {
                         SlotProofRunResult::Cancelled => None,
                         SlotProofRunResult::Completed(out) => {
+                            let telemetry = AuditTelemetry::from_invocation(AuditTelemetryInput {
+                                task_type,
+                                driver_name: &drv_name,
+                                driver_cfg: Some(drv_cfg),
+                                model_requested: model_requested.as_deref(),
+                                effort: Some(effort),
+                                invocation: &out.invocation,
+                                eval_runtime_backend: None,
+                                eval_rounds: 0,
+                                eval_executions: 0,
+                                truncated_items: &out.truncated_items,
+                            });
                             let row = serde_json::json!({
                                 "slot_id": out.slot_id,
                                 "verdict": out.record.verdict.to_string(),
                                 "is_blocking": out.record.verdict.is_blocking(),
                                 "summary": out.record.summary,
+                                "abstain_reason": out.abstain_reason,
                                 "notes": out.record.notes,
                                 "driver": out.record.driver,
                                 "model": out.record.model,
@@ -227,8 +283,10 @@ async fn run_manuscript_slot_audit_command(
                                 "harness": out.invocation.harness,
                                 "wall_ms": out.invocation.wall_ms,
                                 "requests": out.invocation.requests,
+                                "truncated_items": out.truncated_items,
                                 "policy_flags": out.invocation.policy_flags,
                                 "warnings": out.invocation.warnings,
+                                "telemetry": telemetry,
                             });
                             Some((
                                 out.slot_id,
@@ -248,15 +306,29 @@ async fn run_manuscript_slot_audit_command(
             Ok(v) => v,
             Err(err) => {
                 if args.json {
+                    let err_telemetry = telemetry_from_error(
+                        task_type,
+                        Some(&drv_name),
+                        Some(drv_cfg),
+                        model_requested.as_deref(),
+                        Some(effort),
+                        &err,
+                    );
                     let payload = serde_json::json!({
+                        "schema_version": CLI_JSON_SCHEMA_VERSION,
+                        "ok": false,
+                        "task_type": task_type,
                         "slug": insp.slug,
                         "kind": kind_str,
                         "blocked": blocked,
                         "results": json_rows,
                         "failed_slot": slot_id,
-                        "error": err.to_string(),
+                        "error_kind": classify_error_kind(&err),
+                        "error": format!("{err:#}"),
+                        "telemetry": err_telemetry,
                     });
                     println!("{}", serde_json::to_string_pretty(&payload)?);
+                    return Err(anyhow::Error::new(CliQuietExit { code: 1 }));
                 }
                 return Err(err);
             }
@@ -288,6 +360,7 @@ async fn run_manuscript_slot_audit_command(
     }
     if args.json {
         let payload = serde_json::json!({
+            "schema_version": CLI_JSON_SCHEMA_VERSION,
             "slug": insp.slug,
             "kind": kind_str,
             "blocked": blocked,
@@ -296,6 +369,9 @@ async fn run_manuscript_slot_audit_command(
         println!("{}", serde_json::to_string_pretty(&payload)?);
     }
     if blocked > 0 {
+        if args.json {
+            return Err(anyhow::Error::new(CliQuietExit { code: 1 }));
+        }
         let what = match kind {
             SlotAuditKind::Fidelity => "blocking statement fidelity drift",
             SlotAuditKind::Proof => "blocking proof audit findings",

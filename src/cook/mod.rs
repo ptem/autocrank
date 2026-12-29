@@ -1,12 +1,16 @@
 mod branch;
+mod budget;
 mod guard;
+mod native_dev;
 
 pub use branch::*;
+pub use budget::{BudgetLedger, BudgetSnapshot, EXIT_CODE_BUDGET_EXHAUSTED};
 pub use guard::*;
 
 use crate::drivers::{
     DriverConfig, DriverRole, InvokeOptions, infer_model_family,
-    invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
+    invoke_driver_with_options_streaming, is_dev_capable, is_driver_runnable,
+    is_native_http_dev_driver, load_drivers,
 };
 use crate::frontier::{check_card_cookable, collect_prereqs, compute_next_frontier_for};
 #[cfg(test)]
@@ -50,17 +54,21 @@ pub enum CookPhase {
     Gap,
     Abstained,
     Falsified,
+    BudgetExhausted,
     Stopped,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CookOutcome {
     pub branch: String,
     pub worktree: PathBuf,
     pub base_sha: String,
+    pub head_sha: String,
     pub final_phase: CookPhase,
     pub steps_run: usize,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetSnapshot>,
 }
 
 pub type CookPhaseCallback = Arc<dyn Fn(CookPhase, usize, &str) + Send + Sync>;
@@ -86,6 +94,8 @@ pub struct CookOptions {
     pub second_opinion_model: Option<String>,
     pub second_opinion_effort: Option<EffortLevel>,
     pub allow_api_billing: bool,
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
 }
 
 /// Typed wrapper tagging driver invocation failures with the exact `(driver, model)` that failed,
@@ -117,11 +127,33 @@ fn wrap_driver_err(driver: &str, model: Option<&str>, source: anyhow::Error) -> 
     })
 }
 
+static COOK_EMIT_TO_STDERR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Scoped guard routing `[cook]` human progress lines to stderr while `--json` output is active.
+pub struct CookEmitStderrGuard;
+
+impl CookEmitStderrGuard {
+    pub fn enter() -> Self {
+        COOK_EMIT_TO_STDERR.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CookEmitStderrGuard {
+    fn drop(&mut self) {
+        COOK_EMIT_TO_STDERR.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn emit(tx: &Option<broadcast::Sender<String>>, msg: String) {
     if let Some(t) = tx {
         let _ = t.send(msg.clone());
     }
-    println!("{msg}");
+    if COOK_EMIT_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        eprintln!("{msg}");
+    } else {
+        println!("{msg}");
+    }
 }
 
 async fn run_git_raw_stdout(dir: &Path, args: &[&str]) -> Result<String> {
@@ -210,8 +242,7 @@ struct CookBoundCheckCtx<'a> {
     thread: &'a str,
     claim: &'a str,
     check_id: &'a str,
-    step_timeout: Duration,
-    cancel_rx: Option<watch::Receiver<bool>>,
+    opts: BoundCheckOptions,
 }
 
 /// Execute one bound check inside an automated cook worktree with bounded timeout and
@@ -228,27 +259,14 @@ async fn run_cook_bound_check(
         thread,
         claim,
         check_id,
-        step_timeout,
-        cancel_rx,
+        opts,
     } = ctx;
     // Anchor the trust root BEFORE untrusted check code executes inside `wt_dir`.
     let pre_main_ws = trusted_main_ws
         .map(Path::to_path_buf)
         .or_else(|| crate::git::main_worktree_workspace_root(wt_dir));
     let pre_check_sha = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
-    let outcome = execute_bound_check_with_options(
-        ws,
-        thread,
-        claim,
-        check_id,
-        BoundCheckOptions {
-            timeout: Some(step_timeout),
-            cancel_rx,
-            cook_worker: true,
-            ..BoundCheckOptions::default()
-        },
-    )
-    .await?;
+    let outcome = execute_bound_check_with_options(ws, thread, claim, check_id, opts).await?;
     match outcome {
         BoundCheckOutcome::Completed(rec) => {
             if let Some(ref main_ws) = pre_main_ws {
@@ -293,17 +311,17 @@ pub(crate) struct CookRuntimeHooks {
     pub(crate) sync_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     pub(crate) pinned_drivers: Option<crate::drivers::DriversFile>,
     pub(crate) pinned_referee_eval: Option<(bool, u8)>,
+    pub(crate) budget: Option<Arc<BudgetLedger>>,
 }
 
-/// Run a bounded unattended research loop on an isolated git worktree/branch.
-/// Every `develop` step is strictly followed by deterministic checks + fresh-context `referee`.
-pub async fn run_cook(
+/// Run a bounded unattended research loop on an isolated git worktree/branch, returning the full
+/// structured `CookOutcome`.
+pub async fn run_cook_outcome(
     ws_root: &Path,
     opts: CookOptions,
     log_tx: Option<broadcast::Sender<String>>,
-) -> Result<String> {
-    let outcome = run_cook_with_hooks(ws_root, opts, None, log_tx, None, None).await?;
-    Ok(outcome.branch)
+) -> Result<CookOutcome> {
+    run_cook_with_hooks(ws_root, opts, None, log_tx, None, None).await
 }
 
 fn is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
@@ -316,7 +334,7 @@ fn notify_phase(cb: &Option<CookPhaseCallback>, phase: CookPhase, step: usize, m
     }
 }
 
-/// Like `run_cook`, with optional custom branch name, structured phase callbacks, and cancellation.
+/// Like `run_cook_outcome`, with optional custom branch name, progress callbacks, and cancellation.
 pub async fn run_cook_with_hooks(
     ws_root: &Path,
     opts: CookOptions,
@@ -337,6 +355,7 @@ pub async fn run_cook_with_hooks(
             sync_lock: None,
             pinned_drivers: None,
             pinned_referee_eval: None,
+            budget: None,
         },
     )
     .await
@@ -368,9 +387,9 @@ fn resolve_cook_drivers(
         .get(&opts.dev_driver)
         .ok_or_else(|| anyhow!("unknown dev driver `{}`", opts.dev_driver))?
         .clone();
-    if !matches!(dev_drv, DriverConfig::Cli { .. }) {
+    if !is_dev_capable(&dev_drv) {
         bail!(
-            "develop/falsify driver `{}` must be an official `cli` driver (HTTP API drivers are reserved for read-only scout/referee roles)",
+            "develop/falsify driver `{}` is not dev-capable",
             opts.dev_driver
         );
     }
@@ -746,6 +765,7 @@ struct CookRunCtx<'a> {
     branch: &'a str,
     opts: &'a CookOptions,
     drivers: &'a ResolvedCookDrivers,
+    budget: &'a BudgetLedger,
     enable_eval: bool,
     max_eval_rounds: u8,
     step_dur: Duration,
@@ -757,6 +777,7 @@ struct CookRunCtx<'a> {
 enum WorkerTurnOutcome {
     Completed,
     Cancelled,
+    BudgetExhausted(String),
 }
 
 enum ChecksStageOutcome {
@@ -771,6 +792,7 @@ enum DevelopStageOutcome {
     Cancelled,
     Falsified { check_id: String },
     Stagnated,
+    BudgetExhausted(String),
 }
 
 struct RefereePassSpec<'a> {
@@ -835,6 +857,9 @@ impl CookRunCtx<'_> {
             ),
         };
 
+        if let Some(reason) = self.budget.exhausted_reason() {
+            return Ok(WorkerTurnOutcome::BudgetExhausted(reason));
+        }
         notify_phase(self.phase_cb, phase, step, &phase_msg);
         emit(
             self.log_tx,
@@ -843,29 +868,117 @@ impl CookRunCtx<'_> {
         let before_sha = run_git(self.wt_dir, &["rev-parse", "HEAD"]).await?;
         let mut prompt = compose_prompt(ws, step_thread, Some(target_claim), role)?;
         append_cook_worker_instructions(&mut prompt, step_thread, target_claim);
-        let dev_opts = InvokeOptions {
-            role: DriverRole::Dev,
-            model: self.opts.dev_model.clone(),
-            effort: Some(self.opts.dev_effort),
-            no_session_persistence: false,
-            cook_worker: true,
-            system_prompt: None,
-            allow_prompt_caching: false,
-            allow_api_billing: self.opts.allow_api_billing,
+
+        let is_native = is_native_http_dev_driver(&self.drivers.dev_drv);
+        let dev_configured_model = BudgetLedger::effective_driver_model(
+            self.opts.dev_model.as_deref(),
+            &self.drivers.dev_drv,
+        );
+        let base_ledger = budget::CookLedgerRecordInput {
+            ws_root: self.ws_root,
+            budget: self.budget,
+            task_type: role_lbl,
+            role: "dev",
+            thread: step_thread,
+            card: Some(target_claim),
+            claim_hash_before: Some(before_hash),
+            driver: &self.opts.dev_driver,
+            model_hint: dev_configured_model.as_deref(),
+            effort: Some(self.opts.dev_effort.as_str()),
+            raw_outcome: "ok",
+            step,
+            stop_reason: None,
         };
-        let inv = match timeout(
-            self.step_dur,
-            invoke_driver_with_options_streaming(
-                &self.drivers.dev_drv,
-                &prompt,
-                self.wt_dir,
-                &dev_opts,
-                self.log_tx.as_ref(),
-                self.cancel_rx.clone(),
-            ),
-        )
-        .await
-        {
+        let mut budget_hit: Option<String> = None;
+        let step_result = if is_native {
+            match timeout(
+                self.step_dur,
+                native_dev::run_native_worker_turn(native_dev::NativeWorkerTurnParams {
+                    wt_dir: self.wt_dir,
+                    thread: step_thread,
+                    claim: target_claim,
+                    role,
+                    prompt: &prompt,
+                    driver_name: &self.opts.dev_driver,
+                    driver: &self.drivers.dev_drv,
+                    model: self.opts.dev_model.as_deref(),
+                    effort: self.opts.dev_effort,
+                    allow_api_billing: self.opts.allow_api_billing,
+                    step_timeout: self.step_dur,
+                    budget: Some(self.budget),
+                    log_tx: self.log_tx,
+                    cancel_rx: self.cancel_rx.clone(),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(native_dev::NativeWorkerTurnResult::Completed(inv))) => Ok(Ok(inv)),
+                Ok(Ok(native_dev::NativeWorkerTurnResult::Cancelled(inv))) => {
+                    budget::record_cook_ledger_without_charging(
+                        budget::CookLedgerRecordInput {
+                            raw_outcome: "cancelled",
+                            stop_reason: Some("cancelled"),
+                            ..base_ledger
+                        },
+                        &inv,
+                    );
+                    emit(
+                        self.log_tx,
+                        format!("[cook] cancelled during {role_lbl} step."),
+                    );
+                    return Ok(WorkerTurnOutcome::Cancelled);
+                }
+                Ok(Ok(native_dev::NativeWorkerTurnResult::BudgetExhausted {
+                    invocation,
+                    reason,
+                })) => {
+                    budget_hit = Some(reason);
+                    Ok(Ok(invocation))
+                }
+                Ok(Ok(native_dev::NativeWorkerTurnResult::DriverError { invocation, error })) => {
+                    let err_msg = error.to_string();
+                    budget::record_cook_ledger_without_charging(
+                        budget::CookLedgerRecordInput {
+                            raw_outcome: "error",
+                            stop_reason: Some(err_msg.as_str()),
+                            ..base_ledger
+                        },
+                        &invocation,
+                    );
+                    return Err(wrap_driver_err(
+                        &self.opts.dev_driver,
+                        self.opts.dev_model.as_deref(),
+                        error,
+                    ));
+                }
+                Ok(Err(e)) => Ok(Err(e)),
+                Err(elapsed) => Err(elapsed),
+            }
+        } else {
+            let dev_opts = InvokeOptions {
+                role: DriverRole::Dev,
+                model: self.opts.dev_model.clone(),
+                effort: Some(self.opts.dev_effort),
+                no_session_persistence: false,
+                cook_worker: true,
+                system_prompt: None,
+                allow_prompt_caching: false,
+                allow_api_billing: self.opts.allow_api_billing,
+            };
+            timeout(
+                self.step_dur,
+                invoke_driver_with_options_streaming(
+                    &self.drivers.dev_drv,
+                    &prompt,
+                    self.wt_dir,
+                    &dev_opts,
+                    self.log_tx.as_ref(),
+                    self.cancel_rx.clone(),
+                ),
+            )
+            .await
+        };
+        let inv = match step_result {
             Ok(Ok(inv)) => inv,
             Ok(Err(_)) if is_cancelled(self.cancel_rx) => {
                 emit(
@@ -883,32 +996,37 @@ impl CookRunCtx<'_> {
             }
             Err(_) => bail!("{timeout_msg}"),
         };
+
         for w in &inv.warnings {
             emit(self.log_tx, format!("[warn] {w}"));
         }
+        // Charge CLI worker usage immediately (native worker already charged per-turn; write
+        // the full invocation entry into `.ledger/runs/` without re-charging `self.budget`).
+        let ledger_exhausted = if is_native {
+            budget::record_cook_ledger_without_charging(
+                budget::CookLedgerRecordInput {
+                    raw_outcome: if budget_hit.is_some() {
+                        "budget_exhausted"
+                    } else {
+                        "ok"
+                    },
+                    stop_reason: budget_hit.as_deref(),
+                    ..base_ledger
+                },
+                &inv,
+            );
+            budget_hit
+                .clone()
+                .or_else(|| self.budget.exhausted_reason())
+        } else {
+            budget::record_cook_invocation_and_charge(base_ledger, &inv)
+        };
+
         verify_cook_worktree_git_integrity(self.ws_root, self.wt_dir, Some(self.branch)).await?;
         verify_no_evidence_tampering(self.wt_dir, &before_sha).await?;
         verify_no_excerpt_self_verification(self.wt_dir, &before_sha).await?;
         verify_no_role_or_provenance_tampering(self.wt_dir, &before_sha).await?;
         let ws_post = verify_target_card_parses_cleanly(self.wt_dir, step_thread, target_claim)?;
-        let after_hash = evaluate_workspace(&ws_post)
-            .card(step_thread, target_claim)
-            .map(|s| s.merkle_hash.clone());
-        let entry = crate::ledger::build_ledger_entry(
-            crate::ledger::LedgerEntryInput {
-                task_type: role_lbl,
-                role: "dev",
-                thread: step_thread,
-                card: Some(target_claim),
-                claim_hash_before: Some(before_hash),
-                claim_hash_after: after_hash.as_deref(),
-                driver: &self.opts.dev_driver,
-                effort: Some(self.opts.dev_effort.as_str()),
-                raw_outcome: "ok",
-            },
-            &inv,
-        );
-        crate::ledger::record_run_ledger_best_effort(self.ws_root, &entry);
         stage_and_commit_worker_changes(WorkerCommitCtx {
             wt_dir: self.wt_dir,
             before_sha: &before_sha,
@@ -921,6 +1039,10 @@ impl CookRunCtx<'_> {
             log_tx: self.log_tx,
         })
         .await?;
+        if let Some(reason) = ledger_exhausted {
+            emit(self.log_tx, format!("[cook] {reason}; halting cleanly."));
+            return Ok(WorkerTurnOutcome::BudgetExhausted(reason));
+        }
         Ok(WorkerTurnOutcome::Completed)
     }
 
@@ -968,8 +1090,13 @@ impl CookRunCtx<'_> {
                 thread: step_thread,
                 claim: target_claim,
                 check_id: &ch.id,
-                step_timeout: self.step_dur,
-                cancel_rx: self.cancel_rx.clone(),
+                opts: BoundCheckOptions {
+                    timeout: Some(self.step_dur),
+                    cancel_rx: self.cancel_rx.clone(),
+                    cook_worker: true,
+                    worker_check: is_native_http_dev_driver(&self.drivers.dev_drv),
+                    ..BoundCheckOptions::default()
+                },
             })
             .await?
             else {
@@ -1044,6 +1171,20 @@ impl CookRunCtx<'_> {
         Ok(ChecksStageOutcome::Passed)
     }
 
+    fn needs_second_opinion(&self, step_thread: &str, target_claim: &str) -> bool {
+        if self.drivers.second_opinion.is_none() {
+            return false;
+        }
+        Workspace::load(self.wt_dir)
+            .ok()
+            .and_then(|w| {
+                w.load_evidence_strict(step_thread, target_claim)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|ev| ev.has_prior_non_precheck_rejection())
+    }
+
     async fn run_second_opinion_pass(
         &self,
         step_thread: &str,
@@ -1055,17 +1196,6 @@ impl CookRunCtx<'_> {
         let Some((so_name, so_drv)) = self.drivers.second_opinion.as_ref() else {
             return Ok(SecondOpinionOutcome::Skipped);
         };
-        let needs_so = Workspace::load(self.wt_dir)
-            .ok()
-            .and_then(|w| {
-                w.load_evidence_strict(step_thread, target_claim)
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|ev| ev.has_prior_non_precheck_rejection());
-        if !needs_so {
-            return Ok(SecondOpinionOutcome::Skipped);
-        }
         if is_cancelled(self.cancel_rx) {
             emit(
                 self.log_tx,
@@ -1143,6 +1273,7 @@ impl CookRunCtx<'_> {
             max_eval_rounds: self.max_eval_rounds,
             allow_api_billing: self.opts.allow_api_billing,
         };
+        let ref_configured_model = BudgetLedger::effective_driver_model(spec.model, spec.driver);
         let out = match execute_prepared_referee_pass(prepared_ref, &exec_opts).await {
             Ok(RefereeExecResult::Completed(o)) => o,
             Ok(RefereeExecResult::Cancelled) => {
@@ -1150,6 +1281,20 @@ impl CookRunCtx<'_> {
                 return Ok(None);
             }
             Err(e) => {
+                if let Some(f) = e
+                    .downcast_ref::<crate::referee::BlindAuditFailure>()
+                    .or_else(|| {
+                        e.downcast_ref::<crate::referee::RefereeParseError>()
+                            .and_then(|pe| pe.failure.as_deref())
+                    })
+                    && let Some(ref inv) = f.invocation
+                {
+                    self.budget.record_usage(
+                        inv.model.as_deref(),
+                        ref_configured_model.as_deref(),
+                        &inv.requests,
+                    );
+                }
                 if e.downcast_ref::<crate::referee::RefereeParseError>()
                     .is_some()
                 {
@@ -1158,6 +1303,11 @@ impl CookRunCtx<'_> {
                 return Err(wrap_driver_err(spec.driver_name, spec.model, e));
             }
         };
+        self.budget.record_usage(
+            out.invocation.model.as_deref(),
+            ref_configured_model.as_deref(),
+            &out.invocation.requests,
+        );
         for w in &out.invocation.warnings {
             emit(self.log_tx, format!("[warn] {w}"));
         }
@@ -1230,8 +1380,8 @@ impl CookRunCtx<'_> {
             } else {
                 PromptRole::Develop
             };
-            if matches!(
-                self.run_worker_turn(
+            match self
+                .run_worker_turn(
                     ws,
                     step_thread,
                     target_claim,
@@ -1239,10 +1389,13 @@ impl CookRunCtx<'_> {
                     &before_develop_hash,
                     step,
                 )
-                .await?,
-                WorkerTurnOutcome::Cancelled
-            ) {
-                return Ok(DevelopStageOutcome::Cancelled);
+                .await?
+            {
+                WorkerTurnOutcome::Completed => {}
+                WorkerTurnOutcome::Cancelled => return Ok(DevelopStageOutcome::Cancelled),
+                WorkerTurnOutcome::BudgetExhausted(reason) => {
+                    return Ok(DevelopStageOutcome::BudgetExhausted(reason));
+                }
             }
 
             // Stagnation / oscillation detection before running checks or paying for referee
@@ -1455,7 +1608,17 @@ impl CookRunCtx<'_> {
         }
 
         let mut second_opinion_ran = false;
-        if verdict == RefereeVerdict::Pass {
+        if verdict == RefereeVerdict::Pass && self.needs_second_opinion(step_thread, target_claim) {
+            if let Some(reason) = self.budget.exhausted_reason() {
+                emit(
+                    self.log_tx,
+                    format!("[cook] {reason}; skipping second opinion."),
+                );
+                return Ok(RefereeStageOutcome::Break {
+                    final_phase: CookPhase::BudgetExhausted,
+                    summary: reason,
+                });
+            }
             match self
                 .run_second_opinion_pass(
                     step_thread,
@@ -1480,13 +1643,23 @@ impl CookRunCtx<'_> {
             }
         }
 
-        Ok(self.classify_referee_verdict_outcome(
+        let res = self.classify_referee_verdict_outcome(
             &out.snapshot,
             verdict,
             second_opinion_ran,
             ref_check_digest,
             seen_rejected_states,
-        ))
+        );
+        if matches!(res, RefereeStageOutcome::Continue { .. })
+            && let Some(reason) = self.budget.exhausted_reason()
+        {
+            emit(self.log_tx, format!("[cook] {reason}; halting cleanly."));
+            return Ok(RefereeStageOutcome::Break {
+                final_phase: CookPhase::BudgetExhausted,
+                summary: reason,
+            });
+        }
+        Ok(res)
     }
 
     fn classify_referee_verdict_outcome(
@@ -1655,6 +1828,298 @@ fn resolve_cook_referee_eval(ws_root: &Path, pinned: Option<(bool, u8)>) -> Resu
     Ok((en, eff.referee_eval_max_rounds))
 }
 
+async fn finish_cook_outcome(
+    branch: &str,
+    wt_dir: &Path,
+    base_sha: &str,
+    final_phase: CookPhase,
+    steps_run: usize,
+    summary: String,
+    budget: &BudgetLedger,
+) -> CookOutcome {
+    let head_sha = run_git(wt_dir, &["rev-parse", "HEAD"])
+        .await
+        .unwrap_or_else(|_| base_sha.to_string());
+    CookOutcome {
+        branch: branch.to_string(),
+        worktree: wt_dir.to_path_buf(),
+        base_sha: base_sha.to_string(),
+        head_sha,
+        final_phase,
+        steps_run,
+        summary,
+        budget: Some(budget.snapshot()),
+    }
+}
+
+fn preflight_cook_budget(
+    budget: &BudgetLedger,
+    opts: &CookOptions,
+    drivers: &ResolvedCookDrivers,
+) -> Result<()> {
+    let mut participants: Vec<(&str, &DriverConfig, Option<&str>)> = vec![
+        ("dev driver", &drivers.dev_drv, opts.dev_model.as_deref()),
+        (
+            "referee driver",
+            &drivers.ref_drv,
+            opts.referee_model.as_deref(),
+        ),
+    ];
+    if let Some((_, ref so_drv)) = drivers.second_opinion {
+        participants.push((
+            "second-opinion driver",
+            so_drv,
+            drivers.second_opinion_model.as_deref(),
+        ));
+    }
+    budget.preflight_models(&participants)
+}
+
+async fn run_cook_step_loop(ctx: &CookRunCtx<'_>, base_sha: &str) -> Result<CookOutcome> {
+    let mut seen_rejected_states: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut last_refereed_sha: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut final_phase = CookPhase::Stopped;
+    let mut summary = String::new();
+    let mut steps_run = 0usize;
+
+    for step in 1..=ctx.opts.max_steps {
+        if is_cancelled(ctx.cancel_rx) {
+            emit(ctx.log_tx, "[cook] cancelled before step start.".into());
+            final_phase = CookPhase::Stopped;
+            summary = "Cancelled".into();
+            break;
+        }
+        if let Some(reason) = ctx.budget.exhausted_reason() {
+            emit(ctx.log_tx, format!("[cook] {reason}; halting cleanly."));
+            final_phase = CookPhase::BudgetExhausted;
+            summary = reason;
+            break;
+        }
+
+        let ws = Workspace::load(ctx.wt_dir)?;
+        let ws_eval = evaluate_workspace(&ws);
+        let (step_thread, target_claim) =
+            match select_cook_step_target(&ws, &ws_eval, ctx.opts, step, steps_run, ctx.log_tx)? {
+                StepTarget::Claim(th, cid) => (th, cid),
+                StepTarget::Stop {
+                    final_phase: fp,
+                    summary: s,
+                } => {
+                    final_phase = fp;
+                    summary = s;
+                    break;
+                }
+            };
+
+        steps_run = step;
+        let thread = ws
+            .threads
+            .get(&step_thread)
+            .ok_or_else(|| anyhow!("thread `{step_thread}` not found"))?;
+        let eval = ws_eval
+            .threads
+            .get(&step_thread)
+            .ok_or_else(|| anyhow!("thread evaluation for `{step_thread}` missing"))?;
+        let target_key = (step_thread.clone(), target_claim.clone());
+
+        let cur_eval = eval.states.get(&target_claim).ok_or_else(|| {
+            anyhow!("evaluation state for `{step_thread}/{target_claim}` missing")
+        })?;
+        let cur_state = cur_eval.state;
+        if !last_refereed_sha.contains_key(&target_key)
+            && thread
+                .evidence
+                .get(&target_claim)
+                .is_some_and(|ev| !ev.effective_referee_history().is_empty())
+        {
+            last_refereed_sha.insert(target_key.clone(), base_sha.to_string());
+        }
+        if ctx.opts.claim.is_some()
+            && (cur_state == EpistemicState::RefereeAbstain
+                || cur_eval.has_direct_abstain_note_taint())
+        {
+            emit(
+                ctx.log_tx,
+                format!(
+                    "[cook] target `{step_thread}/{target_claim}` is in RefereeAbstain on the current revision; halting for human review instead of retrying."
+                ),
+            );
+            final_phase = CookPhase::Abstained;
+            summary = "Referee abstained (human review needed)".into();
+            break;
+        }
+        if ctx.opts.claim.is_some() && !cur_eval.needs_direct_cook_work() {
+            emit(
+                ctx.log_tx,
+                format!(
+                    "[cook] target `{step_thread}/{target_claim}` already in {cur_state:?}; stopping cleanly."
+                ),
+            );
+            final_phase = CookPhase::Passed;
+            summary = "Already refereed".into();
+            break;
+        }
+
+        emit(
+            ctx.log_tx,
+            format!(
+                "[cook] step {step}/{}: target `{step_thread}/{target_claim}` (state={:?}, hash={})",
+                ctx.opts.max_steps, cur_state, cur_eval.short_hash
+            ),
+        );
+
+        let mut ran_checks_this_step = false;
+        if cur_state == EpistemicState::Untested && !cur_eval.has_failed_check {
+            match ctx
+                .run_worker_turn(
+                    &ws,
+                    &step_thread,
+                    &target_claim,
+                    PromptRole::Falsify,
+                    &cur_eval.merkle_hash,
+                    step,
+                )
+                .await?
+            {
+                WorkerTurnOutcome::Completed => {}
+                WorkerTurnOutcome::Cancelled => {
+                    final_phase = CookPhase::Stopped;
+                    summary = "Cancelled".into();
+                    break;
+                }
+                WorkerTurnOutcome::BudgetExhausted(reason) => {
+                    final_phase = CookPhase::BudgetExhausted;
+                    summary = reason;
+                    break;
+                }
+            }
+            match ctx
+                .run_bound_checks(&step_thread, &target_claim, step, true)
+                .await?
+            {
+                ChecksStageOutcome::Passed => ran_checks_this_step = true,
+                ChecksStageOutcome::Cancelled => {
+                    final_phase = CookPhase::Stopped;
+                    summary = "Cancelled".into();
+                    break;
+                }
+                ChecksStageOutcome::Falsified { check_id } => {
+                    return Ok(finish_cook_outcome(
+                        ctx.branch,
+                        ctx.wt_dir,
+                        base_sha,
+                        CookPhase::Falsified,
+                        steps_run,
+                        format!("Falsification check `{check_id}` failed"),
+                        ctx.budget,
+                    )
+                    .await);
+                }
+                ChecksStageOutcome::NonFalsifFailed { check_id } => {
+                    final_phase = CookPhase::Gap;
+                    summary = format!("Bound check `{check_id}` failed during falsify step");
+                    continue;
+                }
+            }
+        }
+
+        if !ran_checks_this_step {
+            match ctx
+                .run_develop_and_gate_stage(
+                    &ws,
+                    &step_thread,
+                    &target_claim,
+                    cur_eval,
+                    step,
+                    &mut seen_rejected_states,
+                )
+                .await?
+            {
+                DevelopStageOutcome::Passed => {}
+                DevelopStageOutcome::Stagnated => {
+                    final_phase = if cur_state == EpistemicState::Falsified {
+                        CookPhase::Falsified
+                    } else {
+                        CookPhase::Gap
+                    };
+                    summary =
+                        "Stagnation/oscillation: state unchanged or revisited after fix".into();
+                    break;
+                }
+                DevelopStageOutcome::Cancelled => {
+                    final_phase = CookPhase::Stopped;
+                    summary = "Cancelled".into();
+                    break;
+                }
+                DevelopStageOutcome::BudgetExhausted(reason) => {
+                    final_phase = CookPhase::BudgetExhausted;
+                    summary = reason;
+                    break;
+                }
+                DevelopStageOutcome::Falsified { check_id } => {
+                    return Ok(finish_cook_outcome(
+                        ctx.branch,
+                        ctx.wt_dir,
+                        base_sha,
+                        CookPhase::Falsified,
+                        steps_run,
+                        format!("Falsification check `{check_id}` failed"),
+                        ctx.budget,
+                    )
+                    .await);
+                }
+            }
+        }
+
+        match ctx
+            .run_referee_stage(
+                &step_thread,
+                &target_claim,
+                step,
+                &mut last_refereed_sha,
+                &mut seen_rejected_states,
+            )
+            .await?
+        {
+            RefereeStageOutcome::Break {
+                final_phase: fp,
+                summary: s,
+            } => {
+                final_phase = fp;
+                summary = s;
+                break;
+            }
+            RefereeStageOutcome::Continue {
+                final_phase: fp,
+                summary: s,
+            } => {
+                final_phase = fp;
+                summary = s;
+            }
+        }
+    }
+
+    emit(
+        ctx.log_tx,
+        format!(
+            "[cook] finished. Inspect with `autocrank cook diff {}` (or `autocrank serve` inside {}) and merge via `autocrank cook merge {}`.",
+            ctx.branch,
+            ctx.wt_dir.display(),
+            ctx.branch
+        ),
+    );
+    Ok(finish_cook_outcome(
+        ctx.branch,
+        ctx.wt_dir,
+        base_sha,
+        final_phase,
+        steps_run,
+        summary,
+        ctx.budget,
+    )
+    .await)
+}
+
 pub(crate) async fn run_cook_with_runtime_hooks(
     ws_root: &Path,
     opts: CookOptions,
@@ -1669,6 +2134,7 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         sync_lock,
         pinned_drivers,
         pinned_referee_eval,
+        budget: injected_budget,
     } = hooks;
     if crate::drivers::is_cook_worker_env() {
         bail!(
@@ -1680,6 +2146,11 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         bail!("max_steps must be between 1 and 20");
     }
     let resolved_drivers = resolve_cook_drivers(ws_root, &opts, &log_tx, pinned_drivers.as_ref())?;
+    let budget_ledger = match injected_budget {
+        Some(b) => b,
+        None => BudgetLedger::load_for_workspace(ws_root, opts.max_tokens, opts.max_cost_usd)?,
+    };
+    preflight_cook_budget(&budget_ledger, &opts, &resolved_drivers)?;
     if opts.claim.is_some() && opts.for_target.is_some() {
         bail!("cannot combine `--claim` and `--for` in the same cook invocation");
     }
@@ -1724,6 +2195,7 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         branch: &branch,
         opts: &opts,
         drivers: &resolved_drivers,
+        budget: &budget_ledger,
         enable_eval,
         max_eval_rounds,
         step_dur: Duration::from_secs(opts.step_timeout_secs.max(30)),
@@ -1732,230 +2204,13 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         cancel_rx: &cancel_rx,
     };
 
-    let loop_res: Result<CookOutcome> = async {
-        let mut seen_rejected_states: HashSet<(String, String, String, String)> = HashSet::new();
-        let mut last_refereed_sha: BTreeMap<(String, String), String> = BTreeMap::new();
-        let mut final_phase = CookPhase::Stopped;
-        let mut summary = String::new();
-        let mut steps_run = 0usize;
-
-        for step in 1..=opts.max_steps {
-            if is_cancelled(&cancel_rx) {
-                emit(&log_tx, "[cook] cancelled before step start.".into());
-                final_phase = CookPhase::Stopped;
-                summary = "Cancelled".into();
-                break;
-            }
-
-            let ws = Workspace::load(&wt_dir)?;
-            let ws_eval = evaluate_workspace(&ws);
-            let (step_thread, target_claim) =
-                match select_cook_step_target(&ws, &ws_eval, &opts, step, steps_run, &log_tx)? {
-                    StepTarget::Claim(th, cid) => (th, cid),
-                    StepTarget::Stop {
-                        final_phase: fp,
-                        summary: s,
-                    } => {
-                        final_phase = fp;
-                        summary = s;
-                        break;
-                    }
-                };
-
-            steps_run = step;
-            let thread = ws
-                .threads
-                .get(&step_thread)
-                .ok_or_else(|| anyhow!("thread `{step_thread}` not found"))?;
-            let eval = ws_eval
-                .threads
-                .get(&step_thread)
-                .ok_or_else(|| anyhow!("thread evaluation for `{step_thread}` missing"))?;
-            let target_key = (step_thread.clone(), target_claim.clone());
-
-            let cur_eval = eval.states.get(&target_claim).ok_or_else(|| {
-                anyhow!("evaluation state for `{step_thread}/{target_claim}` missing")
-            })?;
-            let cur_state = cur_eval.state;
-            if !last_refereed_sha.contains_key(&target_key)
-                && thread
-                    .evidence
-                    .get(&target_claim)
-                    .is_some_and(|ev| !ev.effective_referee_history().is_empty())
-            {
-                last_refereed_sha.insert(target_key.clone(), base_sha.clone());
-            }
-            if opts.claim.is_some()
-                && (cur_state == EpistemicState::RefereeAbstain
-                    || cur_eval.has_direct_abstain_note_taint())
-            {
-                emit(
-                    &log_tx,
-                    format!(
-                        "[cook] target `{step_thread}/{target_claim}` is in RefereeAbstain on the current revision; halting for human review instead of retrying."
-                    ),
-                );
-                final_phase = CookPhase::Abstained;
-                summary = "Referee abstained (human review needed)".into();
-                break;
-            }
-            if opts.claim.is_some() && !cur_eval.needs_direct_cook_work() {
-                emit(
-                    &log_tx,
-                    format!(
-                        "[cook] target `{step_thread}/{target_claim}` already in {cur_state:?}; stopping cleanly."
-                    ),
-                );
-                final_phase = CookPhase::Passed;
-                summary = "Already refereed".into();
-                break;
-            }
-
-            emit(
-                &log_tx,
-                format!(
-                    "[cook] step {step}/{}: target `{step_thread}/{target_claim}` (state={:?}, hash={})",
-                    opts.max_steps, cur_state, cur_eval.short_hash
-                ),
-            );
-
-            // 1. If untested (and no bound check has already failed), run falsification-first step!
-            let mut ran_checks_this_step = false;
-            if cur_state == EpistemicState::Untested && !cur_eval.has_failed_check {
-                if matches!(
-                    ctx.run_worker_turn(
-                        &ws,
-                        &step_thread,
-                        &target_claim,
-                        PromptRole::Falsify,
-                        &cur_eval.merkle_hash,
-                        step,
-                    )
-                    .await?,
-                    WorkerTurnOutcome::Cancelled
-                ) {
-                    final_phase = CookPhase::Stopped;
-                    summary = "Cancelled".into();
-                    break;
-                }
-                match ctx
-                    .run_bound_checks(&step_thread, &target_claim, step, true)
-                    .await?
-                {
-                    ChecksStageOutcome::Passed => ran_checks_this_step = true,
-                    ChecksStageOutcome::Cancelled => {
-                        final_phase = CookPhase::Stopped;
-                        summary = "Cancelled".into();
-                        break;
-                    }
-                    ChecksStageOutcome::Falsified { check_id } => {
-                        return Ok(CookOutcome {
-                            branch: branch.clone(),
-                            worktree: wt_dir.clone(),
-                            base_sha: base_sha.clone(),
-                            final_phase: CookPhase::Falsified,
-                            steps_run,
-                            summary: format!("Falsification check `{check_id}` failed"),
-                        });
-                    }
-                    ChecksStageOutcome::NonFalsifFailed { check_id } => {
-                        final_phase = CookPhase::Gap;
-                        summary = format!("Bound check `{check_id}` failed during falsify step");
-                        continue;
-                    }
-                }
-            }
-
-            if !ran_checks_this_step {
-                match ctx
-                    .run_develop_and_gate_stage(
-                        &ws,
-                        &step_thread,
-                        &target_claim,
-                        cur_eval,
-                        step,
-                        &mut seen_rejected_states,
-                    )
-                    .await?
-                {
-                    DevelopStageOutcome::Passed => {}
-                    DevelopStageOutcome::Stagnated => {
-                        final_phase = if cur_state == EpistemicState::Falsified {
-                            CookPhase::Falsified
-                        } else {
-                            CookPhase::Gap
-                        };
-                        summary =
-                            "Stagnation/oscillation: state unchanged or revisited after fix".into();
-                        break;
-                    }
-                    DevelopStageOutcome::Cancelled => {
-                        final_phase = CookPhase::Stopped;
-                        summary = "Cancelled".into();
-                        break;
-                    }
-                    DevelopStageOutcome::Falsified { check_id } => {
-                        return Ok(CookOutcome {
-                            branch: branch.clone(),
-                            worktree: wt_dir.clone(),
-                            base_sha: base_sha.clone(),
-                            final_phase: CookPhase::Falsified,
-                            steps_run,
-                            summary: format!("Falsification check `{check_id}` failed"),
-                        });
-                    }
-                }
-            }
-
-            // 4 & 5. Pre-check + fresh-context adversarial referee (+ optional blind second opinion)
-            match ctx
-                .run_referee_stage(
-                    &step_thread,
-                    &target_claim,
-                    step,
-                    &mut last_refereed_sha,
-                    &mut seen_rejected_states,
-                )
-                .await?
-            {
-                RefereeStageOutcome::Break {
-                    final_phase: fp,
-                    summary: s,
-                } => {
-                    final_phase = fp;
-                    summary = s;
-                    break;
-                }
-                RefereeStageOutcome::Continue {
-                    final_phase: fp,
-                    summary: s,
-                } => {
-                    final_phase = fp;
-                    summary = s;
-                }
-            }
-        }
-
-        emit(
-            &log_tx,
-            format!(
-                "[cook] finished. Inspect with `autocrank cook diff {branch}` (or `autocrank serve` inside {}) and merge via `autocrank cook merge {branch}`.",
-                wt_dir.display()
-            ),
-        );
-        Ok(CookOutcome {
-            branch: branch.clone(),
-            worktree: wt_dir.clone(),
-            base_sha: base_sha.clone(),
-            final_phase,
-            steps_run,
-            summary,
-        })
-    }
-    .await;
+    let loop_res = run_cook_step_loop(&ctx, &base_sha).await;
 
     if loop_res.is_err()
-        || matches!(&loop_res, Ok(o) if o.final_phase == CookPhase::Stopped || o.steps_run == 0)
+        || matches!(
+            &loop_res,
+            Ok(o) if matches!(o.final_phase, CookPhase::Stopped | CookPhase::BudgetExhausted) || o.steps_run == 0
+        )
     {
         cleanup_if_untouched_worktree(
             ws_root,

@@ -2523,12 +2523,19 @@ pub fn compute_card_statement_hash(kind: CardKind, statement: &str) -> String {
     crate::fsutil::sha256_bytes(payload.as_bytes())
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
+    /// Inclusive subset of `output_tokens` spent on thinking/reasoning tokens (when reported).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reasoning_tokens: u64,
 }
 
 impl TokenUsage {
@@ -2537,6 +2544,7 @@ impl TokenUsage {
             && self.cache_write_tokens == 0
             && self.cache_read_tokens == 0
             && self.output_tokens == 0
+            && self.reasoning_tokens == 0
     }
 }
 
@@ -2548,6 +2556,7 @@ impl std::ops::AddAssign<&TokenUsage> for TokenUsage {
             .saturating_add(rhs.cache_write_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(rhs.cache_read_tokens);
         self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(rhs.reasoning_tokens);
     }
 }
 
@@ -2580,6 +2589,14 @@ pub struct RunLedgerEntry {
     pub raw_outcome: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
 }
 
 impl RunLedgerEntry {

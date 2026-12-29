@@ -290,6 +290,7 @@ pub(crate) enum RefereeEvalLoopOutcome {
     FinalTurn {
         invocation: DriverInvocation,
         eval_runs: Vec<RefereeEvalRun>,
+        eval_rounds: usize,
         last_prompt: String,
     },
     Aborted {
@@ -444,6 +445,13 @@ where
             }
         }
 
+        if acc_inv
+            .as_ref()
+            .is_some_and(|inv| inv.has_executed_tool_calls() || inv.is_length_truncated())
+        {
+            break;
+        }
+
         if final_verdict_only {
             break;
         }
@@ -580,6 +588,7 @@ where
     Ok(RefereeEvalLoopOutcome::FinalTurn {
         invocation,
         eval_runs: all_eval_runs,
+        eval_rounds: rounds.len(),
         last_prompt: cur_prompt,
     })
 }
@@ -780,11 +789,13 @@ fi
         let RefereeEvalLoopOutcome::FinalTurn {
             invocation,
             eval_runs,
+            eval_rounds,
             last_prompt: _,
         } = out
         else {
             panic!("expected FinalTurn");
         };
+        assert_eq!(eval_rounds, 2);
         assert_eq!(eval_runs.len(), 4);
         assert_eq!(eval_runs[0].exit_code, Some(0));
         assert_eq!(eval_runs[1].lang, "bash");

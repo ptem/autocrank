@@ -22,6 +22,27 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
+/// Structured runtime failure carried by blind audit commands so `--json` callers can emit
+/// a single structured error envelope with full timing, token, retry, and tool telemetry.
+#[derive(Debug)]
+pub struct BlindAuditFailure {
+    pub error_kind: &'static str,
+    pub message: String,
+    pub invocation: Option<DriverInvocation>,
+    pub eval_runtime_backend: Option<String>,
+    pub eval_rounds: usize,
+    pub eval_executions: usize,
+    pub truncated_items: Vec<TruncatedPacketItem>,
+}
+
+impl std::fmt::Display for BlindAuditFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BlindAuditFailure {}
+
 /// Parsed outcome of `invoke_referee_with_retry*` so callers can log token telemetry on malformed
 /// outputs without turning parse failures into mathematical `GAP` verdicts in `.evidence/`.
 #[derive(Debug)]
@@ -29,6 +50,7 @@ pub enum RefereeInvokeResult {
     Parsed {
         verdict: RefereeVerdict,
         notes: String,
+        abstain_reason: Option<String>,
         unanchored_quote: bool,
         proof_audit: Option<SubcheckStatus>,
         check_audit: Option<SubcheckStatus>,
@@ -39,6 +61,12 @@ pub enum RefereeInvokeResult {
         raw_text: String,
         invocation: DriverInvocation,
     },
+    /// Blind referee executed an external tool (hard isolation violation); abort immediately
+    /// without running retries or writing `.evidence/`.
+    PolicyBreach { invocation: DriverInvocation },
+    /// Model stopped with `finish_reason == "length"` (`truncated_max_tokens`); fail closed
+    /// immediately without burning a futile retry under the same token cap.
+    LengthTruncated { invocation: DriverInvocation },
     /// Call #1 completed (consuming tokens/cost), but the follow-up retry was cancelled or failed.
     /// Returning Call #1's invocation lets callers persist `.ledger/runs/` telemetry before surfacing
     /// cancellation or the retry error.
@@ -215,15 +243,20 @@ where
     let Some(mut inv) = invoke_blind_referee_once(params).await? else {
         return Ok(BlindAuditRepairOutcome::Cancelled { invocation: None });
     };
-    if inv
-        .policy_flags
-        .iter()
-        .any(|f| f == "referee_tool_call_detected")
-    {
+    if inv.has_executed_tool_calls() {
         return Ok(BlindAuditRepairOutcome::ParseFailed {
             ledger_outcome: "policy_breach",
             error: anyhow!(
                 "blind {timeout_label} invoked external tools (policy violation: referee_tool_call_detected); refusing to record `.evidence/`"
+            ),
+            invocation: inv,
+        });
+    }
+    if inv.is_length_truncated() {
+        return Ok(BlindAuditRepairOutcome::ParseFailed {
+            ledger_outcome: "truncated_max_tokens",
+            error: anyhow!(
+                "blind {timeout_label} hit output token limit (`finish_reason = \"length\"`, `truncated_max_tokens`); increase `max_tokens` or omit it in drivers.toml"
             ),
             invocation: inv,
         });
@@ -292,15 +325,20 @@ where
                 Ok(Ok(inv2)) => {
                     let txt2 = inv2.text.clone();
                     merge_retry_invocation(&mut inv, inv2);
-                    if inv
-                        .policy_flags
-                        .iter()
-                        .any(|f| f == "referee_tool_call_detected")
-                    {
+                    if inv.has_executed_tool_calls() {
                         return Ok(BlindAuditRepairOutcome::ParseFailed {
                             ledger_outcome: "policy_breach",
                             error: anyhow!(
                                 "blind {timeout_label} invoked external tools during retry (policy violation: referee_tool_call_detected); refusing to record `.evidence/`"
+                            ),
+                            invocation: inv,
+                        });
+                    }
+                    if inv.is_length_truncated() {
+                        return Ok(BlindAuditRepairOutcome::ParseFailed {
+                            ledger_outcome: "truncated_max_tokens",
+                            error: anyhow!(
+                                "blind {timeout_label} hit output token limit during retry (`finish_reason = \"length\"`, `truncated_max_tokens`)"
                             ),
                             invocation: inv,
                         });
@@ -354,6 +392,16 @@ pub(super) fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverI
     if base.model.is_none() {
         base.model = retry.model;
     }
+    base.finish_reason = retry.finish_reason;
+    if let Some(rt) = retry.reasoning_text {
+        match base.reasoning_text.as_mut() {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str("\n\n");
+                existing.push_str(&rt);
+            }
+            _ => base.reasoning_text = Some(rt),
+        }
+    }
     for flag in retry.policy_flags {
         if !base.policy_flags.contains(&flag) {
             base.policy_flags.push(flag);
@@ -362,6 +410,16 @@ pub(super) fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverI
     for warn in retry.warnings {
         if !base.warnings.contains(&warn) {
             base.warnings.push(warn);
+        }
+    }
+    for tool in retry.executed_tool_calls {
+        if !base.executed_tool_calls.contains(&tool) {
+            base.executed_tool_calls.push(tool);
+        }
+    }
+    for tool in retry.denied_tool_calls {
+        if !base.denied_tool_calls.contains(&tool) {
+            base.denied_tool_calls.push(tool);
         }
     }
 }
@@ -408,6 +466,23 @@ pub async fn invoke_referee_with_retry_streaming(
     finalize_referee_invocation_with_retry(inv, started, params).await
 }
 
+fn parsed_referee_result(
+    parsed: ParsedRefereeOutput,
+    unanchored_quote: bool,
+    invocation: DriverInvocation,
+) -> RefereeInvokeResult {
+    RefereeInvokeResult::Parsed {
+        verdict: parsed.verdict,
+        notes: parsed.notes,
+        abstain_reason: parsed.abstain_reason,
+        unanchored_quote,
+        proof_audit: parsed.proof_audit,
+        check_audit: parsed.check_audit,
+        excerpt_coverage: parsed.excerpt_coverage,
+        invocation,
+    }
+}
+
 async fn finalize_referee_invocation_with_retry(
     mut inv: DriverInvocation,
     started: Instant,
@@ -429,28 +504,19 @@ async fn finalize_referee_invocation_with_retry(
     retry_opts.system_prompt = None;
     retry_opts.allow_prompt_caching = false;
 
+    if inv.has_executed_tool_calls() {
+        return Ok(RefereeInvokeResult::PolicyBreach { invocation: inv });
+    }
+    if inv.is_length_truncated() {
+        return Ok(RefereeInvokeResult::LengthTruncated { invocation: inv });
+    }
+
     if let Ok(parsed1) = parse_referee_output_strict(&inv.text) {
         let Some(c) = corpus.filter(|c| !c.is_empty()) else {
-            return Ok(RefereeInvokeResult::Parsed {
-                verdict: parsed1.verdict,
-                notes: parsed1.notes,
-                unanchored_quote: false,
-                proof_audit: parsed1.proof_audit,
-                check_audit: parsed1.check_audit,
-                excerpt_coverage: parsed1.excerpt_coverage,
-                invocation: inv,
-            });
+            return Ok(parsed_referee_result(parsed1, false, inv));
         };
         if verify_anchored_quotes(&parsed1, c) {
-            return Ok(RefereeInvokeResult::Parsed {
-                verdict: parsed1.verdict,
-                notes: parsed1.notes,
-                unanchored_quote: false,
-                proof_audit: parsed1.proof_audit,
-                check_audit: parsed1.check_audit,
-                excerpt_coverage: parsed1.excerpt_coverage,
-                invocation: inv,
-            });
+            return Ok(parsed_referee_result(parsed1, false, inv));
         }
         if is_cancelled(cancel_rx.as_ref()) {
             return Ok(RefereeInvokeResult::RetryAborted {
@@ -466,15 +532,7 @@ async fn finalize_referee_invocation_with_retry(
             QUOTE_RETRY_MAX_SECS,
         ) else {
             inv.policy_flags.push("quote_retry_skipped_timeout".into());
-            return Ok(RefereeInvokeResult::Parsed {
-                verdict: parsed1.verdict,
-                notes: parsed1.notes,
-                unanchored_quote: true,
-                proof_audit: parsed1.proof_audit,
-                check_audit: parsed1.check_audit,
-                excerpt_coverage: parsed1.excerpt_coverage,
-                invocation: inv,
-            });
+            return Ok(parsed_referee_result(parsed1, true, inv));
         };
 
         let prior = fence_markdown_block("text", &truncate_head_and_tail(&inv.text, 2000, 6000));
@@ -514,42 +572,24 @@ async fn finalize_referee_invocation_with_retry(
             Ok(Ok(retry_inv)) => {
                 let retry_text = retry_inv.text.clone();
                 merge_retry_invocation(&mut inv, retry_inv);
+                if inv.has_executed_tool_calls() {
+                    return Ok(RefereeInvokeResult::PolicyBreach { invocation: inv });
+                }
+                if inv.is_length_truncated() {
+                    return Ok(RefereeInvokeResult::LengthTruncated { invocation: inv });
+                }
                 if let Ok(parsed2) = parse_referee_output_strict(&retry_text) {
                     if parsed2.verdict.severity() < parsed1.verdict.severity() {
                         inv.policy_flags
                             .push("quote_retry_downgrade_blocked".into());
-                        return Ok(RefereeInvokeResult::Parsed {
-                            verdict: parsed1.verdict,
-                            notes: parsed1.notes,
-                            unanchored_quote: true,
-                            proof_audit: parsed1.proof_audit,
-                            check_audit: parsed1.check_audit,
-                            excerpt_coverage: parsed1.excerpt_coverage,
-                            invocation: inv,
-                        });
+                        return Ok(parsed_referee_result(parsed1, true, inv));
                     }
                     if verify_anchored_quotes(&parsed2, c) {
-                        return Ok(RefereeInvokeResult::Parsed {
-                            verdict: parsed2.verdict,
-                            notes: parsed2.notes,
-                            unanchored_quote: false,
-                            proof_audit: parsed2.proof_audit,
-                            check_audit: parsed2.check_audit,
-                            excerpt_coverage: parsed2.excerpt_coverage,
-                            invocation: inv,
-                        });
+                        return Ok(parsed_referee_result(parsed2, false, inv));
                     }
                 }
                 inv.policy_flags.push("quote_retry_fallback".into());
-                return Ok(RefereeInvokeResult::Parsed {
-                    verdict: parsed1.verdict,
-                    notes: parsed1.notes,
-                    unanchored_quote: true,
-                    proof_audit: parsed1.proof_audit,
-                    check_audit: parsed1.check_audit,
-                    excerpt_coverage: parsed1.excerpt_coverage,
-                    invocation: inv,
-                });
+                return Ok(parsed_referee_result(parsed1, true, inv));
             }
             Ok(Err(e)) => {
                 if is_cancelled(cancel_rx.as_ref()) {
@@ -560,27 +600,11 @@ async fn finalize_referee_invocation_with_retry(
                     });
                 }
                 inv.policy_flags.push("quote_retry_fallback".into());
-                return Ok(RefereeInvokeResult::Parsed {
-                    verdict: parsed1.verdict,
-                    notes: parsed1.notes,
-                    unanchored_quote: true,
-                    proof_audit: parsed1.proof_audit,
-                    check_audit: parsed1.check_audit,
-                    excerpt_coverage: parsed1.excerpt_coverage,
-                    invocation: inv,
-                });
+                return Ok(parsed_referee_result(parsed1, true, inv));
             }
             Err(_) => {
                 inv.policy_flags.push("quote_retry_fallback".into());
-                return Ok(RefereeInvokeResult::Parsed {
-                    verdict: parsed1.verdict,
-                    notes: parsed1.notes,
-                    unanchored_quote: true,
-                    proof_audit: parsed1.proof_audit,
-                    check_audit: parsed1.check_audit,
-                    excerpt_coverage: parsed1.excerpt_coverage,
-                    invocation: inv,
-                });
+                return Ok(parsed_referee_result(parsed1, true, inv));
             }
         }
     }
@@ -662,20 +686,18 @@ async fn finalize_referee_invocation_with_retry(
     };
     let retry_text = retry_inv.text.clone();
     merge_retry_invocation(&mut inv, retry_inv);
+    if inv.has_executed_tool_calls() {
+        return Ok(RefereeInvokeResult::PolicyBreach { invocation: inv });
+    }
+    if inv.is_length_truncated() {
+        return Ok(RefereeInvokeResult::LengthTruncated { invocation: inv });
+    }
     if let Ok(parsed2) = parse_referee_output_strict(&retry_text) {
         // Shared 1-retry budget: never fire a third call for quote repair after `parse_retry`.
         let unanchored_quote = corpus
             .filter(|c| !c.is_empty())
             .is_some_and(|c| !verify_anchored_quotes(&parsed2, c));
-        return Ok(RefereeInvokeResult::Parsed {
-            verdict: parsed2.verdict,
-            notes: parsed2.notes,
-            unanchored_quote,
-            proof_audit: parsed2.proof_audit,
-            check_audit: parsed2.check_audit,
-            excerpt_coverage: parsed2.excerpt_coverage,
-            invocation: inv,
-        });
+        return Ok(parsed_referee_result(parsed2, unanchored_quote, inv));
     }
     inv.policy_flags.push("parse_retry_failed".into());
     let raw_text = inv.text.clone();
@@ -766,12 +788,14 @@ pub struct RefereePassOutcome {
     pub governing_verdict: RefereeVerdict,
     pub pass_count: usize,
     pub notes: String,
+    pub abstain_reason: Option<String>,
     pub unanchored_quote: bool,
     pub proof_audit: Option<SubcheckStatus>,
     pub check_audit: Option<SubcheckStatus>,
     pub excerpt_coverage: Option<SubcheckStatus>,
     pub truncated_items: Vec<TruncatedPacketItem>,
     pub eval_runtime_backend: Option<String>,
+    pub eval_rounds: usize,
     pub eval_runs: Vec<RefereeEvalRun>,
     pub invocation: DriverInvocation,
     pub snapshot: RefereeTargetSnapshot,
@@ -1150,6 +1174,7 @@ pub async fn prepare_referee_pass_with_diff_base(
 #[derive(Debug)]
 pub struct RefereeParseError {
     pub message: String,
+    pub failure: Option<Box<BlindAuditFailure>>,
 }
 
 impl std::fmt::Display for RefereeParseError {
@@ -1159,6 +1184,100 @@ impl std::fmt::Display for RefereeParseError {
 }
 
 impl std::error::Error for RefereeParseError {}
+
+async fn invoke_referee_with_optional_eval(
+    prepared: &PreparedRefereePass,
+    opts: &RefereeExecOptions<'_>,
+    invoke_opts: &InvokeOptions,
+    probed_runtime: Option<&crate::runners::RefereeEvalRuntime>,
+    started: Instant,
+) -> Result<Option<(RefereeInvokeResult, Vec<RefereeEvalRun>, usize)>> {
+    if let Some(rt) = probed_runtime {
+        if let Some(tx) = opts.log_tx {
+            let _ = tx.send(format!(
+                "[referee:eval] sandbox={} runtimes={} (max {} rounds)",
+                rt.backend.label(),
+                rt.available_langs_csv(),
+                opts.max_eval_rounds,
+            ));
+        }
+        match run_referee_eval_loop(RefereeEvalLoopParams {
+            ws_root: opts.ws_root,
+            driver: opts.driver,
+            base_prompt: &prepared.prompt,
+            base_opts: invoke_opts,
+            runtime: rt,
+            profile: &REFEREE_EVAL_PROFILE,
+            max_rounds: opts.max_eval_rounds as usize,
+            step_timeout: opts.step_timeout,
+            started,
+            log_tx: opts.log_tx,
+            cancel_rx: opts.cancel_rx.clone(),
+        })
+        .await?
+        {
+            RefereeEvalLoopOutcome::FinalTurn {
+                invocation,
+                eval_runs,
+                eval_rounds,
+                last_prompt,
+            } => {
+                let res = finalize_referee_invocation_with_retry(
+                    invocation,
+                    started,
+                    RefereeRetryParams {
+                        driver: opts.driver,
+                        prompt: &last_prompt,
+                        cwd: opts.ws_root,
+                        opts: invoke_opts,
+                        corpus: Some(&prepared.corpus),
+                        step_timeout: opts.step_timeout,
+                        log_tx: opts.log_tx,
+                        cancel_rx: opts.cancel_rx.clone(),
+                    },
+                )
+                .await?;
+                Ok(Some((res, eval_runs, eval_rounds)))
+            }
+            RefereeEvalLoopOutcome::Aborted {
+                invocation: Some(invocation),
+                cancelled,
+                error,
+            } => Ok(Some((
+                RefereeInvokeResult::RetryAborted {
+                    invocation,
+                    cancelled,
+                    error,
+                },
+                Vec::new(),
+                0,
+            ))),
+            RefereeEvalLoopOutcome::Aborted {
+                invocation: None,
+                cancelled: true,
+                ..
+            } => Ok(None),
+            RefereeEvalLoopOutcome::Aborted {
+                invocation: None,
+                cancelled: false,
+                error,
+            } => Err(anyhow!(error)),
+        }
+    } else {
+        let res = invoke_referee_with_retry_streaming(RefereeRetryParams {
+            driver: opts.driver,
+            prompt: &prepared.prompt,
+            cwd: opts.ws_root,
+            opts: invoke_opts,
+            corpus: Some(&prepared.corpus),
+            step_timeout: opts.step_timeout,
+            log_tx: opts.log_tx,
+            cancel_rx: opts.cancel_rx.clone(),
+        })
+        .await?;
+        Ok(Some((res, Vec::new(), 0)))
+    }
+}
 
 /// Stage 2 of a unified blind referee run: invoke the locked-down blind referee driver (with 1-shot
 /// formatting-repair retry, optional streaming, optional cancellation, and optional timeout),
@@ -1220,199 +1339,134 @@ pub async fn execute_prepared_referee_pass(
         .map(|rt| rt.backend.label().to_string());
     let eval_runtime_unavailable = eval_budget_ok && probed_runtime.is_none();
 
-    let mut eval_runs: Vec<RefereeEvalRun> = Vec::new();
-    let invoke_res = if let Some(ref rt) = probed_runtime {
-        if let Some(tx) = opts.log_tx {
-            let _ = tx.send(format!(
-                "[referee:eval] sandbox={} runtimes={} (max {} rounds)",
-                rt.backend.label(),
-                rt.available_langs_csv(),
-                opts.max_eval_rounds,
-            ));
-        }
-        match run_referee_eval_loop(RefereeEvalLoopParams {
-            ws_root: opts.ws_root,
-            driver: opts.driver,
-            base_prompt: &prepared.prompt,
-            base_opts: &invoke_opts,
-            runtime: rt,
-            profile: &REFEREE_EVAL_PROFILE,
-            max_rounds: opts.max_eval_rounds as usize,
-            step_timeout: opts.step_timeout,
-            started,
-            log_tx: opts.log_tx,
-            cancel_rx: opts.cancel_rx.clone(),
-        })
-        .await
-        {
-            Ok(RefereeEvalLoopOutcome::FinalTurn {
-                invocation,
-                eval_runs: runs,
-                last_prompt,
-            }) => {
-                eval_runs = runs;
-                finalize_referee_invocation_with_retry(
-                    invocation,
-                    started,
-                    RefereeRetryParams {
-                        driver: opts.driver,
-                        prompt: &last_prompt,
-                        cwd: opts.ws_root,
-                        opts: &invoke_opts,
-                        corpus: Some(&prepared.corpus),
-                        step_timeout: opts.step_timeout,
-                        log_tx: opts.log_tx,
-                        cancel_rx: opts.cancel_rx.clone(),
-                    },
-                )
-                .await
-            }
-            Ok(RefereeEvalLoopOutcome::Aborted {
-                invocation: Some(invocation),
-                cancelled,
-                error,
-            }) => Ok(RefereeInvokeResult::RetryAborted {
-                invocation,
-                cancelled,
-                error,
-            }),
-            Ok(RefereeEvalLoopOutcome::Aborted {
-                invocation: None,
-                cancelled: true,
-                ..
-            }) => return Ok(RefereeExecResult::Cancelled),
-            Ok(RefereeEvalLoopOutcome::Aborted {
-                invocation: None,
-                cancelled: false,
-                error,
-            }) => Err(anyhow!(error)),
-            Err(e) => Err(e),
-        }
-    } else {
-        invoke_referee_with_retry_streaming(RefereeRetryParams {
-            driver: opts.driver,
-            prompt: &prepared.prompt,
-            cwd: opts.ws_root,
-            opts: &invoke_opts,
-            corpus: Some(&prepared.corpus),
-            step_timeout: opts.step_timeout,
-            log_tx: opts.log_tx,
-            cancel_rx: opts.cancel_rx.clone(),
-        })
-        .await
+    let (invoke_res, eval_runs, eval_rounds) = match invoke_referee_with_optional_eval(
+        prepared,
+        opts,
+        &invoke_opts,
+        probed_runtime.as_ref(),
+        started,
+    )
+    .await
+    {
+        Ok(Some(triple)) => (Ok(triple.0), triple.1, triple.2),
+        Ok(None) => return Ok(RefereeExecResult::Cancelled),
+        Err(e) => (Err(e), Vec::new(), 0),
     };
-    let (verdict, notes, unanchored_quote, proof_audit, check_audit, excerpt_coverage, mut inv) =
-        match invoke_res {
-            Ok(RefereeInvokeResult::Parsed {
-                verdict,
-                notes,
-                unanchored_quote,
-                proof_audit,
-                check_audit,
-                excerpt_coverage,
+    let (
+        verdict,
+        notes,
+        abstain_reason,
+        unanchored_quote,
+        proof_audit,
+        check_audit,
+        excerpt_coverage,
+        mut inv,
+    ) = match invoke_res {
+        Ok(RefereeInvokeResult::Parsed {
+            verdict,
+            notes,
+            abstain_reason,
+            unanchored_quote,
+            proof_audit,
+            check_audit,
+            excerpt_coverage,
+            invocation,
+        }) => (
+            verdict,
+            notes,
+            abstain_reason,
+            unanchored_quote,
+            proof_audit,
+            check_audit,
+            excerpt_coverage,
+            invocation,
+        ),
+        Ok(RefereeInvokeResult::PolicyBreach { invocation }) => {
+            return Err(anyhow::Error::new(finalize_referee_failure(
+                prepared,
+                opts,
                 invocation,
-            }) => (
-                verdict,
-                notes,
-                unanchored_quote,
-                proof_audit,
-                check_audit,
-                excerpt_coverage,
+                eval_runtime_unavailable,
+                "policy_breach",
+                format!(
+                    "blind referee driver `{}` invoked external tool(s) during a blind audit (`referee_tool_call_detected`); refusing to record verdict into `.evidence/`",
+                    opts.driver_name
+                ),
+                (eval_runtime_backend, eval_rounds, eval_runs.len()),
+            )));
+        }
+        Ok(RefereeInvokeResult::LengthTruncated { invocation }) => {
+            return Err(anyhow::Error::new(finalize_referee_failure(
+                prepared,
+                opts,
                 invocation,
-            ),
-            Ok(RefereeInvokeResult::ParseFailed {
-                raw_text,
-                mut invocation,
-            }) => {
+                eval_runtime_unavailable,
+                "truncated_max_tokens",
+                format!(
+                    "blind referee driver `{}` truncated at token limit (`finish_reason = \"length\"`, `truncated_max_tokens`); token usage logged and `.evidence/` unchanged",
+                    opts.driver_name
+                ),
+                (eval_runtime_backend, eval_rounds, eval_runs.len()),
+            )));
+        }
+        Ok(RefereeInvokeResult::ParseFailed {
+            raw_text,
+            invocation,
+        }) => {
+            let preview: String = raw_text.trim().chars().take(240).collect();
+            let message = format!(
+                "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
+            );
+            let failure = finalize_referee_failure(
+                prepared,
+                opts,
+                invocation,
+                eval_runtime_unavailable,
+                "parse_error",
+                message.clone(),
+                (eval_runtime_backend, eval_rounds, eval_runs.len()),
+            );
+            return Err(anyhow::Error::new(RefereeParseError {
+                message,
+                failure: Some(Box::new(failure)),
+            }));
+        }
+        Ok(RefereeInvokeResult::RetryAborted {
+            mut invocation,
+            cancelled,
+            error,
+        }) => {
+            if cancelled {
                 if eval_runtime_unavailable {
                     invocation
                         .policy_flags
                         .push("eval_runtime_unavailable".into());
                 }
-                let ledger_entry = crate::ledger::build_ledger_entry(
-                    crate::ledger::LedgerEntryInput {
-                        task_type: "referee",
-                        role: "referee",
-                        thread: &prepared.snapshot.thread,
-                        card: Some(&prepared.snapshot.claim),
-                        claim_hash_before: Some(&prepared.snapshot.claim_hash),
-                        claim_hash_after: Some(&prepared.snapshot.claim_hash),
-                        driver: opts.driver_name,
-                        effort: Some(opts.effort.as_str()),
-                        raw_outcome: "parse_error",
-                    },
-                    &invocation,
-                );
-                crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
-                let preview: String = raw_text.trim().chars().take(240).collect();
-                return Err(anyhow::Error::new(RefereeParseError {
-                    message: format!(
-                        "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
-                    ),
-                }));
-            }
-            Ok(RefereeInvokeResult::RetryAborted {
-                mut invocation,
-                cancelled,
-                error,
-            }) => {
-                if eval_runtime_unavailable {
-                    invocation
-                        .policy_flags
-                        .push("eval_runtime_unavailable".into());
-                }
-                let outcome = if cancelled {
-                    "cancelled"
-                } else {
-                    "retry_error"
-                };
-                let ledger_entry = crate::ledger::build_ledger_entry(
-                    crate::ledger::LedgerEntryInput {
-                        task_type: "referee",
-                        role: "referee",
-                        thread: &prepared.snapshot.thread,
-                        card: Some(&prepared.snapshot.claim),
-                        claim_hash_before: Some(&prepared.snapshot.claim_hash),
-                        claim_hash_after: Some(&prepared.snapshot.claim_hash),
-                        driver: opts.driver_name,
-                        effort: Some(opts.effort.as_str()),
-                        raw_outcome: outcome,
-                    },
-                    &invocation,
-                );
-                crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
-                if cancelled {
-                    return Ok(RefereeExecResult::Cancelled);
-                }
-                return Err(anyhow!(error));
-            }
-            Err(_) if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
+                record_referee_ledger_entry(prepared, opts, &invocation, "cancelled");
                 return Ok(RefereeExecResult::Cancelled);
             }
-            Err(e) => return Err(e),
-        };
+            return Err(anyhow::Error::new(finalize_referee_failure(
+                prepared,
+                opts,
+                invocation,
+                eval_runtime_unavailable,
+                "retry_error",
+                error,
+                (eval_runtime_backend, eval_rounds, eval_runs.len()),
+            )));
+        }
+        Err(_) if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
+            return Ok(RefereeExecResult::Cancelled);
+        }
+        Err(e) => return Err(e),
+    };
 
     if eval_runtime_unavailable {
         inv.policy_flags.push("eval_runtime_unavailable".into());
     }
-    reject_if_referee_tool_call_detected(prepared, opts, &inv)?;
 
     let outcome_str = verdict.to_string();
-    let ledger_entry = crate::ledger::build_ledger_entry(
-        crate::ledger::LedgerEntryInput {
-            task_type: "referee",
-            role: "referee",
-            thread: &prepared.snapshot.thread,
-            card: Some(&prepared.snapshot.claim),
-            claim_hash_before: Some(&prepared.snapshot.claim_hash),
-            claim_hash_after: Some(&prepared.snapshot.claim_hash),
-            driver: opts.driver_name,
-            effort: Some(opts.effort.as_str()),
-            raw_outcome: &outcome_str,
-        },
-        &inv,
-    );
-    crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
+    record_referee_ledger_entry(prepared, opts, &inv, &outcome_str);
 
     let resolved_model = inv.model.clone().or_else(|| opts.model.clone());
     let resolved_family = infer_model_family(resolved_model.as_deref(), Some(opts.driver));
@@ -1448,12 +1502,14 @@ pub async fn execute_prepared_referee_pass(
         governing_verdict: recorded.governing_verdict,
         pass_count: recorded.pass_count,
         notes,
+        abstain_reason,
         unanchored_quote,
         proof_audit,
         check_audit,
         excerpt_coverage,
         truncated_items: prepared.budget.truncated_items.clone(),
         eval_runtime_backend,
+        eval_rounds,
         eval_runs,
         invocation: inv,
         snapshot: prepared.snapshot.clone(),
@@ -1462,18 +1518,38 @@ pub async fn execute_prepared_referee_pass(
     })))
 }
 
-fn reject_if_referee_tool_call_detected(
+fn finalize_referee_failure(
+    prepared: &PreparedRefereePass,
+    opts: &RefereeExecOptions<'_>,
+    mut invocation: DriverInvocation,
+    eval_runtime_unavailable: bool,
+    error_kind: &'static str,
+    message: String,
+    eval_meta: (Option<String>, usize, usize),
+) -> BlindAuditFailure {
+    if eval_runtime_unavailable {
+        invocation
+            .policy_flags
+            .push("eval_runtime_unavailable".into());
+    }
+    record_referee_ledger_entry(prepared, opts, &invocation, error_kind);
+    BlindAuditFailure {
+        error_kind,
+        message,
+        invocation: Some(invocation),
+        eval_runtime_backend: eval_meta.0,
+        eval_rounds: eval_meta.1,
+        eval_executions: eval_meta.2,
+        truncated_items: prepared.budget.truncated_items.clone(),
+    }
+}
+
+fn record_referee_ledger_entry(
     prepared: &PreparedRefereePass,
     opts: &RefereeExecOptions<'_>,
     inv: &DriverInvocation,
-) -> Result<()> {
-    if !inv
-        .policy_flags
-        .iter()
-        .any(|f| f == "referee_tool_call_detected")
-    {
-        return Ok(());
-    }
+    raw_outcome: &str,
+) {
     let ledger_entry = crate::ledger::build_ledger_entry(
         crate::ledger::LedgerEntryInput {
             task_type: "referee",
@@ -1484,13 +1560,9 @@ fn reject_if_referee_tool_call_detected(
             claim_hash_after: Some(&prepared.snapshot.claim_hash),
             driver: opts.driver_name,
             effort: Some(opts.effort.as_str()),
-            raw_outcome: "policy_breach",
+            raw_outcome,
         },
         inv,
     );
     crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
-    bail!(
-        "blind referee driver `{}` invoked external tool(s) during a blind audit (`referee_tool_call_detected`); refusing to record verdict into `.evidence/`",
-        opts.driver_name
-    );
 }

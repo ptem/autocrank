@@ -129,6 +129,7 @@ pub struct PreparedFidelityPass {
 pub struct ParsedFidelityOutput {
     pub verdict: FidelityVerdict,
     pub summary: String,
+    pub abstain_reason: Option<String>,
     pub notes: String,
 }
 
@@ -153,6 +154,7 @@ pub struct FidelityExecOptions<'a> {
 pub struct FidelityRunOutcome {
     pub verdict: FidelityVerdict,
     pub summary: String,
+    pub abstain_reason: Option<String>,
     pub notes: String,
     pub baseline: FidelityBaseline,
     pub invocation: DriverInvocation,
@@ -1522,6 +1524,7 @@ pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
     Ok(ParsedFidelityOutput {
         verdict,
         summary,
+        abstain_reason,
         notes,
     })
 }
@@ -1597,7 +1600,15 @@ pub async fn execute_fidelity_pass(
             invocation,
         } => {
             log_fidelity_ledger(ledger_outcome, &invocation);
-            return Err(error);
+            return Err(anyhow::Error::new(super::exec::BlindAuditFailure {
+                error_kind: ledger_outcome,
+                message: error.to_string(),
+                invocation: Some(invocation),
+                eval_runtime_backend: None,
+                eval_rounds: 0,
+                eval_executions: 0,
+                truncated_items: Vec::new(),
+            }));
         }
         super::exec::BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
@@ -1647,6 +1658,7 @@ pub async fn execute_fidelity_pass(
         FidelityRunOutcome {
             verdict: parsed.verdict,
             summary: parsed.summary,
+            abstain_reason: parsed.abstain_reason,
             notes: parsed.notes,
             baseline: prepared.baseline.clone(),
             invocation: inv,

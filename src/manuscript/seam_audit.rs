@@ -669,7 +669,15 @@ pub async fn verify_manuscript_with_options(
             invocation,
         } => {
             record_verify_ledger(ledger_outcome, &invocation);
-            return Err(error);
+            return Err(anyhow::Error::new(crate::referee::BlindAuditFailure {
+                error_kind: ledger_outcome,
+                message: error.to_string(),
+                invocation: Some(invocation),
+                eval_runtime_backend: None,
+                eval_rounds: 0,
+                eval_executions: 0,
+                truncated_items: Vec::new(),
+            }));
         }
         BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };

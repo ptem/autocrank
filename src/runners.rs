@@ -34,6 +34,7 @@ pub struct BoundCheckOptions {
     pub timeout: Option<Duration>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub cook_worker: bool,
+    pub worker_check: bool,
     pub sandbox_override: SandboxOverride,
 }
 
@@ -1044,8 +1045,13 @@ pub async fn execute_bound_check_with_options(
                 thread,
                 spec,
                 check_path: &check_path,
-                sandbox_override: opts.sandbox_override,
+                sandbox_override: if opts.worker_check {
+                    SandboxOverride::Strict
+                } else {
+                    opts.sandbox_override
+                },
                 cook_worker: opts.cook_worker,
+                worker_check: opts.worker_check,
                 total_timeout: eff_timeout,
                 cancel_rx: opts.cancel_rx.clone(),
             })
@@ -1057,122 +1063,21 @@ pub async fn execute_bound_check_with_options(
             }
         }
         CheckKind::Falsification | CheckKind::Sanity => {
-            let runner_key = spec.runner.clone().unwrap_or_else(|| {
-                check_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("sh")
-                    .to_string()
-            });
-            let cmd_parts = ws.resolve_runner(thread, &runner_key).ok_or_else(|| {
-                anyhow!("no runner configured for `{runner_key}` in project.toml or thread.toml")
-            })?;
-            crate::settings::verify_or_require_runner_trust(
-                &ws.root,
-                &runner_key,
-                &cmd_parts,
-                false,
-            )?;
-            let (bin, args) = cmd_parts
-                .split_first()
-                .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
-
-            let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
-            let thread_dir_canon = thread
-                .dir
-                .canonicalize()
-                .unwrap_or_else(|_| thread.dir.clone());
-            let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
-                &ws_root_canon,
-                Some(&thread.slug),
-                bin,
-                &[thread_dir_canon.as_path(), ws_root_canon.as_path()],
-                &format!("failed to spawn runner `{bin}` for {}", spec.path),
-            )?;
-            let check_path_canon = check_path
-                .canonicalize()
-                .unwrap_or_else(|_| check_path.clone());
-            let mut full_args: Vec<String> = args.to_vec();
-            full_args.push(check_path_canon.to_string_lossy().into_owned());
-
-            let run_tmp = tempfile::Builder::new()
-                .prefix("autocrank-chk-")
-                .tempdir()
-                .context("failed to create ephemeral check tempdir")?;
-            let run_tmp_canon = run_tmp
-                .path()
-                .canonicalize()
-                .unwrap_or_else(|_| run_tmp.path().to_path_buf());
-            let sb_cfg = load_effective_sandbox_config(Some(&ws.root));
-            let use_bwrap_tmpfs =
-                crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
-            let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
-                let sw = PathBuf::from("/tmp/work");
-                (
-                    Vec::new(),
-                    Some((
-                        sw.clone(),
-                        128 * 1024 * 1024,
-                        vec!["tmp", "home", "dot_sage", "mpl", "cache"],
-                    )),
-                    Some(SandboxEnvRoot::InSandbox(sw)),
-                )
-            } else {
-                (
-                    vec![run_tmp_canon.clone()],
-                    None,
-                    Some(SandboxEnvRoot::Host(run_tmp_canon)),
-                )
-            };
-            let mut ro_paths = vec![ws_root_canon.clone()];
-            if let Some(ref extra_ro) = extra_runner_ro {
-                ro_paths.push(extra_ro.clone());
-            }
-            let sb_spec = SandboxSpec {
-                surface: SandboxSurface::Checks,
-                network: NetworkPolicy::Deny,
-                chdir: thread_dir_canon,
-                ws_root_canon: Some(ws_root_canon),
-                ro_paths,
-                rw_paths,
-                ro_file_mounts: Vec::new(),
-                mask_paths: Vec::new(),
-                work_tmpfs,
-                env_profile: RunnerEnvProfile::CheckScript,
-                env_root,
-            };
-            let mut prepared = prepare_sandboxed_command(
-                &sb_spec,
-                &sb_cfg,
-                opts.sandbox_override,
-                &resolved_bin,
-                &full_args,
-            )?;
-            for notice in &prepared.notices {
-                eprintln!("[autocrank] {notice}");
-            }
-            if opts.cook_worker {
-                prepared.command.env(crate::drivers::COOK_WORKER_ENV, "1");
-                if let Some(ref ws_c) = sb_spec.ws_root_canon {
-                    prepared
-                        .command
-                        .env(crate::drivers::COOK_WORKTREE_ENV, ws_c);
-                }
-            }
-            let sandboxed = prepared.backend != SandboxBackend::None;
-            let allow_net = prepared.allow_network;
-            let outcome =
-                run_command_bounded(prepared.command, None, Some(eff_timeout), opts.cancel_rx)
-                    .await
-                    .map_err(|e| {
-                        format_spawn_error(
-                            bin,
-                            &format!("failed to spawn runner `{bin}` for {}", spec.path),
-                            e,
-                        )
-                    })?;
-            drop(run_tmp);
-            match outcome {
+            let run = run_script_check_inner(ScriptCheckExecInput {
+                ws,
+                thread,
+                claim_id,
+                spec,
+                check_path: &check_path,
+                eff_timeout,
+                worker_check: opts.worker_check,
+                cook_worker: opts.cook_worker,
+                sandbox_override: opts.sandbox_override,
+                print_notices: true,
+                cancel_rx: opts.cancel_rx,
+            })
+            .await?;
+            match run.outcome {
                 RunOutcome::Completed {
                     status,
                     stdout,
@@ -1189,8 +1094,11 @@ pub async fn execute_bound_check_with_options(
                     let is_cx = claim.frontmatter.kind == CardKind::DeadEnd
                         && spec.kind == CheckKind::Falsification
                         && fk == Some(CheckFailureKind::Counterexample);
-                    if code != 0 && sandboxed && !is_cx {
-                        eprintln!("[autocrank] {}", sandbox_nonzero_exit_hint(allow_net));
+                    if code != 0 && run.sandboxed && !is_cx {
+                        eprintln!(
+                            "[autocrank] {}",
+                            sandbox_nonzero_exit_hint(run.allow_network)
+                        );
                     }
                     LeanCheckResult {
                         passed: code == 0,
@@ -1230,6 +1138,440 @@ pub async fn execute_bound_check_with_options(
         spec_hash: Some(spec.spec_hash()),
         failure_kind,
     })))
+}
+
+fn is_disallowed_worker_shell_runner(runner_key: &str, bin: &str) -> bool {
+    let key_low = runner_key.trim().to_ascii_lowercase();
+    let bin_name = Path::new(bin)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let is_shell = |s: &str| {
+        matches!(
+            s,
+            "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh" | "tcsh" | "ash" | "pwsh"
+        )
+    };
+    is_shell(&key_low) || is_shell(&bin_name)
+}
+
+fn collect_worker_check_mask_paths(ws: &Workspace, thread: &ThreadData) -> Vec<PathBuf> {
+    let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+    let thread_dir_canon = thread
+        .dir
+        .canonicalize()
+        .unwrap_or_else(|_| thread.dir.clone());
+    let mut mask_paths = collect_workspace_mask_paths(&ws_root_canon);
+    for sensitive in [".evidence", ".ledger", "manuscripts", "library"] {
+        let p = ws_root_canon.join(sensitive);
+        if p.exists() && !mask_paths.contains(&p) {
+            mask_paths.push(p);
+        }
+    }
+    let notes_dir = thread_dir_canon.join("notes");
+    if notes_dir.exists() && !mask_paths.contains(&notes_dir) {
+        mask_paths.push(notes_dir);
+    }
+    for (slug, td) in &ws.threads {
+        if slug != &thread.slug {
+            let other = td.dir.canonicalize().unwrap_or_else(|_| td.dir.clone());
+            if other.exists() && !mask_paths.contains(&other) {
+                mask_paths.push(other);
+            }
+        }
+    }
+    mask_paths
+}
+
+pub(crate) struct WorkerCheckSandboxInput<'a> {
+    pub ws: &'a Workspace,
+    pub thread: &'a ThreadData,
+    pub claim_id: &'a str,
+    pub check_path: Option<&'a Path>,
+    pub extra_runner_ro: Option<&'a Path>,
+    pub work_tmpfs: Option<(PathBuf, u64, Vec<&'static str>)>,
+    pub rw_paths: Vec<PathBuf>,
+    pub env_root: Option<SandboxEnvRoot>,
+}
+
+/// Build the fail-closed `SandboxSpec` for `SandboxSurface::WorkerCheck`, running from
+/// `thread_dir` (matching `autocrank check`), mounting only allowlisted read-only paths
+/// (`checks/`, `formal/`, `proofs/`, target card, and the bound check file), and explicitly
+/// masking `.evidence/`, `.ledger/`, `notes/`, sibling threads, and any linked-worktree parent.
+pub(crate) fn build_worker_check_sandbox_spec(input: WorkerCheckSandboxInput<'_>) -> SandboxSpec {
+    let WorkerCheckSandboxInput {
+        ws,
+        thread,
+        claim_id,
+        check_path,
+        extra_runner_ro,
+        work_tmpfs,
+        rw_paths,
+        env_root,
+    } = input;
+    let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+    let thread_dir_canon = thread
+        .dir
+        .canonicalize()
+        .unwrap_or_else(|_| thread.dir.clone());
+
+    let mut ro_paths = Vec::new();
+    for sub in ["checks", "formal", "proofs"] {
+        let p = thread_dir_canon.join(sub);
+        if p.is_dir() {
+            ro_paths.push(p);
+        }
+    }
+    if let Some(extra) = extra_runner_ro {
+        ro_paths.push(extra.to_path_buf());
+    }
+    let mut ro_file_mounts = Vec::new();
+    let card_path = thread_dir_canon
+        .join("cards")
+        .join(format!("{claim_id}.md"));
+    if card_path.is_file() {
+        ro_file_mounts.push((card_path.clone(), card_path));
+    }
+    if let Some(cp) = check_path {
+        let cp_canon = cp.canonicalize().unwrap_or_else(|_| cp.to_path_buf());
+        if cp_canon.is_file() && !ro_paths.iter().any(|r| cp_canon.starts_with(r)) {
+            ro_file_mounts.push((cp_canon.clone(), cp_canon));
+        }
+    }
+
+    let mask_paths = collect_worker_check_mask_paths(ws, thread);
+
+    SandboxSpec {
+        surface: SandboxSurface::WorkerCheck,
+        network: NetworkPolicy::Deny,
+        chdir: thread_dir_canon,
+        ws_root_canon: Some(ws_root_canon),
+        ro_paths,
+        rw_paths,
+        ro_file_mounts,
+        mask_paths,
+        work_tmpfs,
+        env_profile: RunnerEnvProfile::CheckScript,
+        env_root,
+    }
+}
+
+struct ScriptCheckExecInput<'a> {
+    ws: &'a Workspace,
+    thread: &'a ThreadData,
+    claim_id: &'a str,
+    spec: &'a CheckSpec,
+    check_path: &'a Path,
+    eff_timeout: Duration,
+    worker_check: bool,
+    cook_worker: bool,
+    sandbox_override: SandboxOverride,
+    print_notices: bool,
+    cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+struct ScriptCheckRun {
+    outcome: RunOutcome,
+    sandboxed: bool,
+    allow_network: bool,
+}
+
+async fn run_script_check_inner(input: ScriptCheckExecInput<'_>) -> Result<ScriptCheckRun> {
+    let ScriptCheckExecInput {
+        ws,
+        thread,
+        claim_id,
+        spec,
+        check_path,
+        eff_timeout,
+        worker_check,
+        cook_worker,
+        sandbox_override,
+        print_notices,
+        cancel_rx,
+    } = input;
+
+    let runner_key = spec.runner.clone().unwrap_or_else(|| {
+        check_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("sh")
+            .to_string()
+    });
+    let cmd_parts = ws.resolve_runner(thread, &runner_key).ok_or_else(|| {
+        anyhow!("no runner configured for `{runner_key}` in project.toml or thread.toml")
+    })?;
+    crate::settings::verify_or_require_runner_trust(&ws.root, &runner_key, &cmd_parts, false)?;
+    let (bin, args) = cmd_parts
+        .split_first()
+        .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
+    if worker_check && is_disallowed_worker_shell_runner(&runner_key, bin) {
+        bail!(
+            "worker check refused shell runner `{runner_key}` (`{bin}`); bind a math runner (python, pari, sage, lean) instead"
+        );
+    }
+
+    let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+    let thread_dir_canon = thread
+        .dir
+        .canonicalize()
+        .unwrap_or_else(|_| thread.dir.clone());
+    let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
+        &ws_root_canon,
+        Some(&thread.slug),
+        bin,
+        &[thread_dir_canon.as_path(), ws_root_canon.as_path()],
+        &format!("failed to spawn runner `{bin}` for {}", spec.path),
+    )?;
+    if worker_check && is_disallowed_worker_shell_runner(&runner_key, &resolved_bin) {
+        bail!("worker check refused resolved shell binary `{resolved_bin}`");
+    }
+    let check_path_canon = check_path
+        .canonicalize()
+        .unwrap_or_else(|_| check_path.to_path_buf());
+    let mut full_args: Vec<String> = args.to_vec();
+    full_args.push(check_path_canon.to_string_lossy().into_owned());
+    if worker_check
+        && let Some(wrapper) = crate::sandbox::detect_env_wrapper(&resolved_bin, &full_args)
+    {
+        bail!(
+            "worker check refused wrapped runner `{wrapper}` (`{runner_key}`); configure a direct interpreter binary"
+        );
+    }
+
+    let run_tmp = tempfile::Builder::new()
+        .prefix(if worker_check {
+            "autocrank-wchk-"
+        } else {
+            "autocrank-chk-"
+        })
+        .tempdir()
+        .context("failed to create ephemeral check tempdir")?;
+    let run_tmp_canon = run_tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+    let sb_cfg = load_effective_sandbox_config(Some(&ws.root));
+    let use_bwrap_tmpfs = if worker_check {
+        crate::sandbox::resolve_backend(crate::sandbox::SandboxBackendChoice::Auto)
+            == SandboxBackend::Bwrap
+    } else {
+        crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap
+    };
+    let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
+        let sw = PathBuf::from("/tmp/work");
+        (
+            Vec::new(),
+            Some((
+                sw.clone(),
+                128 * 1024 * 1024,
+                vec!["tmp", "home", "dot_sage", "mpl", "cache"],
+            )),
+            Some(SandboxEnvRoot::InSandbox(sw)),
+        )
+    } else {
+        (
+            vec![run_tmp_canon.clone()],
+            None,
+            Some(SandboxEnvRoot::Host(run_tmp_canon)),
+        )
+    };
+    let (sb_spec, eff_override) = if worker_check {
+        (
+            build_worker_check_sandbox_spec(WorkerCheckSandboxInput {
+                ws,
+                thread,
+                claim_id,
+                check_path: Some(&check_path_canon),
+                extra_runner_ro: extra_runner_ro.as_deref(),
+                work_tmpfs,
+                rw_paths,
+                env_root,
+            }),
+            SandboxOverride::Strict,
+        )
+    } else {
+        let mut ro_paths = vec![ws_root_canon.clone()];
+        if let Some(ref extra_ro) = extra_runner_ro {
+            ro_paths.push(extra_ro.clone());
+        }
+        (
+            SandboxSpec {
+                surface: SandboxSurface::Checks,
+                network: NetworkPolicy::Deny,
+                chdir: thread_dir_canon,
+                ws_root_canon: Some(ws_root_canon),
+                ro_paths,
+                rw_paths,
+                ro_file_mounts: Vec::new(),
+                mask_paths: Vec::new(),
+                work_tmpfs,
+                env_profile: RunnerEnvProfile::CheckScript,
+                env_root,
+            },
+            sandbox_override,
+        )
+    };
+    let mut prepared =
+        prepare_sandboxed_command(&sb_spec, &sb_cfg, eff_override, &resolved_bin, &full_args)?;
+    if print_notices {
+        for notice in &prepared.notices {
+            eprintln!("[autocrank] {notice}");
+        }
+    }
+    if cook_worker {
+        prepared.command.env(crate::drivers::COOK_WORKER_ENV, "1");
+        if let Some(ref ws_c) = sb_spec.ws_root_canon {
+            prepared
+                .command
+                .env(crate::drivers::COOK_WORKTREE_ENV, ws_c);
+        }
+    }
+    let sandboxed = prepared.backend != SandboxBackend::None;
+    let allow_network = prepared.allow_network;
+    let outcome = run_command_bounded(prepared.command, None, Some(eff_timeout), cancel_rx)
+        .await
+        .map_err(|e| {
+            format_spawn_error(
+                bin,
+                &format!("failed to spawn runner `{bin}` for {}", spec.path),
+                e,
+            )
+        })?;
+    drop(run_tmp);
+    Ok(ScriptCheckRun {
+        outcome,
+        sandboxed,
+        allow_network,
+    })
+}
+
+/// Execute one or all bound checks for `<thread>/<claim>` in dry-run mode under fail-closed
+/// `SandboxSurface::WorkerCheck` (zero `.evidence/` writes, zero network, zero shell runners,
+/// zero `env_wrapper` bypasses).
+pub async fn run_worker_dry_check(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: Option<&str>,
+    timeout: Option<Duration>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<String> {
+    let thread = ws
+        .threads
+        .get(thread_slug)
+        .ok_or_else(|| anyhow!("thread `{thread_slug}` not found"))?;
+    let claim = thread
+        .claims
+        .get(claim_id)
+        .ok_or_else(|| anyhow!("card `{thread_slug}/{claim_id}` not found"))?;
+
+    let specs: Vec<&CheckSpec> = match check_id {
+        Some(id) => {
+            let sp = claim
+                .frontmatter
+                .checks
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| anyhow!("check `{id}` not found on `{thread_slug}/{claim_id}`"))?;
+            vec![sp]
+        }
+        None => claim.frontmatter.checks.iter().collect(),
+    };
+    if specs.is_empty() {
+        return Ok("No bound checks declared on this card.".into());
+    }
+
+    let eff_timeout = timeout.unwrap_or(Duration::from_secs(60));
+    let mut reports = Vec::new();
+    for spec in specs {
+        let check_path = safe_join(&thread.dir, &spec.path)?;
+        if !check_path.is_file() {
+            reports.push(format!(
+                "[check {}] ERROR: check file not found ({})",
+                spec.id, spec.path
+            ));
+            continue;
+        }
+        if spec.kind == CheckKind::FormalProof {
+            match run_lean_formal_check(LeanFormalCtx {
+                ws,
+                thread,
+                spec,
+                check_path: &check_path,
+                sandbox_override: SandboxOverride::Strict,
+                cook_worker: true,
+                worker_check: true,
+                total_timeout: eff_timeout,
+                cancel_rx: cancel_rx.clone(),
+            })
+            .await?
+            {
+                LeanCheckOutcome::Completed(res) => {
+                    reports.push(format!(
+                        "[check {}] formal_proof {} (exit {})\nstdout:\n{}\nstderr:\n{}",
+                        spec.id,
+                        if res.passed { "PASSED" } else { "FAILED" },
+                        res.exit_code,
+                        tail_string(&res.stdout, 2000),
+                        tail_string(&res.stderr, 1000)
+                    ));
+                }
+                LeanCheckOutcome::Cancelled => bail!("worker check `{}` cancelled", spec.id),
+                LeanCheckOutcome::TimedOut => {
+                    reports.push(format!(
+                        "[check {}] TIMED OUT after {}s",
+                        spec.id,
+                        eff_timeout.as_secs()
+                    ));
+                }
+            }
+            continue;
+        }
+
+        let run = run_script_check_inner(ScriptCheckExecInput {
+            ws,
+            thread,
+            claim_id,
+            spec,
+            check_path: &check_path,
+            eff_timeout,
+            worker_check: true,
+            cook_worker: true,
+            sandbox_override: SandboxOverride::Strict,
+            print_notices: false,
+            cancel_rx: cancel_rx.clone(),
+        })
+        .await?;
+        match run.outcome {
+            RunOutcome::Completed {
+                status,
+                stdout,
+                stderr,
+            } => {
+                let code = status.code().unwrap_or(-1);
+                let out_s = String::from_utf8_lossy(&stdout);
+                let err_s = String::from_utf8_lossy(&stderr);
+                reports.push(format!(
+                    "[check {}] {} (exit {code})\nstdout:\n{}\nstderr:\n{}",
+                    spec.id,
+                    if code == 0 { "PASSED" } else { "FAILED" },
+                    tail_string(&out_s, 2000),
+                    tail_string(&err_s, 1000)
+                ));
+            }
+            RunOutcome::Cancelled => bail!("worker check `{}` cancelled", spec.id),
+            RunOutcome::TimedOut => {
+                reports.push(format!(
+                    "[check {}] TIMED OUT after {}s",
+                    spec.id,
+                    eff_timeout.as_secs()
+                ));
+            }
+        }
+    }
+    Ok(reports.join("\n\n"))
 }
 
 /// Execute a single bound check for `<thread>/<claim>` and persist the receipt in `.evidence/`.
@@ -1390,6 +1732,7 @@ struct LeanFormalCtx<'a> {
     check_path: &'a Path,
     sandbox_override: SandboxOverride,
     cook_worker: bool,
+    worker_check: bool,
     total_timeout: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
 }
@@ -1402,6 +1745,7 @@ struct LeanSandboxStepCtx<'a> {
     extra_rw: &'a [PathBuf],
     sandbox_override: SandboxOverride,
     cook_worker: bool,
+    worker_mask_paths: Option<&'a [PathBuf]>,
 }
 
 fn escape_lean_string_literal(s: &str) -> String {
@@ -2586,6 +2930,19 @@ fn prepare_lean_sandboxed_cmd(
     bin: &str,
     args: &[String],
 ) -> Result<(crate::sandbox::PreparedSandboxCommand, tempfile::TempDir)> {
+    let is_worker_check = step.worker_mask_paths.is_some();
+    if is_worker_check {
+        if is_disallowed_worker_shell_runner("lean", bin) {
+            bail!(
+                "worker check refused shell Lean runner `{bin}`; configure a direct `lake`/`lean` binary"
+            );
+        }
+        if let Some(wrapper) = crate::sandbox::detect_env_wrapper(bin, args) {
+            bail!(
+                "worker check refused wrapped Lean runner `{wrapper}`; configure a direct `lake`/`lean` binary"
+            );
+        }
+    }
     let run_tmp = tempfile::Builder::new()
         .prefix("autocrank-lean-")
         .tempdir()
@@ -2595,11 +2952,20 @@ fn prepare_lean_sandboxed_cmd(
         .canonicalize()
         .unwrap_or_else(|_| run_tmp.path().to_path_buf());
     let sb_cfg = load_effective_sandbox_config(Some(step.ws_root));
-    let use_bwrap_tmpfs = crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
-    let mut ro_paths = vec![step.ws_root_canon.to_path_buf()];
-    if !step.workdir_canon.starts_with(step.ws_root_canon) {
-        ro_paths.push(step.workdir_canon.to_path_buf());
-    }
+    let use_bwrap_tmpfs = if is_worker_check {
+        crate::sandbox::detect_backend() == SandboxBackend::Bwrap
+    } else {
+        crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap
+    };
+    let mut ro_paths = if is_worker_check {
+        vec![step.workdir_canon.to_path_buf()]
+    } else {
+        let mut r = vec![step.ws_root_canon.to_path_buf()];
+        if !step.workdir_canon.starts_with(step.ws_root_canon) {
+            r.push(step.workdir_canon.to_path_buf());
+        }
+        r
+    };
     for p in step.extra_ro {
         if !ro_paths.contains(p) {
             ro_paths.push(p.clone());
@@ -2616,21 +2982,28 @@ fn prepare_lean_sandboxed_cmd(
         rw_paths.push(run_tmp_canon.clone());
         (None, Some(SandboxEnvRoot::Host(run_tmp_canon)))
     };
+    let (surface, mask_paths, eff_override) = match step.worker_mask_paths {
+        Some(masks) => (
+            SandboxSurface::WorkerCheck,
+            masks.to_vec(),
+            SandboxOverride::Strict,
+        ),
+        None => (SandboxSurface::Checks, Vec::new(), step.sandbox_override),
+    };
     let sb_spec = SandboxSpec {
-        surface: SandboxSurface::Checks,
+        surface,
         network: NetworkPolicy::Deny,
         chdir: step.workdir_canon.to_path_buf(),
         ws_root_canon: Some(step.ws_root_canon.to_path_buf()),
         ro_paths,
         rw_paths,
         ro_file_mounts: Vec::new(),
-        mask_paths: Vec::new(),
+        mask_paths,
         work_tmpfs,
         env_profile: RunnerEnvProfile::LeanFormal,
         env_root,
     };
-    let mut prepared =
-        prepare_sandboxed_command(&sb_spec, &sb_cfg, step.sandbox_override, bin, args)?;
+    let mut prepared = prepare_sandboxed_command(&sb_spec, &sb_cfg, eff_override, bin, args)?;
     for notice in &prepared.notices {
         eprintln!("[autocrank] {notice}");
     }
@@ -2665,6 +3038,7 @@ struct LeanCompileInput<'a> {
     extra_ro: &'a [PathBuf],
     sandbox_override: SandboxOverride,
     cook_worker: bool,
+    worker_mask_paths: Option<&'a [PathBuf]>,
     rem: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
 }
@@ -2696,6 +3070,7 @@ async fn compile_lean_target_olean(
             extra_rw: &lake_rw,
             sandbox_override: input.sandbox_override,
             cook_worker: input.cook_worker,
+            worker_mask_paths: input.worker_mask_paths,
         };
         let (prepared_build, _build_tmp) =
             prepare_lean_sandboxed_cmd(&step_ctx, lake_bin, &build_args)?;
@@ -2793,6 +3168,7 @@ async fn compile_lean_target_olean(
         extra_rw: &compile_rw,
         sandbox_override: input.sandbox_override,
         cook_worker: input.cook_worker,
+        worker_mask_paths: input.worker_mask_paths,
     };
     let (mut prepared_compile, _compile_tmp) =
         prepare_lean_sandboxed_cmd(&step_ctx, &compile_bin, &compile_args)?;
@@ -2853,6 +3229,7 @@ struct LeanFreshCheckerInput<'a> {
     extra_ro: &'a [PathBuf],
     sandbox_override: SandboxOverride,
     cook_worker: bool,
+    worker_mask_paths: Option<&'a [PathBuf]>,
     rem: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
     clean_stdout: String,
@@ -2929,6 +3306,7 @@ async fn run_lean_fresh_checker(input: LeanFreshCheckerInput<'_>) -> Result<Lean
         extra_rw: &[],
         sandbox_override: input.sandbox_override,
         cook_worker: input.cook_worker,
+        worker_mask_paths: input.worker_mask_paths,
     };
     let (mut prepared_lc, _lc_tmp) = match prepare_lean_sandboxed_cmd(&lc_step, &lc_bin, &lc_args) {
         Ok(pair) => pair,
@@ -3025,6 +3403,7 @@ struct LeanOleanInspectInput<'a> {
     runner_extra_ro: &'a [PathBuf],
     sandbox_override: SandboxOverride,
     cook_worker: bool,
+    worker_mask_paths: Option<&'a [PathBuf]>,
     rem: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
     sig_sentinel: &'a str,
@@ -3075,6 +3454,7 @@ async fn run_lean_olean_inspector(
         extra_rw: &[],
         sandbox_override: input.sandbox_override,
         cook_worker: input.cook_worker,
+        worker_mask_paths: input.worker_mask_paths,
     };
     let (mut prepared_inspect, _inspect_tmp) =
         prepare_lean_sandboxed_cmd(&inspect_step, &inspect_bin, &inspect_args)?;
@@ -3122,6 +3502,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         check_path,
         sandbox_override,
         cook_worker,
+        worker_check,
         total_timeout,
         cancel_rx,
     } = ctx;
@@ -3158,6 +3539,11 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty Lean runner command"))?;
+    if worker_check && is_disallowed_worker_shell_runner(runner_key, bin) {
+        bail!(
+            "worker check refused shell Lean runner `{runner_key}` (`{bin}`); configure a direct `lake`/`lean` binary"
+        );
+    }
 
     let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
     let thread_dir_canon = thread
@@ -3232,6 +3618,13 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         &format!("failed to spawn Lean runner `{bin}`"),
     )?;
     let runner_extra_ro: Vec<PathBuf> = extra_runner_ro.into_iter().collect();
+    if worker_check && let Some(wrapper) = crate::sandbox::detect_env_wrapper(&resolved_bin, args) {
+        bail!(
+            "worker check refused wrapped Lean runner `{wrapper}` (`{runner_key}`); configure a direct `lake`/`lean` binary"
+        );
+    }
+    let worker_masks_owned = worker_check.then(|| collect_worker_check_mask_paths(ws, thread));
+    let worker_mask_paths = worker_masks_owned.as_deref();
 
     let lake_prefix =
         split_lake_command_prefix(&cmd_parts).map(|(_, pref)| (resolved_bin.as_str(), pref));
@@ -3263,6 +3656,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         extra_rw: &[],
         sandbox_override,
         cook_worker,
+        worker_mask_paths,
     };
     let mut probed_env = if spec.module.is_none() {
         match probe_lake_env_if_needed(
@@ -3297,6 +3691,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         extra_ro: &runner_extra_ro,
         sandbox_override,
         cook_worker,
+        worker_mask_paths,
         rem: remaining(),
         cancel_rx: cancel_rx.clone(),
     })
@@ -3344,6 +3739,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
         runner_extra_ro: &runner_extra_ro,
         sandbox_override,
         cook_worker,
+        worker_mask_paths,
         rem: remaining(),
         cancel_rx: cancel_rx.clone(),
         sig_sentinel: &sig_sentinel,
@@ -3366,6 +3762,7 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
             extra_ro: &runner_extra_ro,
             sandbox_override,
             cook_worker,
+            worker_mask_paths,
             rem: remaining(),
             cancel_rx,
             clean_stdout,
@@ -5859,6 +6256,7 @@ Formal.
                     timeout: Some(Duration::from_millis(300)),
                     cancel_rx: None,
                     cook_worker: true,
+                    worker_check: false,
                     sandbox_override: SandboxOverride::NoSandbox,
                 },
             )
@@ -5888,6 +6286,7 @@ Formal.
                     timeout: Some(Duration::from_secs(10)),
                     cancel_rx: Some(cancel_rx),
                     cook_worker: true,
+                    worker_check: false,
                     sandbox_override: SandboxOverride::NoSandbox,
                 },
             )
@@ -5907,6 +6306,7 @@ Formal.
                     timeout: Some(Duration::from_secs(10)),
                     cancel_rx: None,
                     cook_worker: false,
+                    worker_check: false,
                     sandbox_override: SandboxOverride::Default,
                 },
             )
@@ -5928,6 +6328,7 @@ Formal.
                     timeout: Some(Duration::from_secs(10)),
                     cancel_rx: None,
                     cook_worker: false,
+                    worker_check: false,
                     sandbox_override: SandboxOverride::Default,
                 },
             )
@@ -8018,5 +8419,65 @@ Formalized in Lean.
             !rec.passed && rec.stderr_tail.contains("without `module`"),
             "standalone formal_proof with local imports must require `module`: {rec:?}"
         );
+    }
+
+    #[test]
+    fn worker_dry_check_blocks_shell_and_masks_sensitive_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::workspace::init_workspace(root, "worker-chk", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::create_thread(root, "t2", "Other", "", VerificationMode::Informal)
+            .unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/notes")).unwrap();
+        std::fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+        std::fs::write(
+            root.join("threads/t1/checks/bad.sh"),
+            "#!/bin/sh\necho hi\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"C1\"\n[[checks]]\nid = \"shchk\"\nkind = \"sanity\"\npath = \"checks/bad.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let td = ws.threads.get("t1").unwrap();
+
+        // 1. Spec masks .evidence, notes, and sibling threads, and uses SandboxSurface::WorkerCheck.
+        let spec = build_worker_check_sandbox_spec(WorkerCheckSandboxInput {
+            ws: &ws,
+            thread: td,
+            claim_id: "c1",
+            check_path: None,
+            extra_runner_ro: None,
+            work_tmpfs: None,
+            rw_paths: Vec::new(),
+            env_root: None,
+        });
+        assert_eq!(spec.surface, SandboxSurface::WorkerCheck);
+        assert_eq!(spec.network, NetworkPolicy::Deny);
+        assert_eq!(spec.chdir, td.dir.canonicalize().unwrap());
+        let ev_canon = root.join(".evidence").canonicalize().unwrap();
+        let notes_canon = root.join("threads/t1/notes").canonicalize().unwrap();
+        let t2_canon = root.join("threads/t2").canonicalize().unwrap();
+        assert!(spec.mask_paths.contains(&ev_canon));
+        assert!(spec.mask_paths.contains(&notes_canon));
+        assert!(spec.mask_paths.contains(&t2_canon));
+
+        // 2. Shell runners are refused by run_worker_dry_check.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(run_worker_dry_check(
+                &ws,
+                "t1",
+                "c1",
+                Some("shchk"),
+                None,
+                None,
+            ))
+            .expect_err("WorkerCheck must refuse shell runners");
+        assert!(err.to_string().contains("refused shell runner"));
     }
 }

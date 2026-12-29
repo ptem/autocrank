@@ -96,6 +96,7 @@ impl SandboxUnavailablePolicy {
 pub enum SandboxSurface {
     LabScripts,
     RefereeEval,
+    WorkerCheck,
     PdfParsers,
     PdfCompilers,
     Checks,
@@ -106,6 +107,7 @@ impl SandboxSurface {
         match self {
             Self::LabScripts => "Lab scripts",
             Self::RefereeEval => "blind referee eval",
+            Self::WorkerCheck => "native worker checks",
             Self::PdfParsers => "PDF import tools",
             Self::PdfCompilers => "PDF and manuscript builds",
             Self::Checks => "verification checks",
@@ -318,7 +320,9 @@ impl ResolvedSandboxConfig {
     pub const fn surface_policy(&self, surface: SandboxSurface) -> SandboxSurfacePolicy {
         match surface {
             SandboxSurface::LabScripts => self.lab_scripts,
-            SandboxSurface::RefereeEval => SandboxSurfacePolicy::Strict,
+            SandboxSurface::RefereeEval | SandboxSurface::WorkerCheck => {
+                SandboxSurfacePolicy::Strict
+            }
             SandboxSurface::PdfParsers => self.pdf_parsers,
             SandboxSurface::PdfCompilers => self.pdf_compilers,
             SandboxSurface::Checks => self.checks,
@@ -327,14 +331,15 @@ impl ResolvedSandboxConfig {
 
     /// True when `surface` must fail closed if no OS sandbox backend is available on this host.
     pub const fn should_fail_closed_when_unavailable(&self, surface: SandboxSurface) -> bool {
-        if matches!(surface, SandboxSurface::RefereeEval) {
-            return true;
-        }
-        match self.on_unavailable {
-            SandboxUnavailablePolicy::FailClosed => true,
-            SandboxUnavailablePolicy::WarnAndRun => false,
-            SandboxUnavailablePolicy::BlockLabWarnOthers => {
-                matches!(surface, SandboxSurface::LabScripts) && !self.legacy_lab_allow_unsandboxed
+        match surface {
+            SandboxSurface::RefereeEval | SandboxSurface::WorkerCheck => true,
+            SandboxSurface::LabScripts => match self.on_unavailable {
+                SandboxUnavailablePolicy::FailClosed => true,
+                SandboxUnavailablePolicy::WarnAndRun => false,
+                SandboxUnavailablePolicy::BlockLabWarnOthers => !self.legacy_lab_allow_unsandboxed,
+            },
+            SandboxSurface::PdfParsers | SandboxSurface::PdfCompilers | SandboxSurface::Checks => {
+                matches!(self.on_unavailable, SandboxUnavailablePolicy::FailClosed)
             }
         }
     }
