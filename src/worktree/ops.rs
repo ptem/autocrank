@@ -324,6 +324,22 @@ pub async fn land_branch_into_workspace_with_options(
     if branch.is_empty() || branch.starts_with('-') {
         bail!("invalid branch name `{branch}`");
     }
+    let _domain_locks = crate::fsutil::acquire_all_domain_locks_async(ws_root).await?;
+
+    if let Some(git_dirs) = crate::git::resolve_git_dirs(ws_root)
+        && let Some(op) = crate::git::detect_in_progress_git_op(&git_dirs.git_dir)
+    {
+        return Ok(LandResult::Conflict(format!(
+            "Main repository has an in-progress Git `{op}` operation; finish or abort it before landing."
+        )));
+    }
+    let sym_head = run_git_raw(ws_root, &["symbolic-ref", "-q", "HEAD"]).await?;
+    if !sym_head.success() || sym_head.stdout.trim().is_empty() {
+        return Ok(LandResult::Conflict(
+            "Main repository is on a detached HEAD; checkout a branch before landing.".into(),
+        ));
+    }
+
     let branch_ref = format!("refs/heads/{branch}");
     let verify = run_git_raw(ws_root, &["rev-parse", "--verify", &branch_ref]).await?;
     if !verify.success() {

@@ -605,3 +605,89 @@ fn replace_or_insert_proof_section_deduplicates_trailing_proof_after_notes() {
         "new proof must sit before ## Notes: {updated:?}"
     );
 }
+
+#[test]
+fn lab_symlink_confinement_oversized_revert_and_phantom_thread_guards() {
+    let ws_dir = tempdir().unwrap();
+    let root = ws_dir.path();
+    init_workspace(root, "lab-sec", "t1", VerificationMode::Hybrid).unwrap();
+    let figs_dir = root.join("threads/t1/notes/figures");
+    fs::create_dir_all(&figs_dir).unwrap();
+
+    // Seed a valid figure revision history for `good.svg`.
+    let v1 = b"<svg>v1</svg>";
+    let v2 = b"<svg>v2</svg>";
+    let sha1 = snapshot_figure_revision(root, "t1", "good.svg", v1).unwrap();
+    fs::write(figs_dir.join("good.svg"), v2).unwrap();
+
+    // Untracked oversized figure revert must fail without evicting `good.svg` history.
+    let huge = vec![b'x'; (crate::fsutil::MAX_FIGURE_BYTES as usize) + 64];
+    fs::write(figs_dir.join("huge.svg"), &huge).unwrap();
+    assert!(
+        revert_figure_to_revision(root, "t1", "huge.svg", None).is_err(),
+        "untracked oversized figure must not revert"
+    );
+    let revs_after = super::fig_revs::list_figure_revisions(root, "t1", "good.svg");
+    assert_eq!(revs_after.len(), 1);
+    assert_eq!(revs_after[0].sha256, sha1);
+
+    // Reverting a tracked figure whose on-disk bytes were overwritten with >5 MiB still restores v1.
+    fs::write(figs_dir.join("good.svg"), &huge).unwrap();
+    let restored = revert_figure_to_revision(root, "t1", "good.svg", None).unwrap();
+    assert_eq!(restored, sha1);
+    assert_eq!(fs::read(figs_dir.join("good.svg")).unwrap(), v1);
+
+    // Phantom thread creation via create_note must fail closed.
+    let phantom_err = crate::workspace::create_note(root, "phantom-thread", "rogue")
+        .expect_err("phantom thread must be rejected");
+    assert!(
+        phantom_err.to_string().contains("unknown thread"),
+        "unexpected error: {phantom_err}"
+    );
+    assert!(!root.join("threads/phantom-thread").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempdir().unwrap();
+
+        // Internal symlink figure must be refused by revert without clobbering target.
+        let victim = root.join("project.toml");
+        let victim_before = fs::read(&victim).unwrap();
+        let link_fig = figs_dir.join("evil.svg");
+        let _ = snapshot_figure_revision(root, "t1", "evil.svg", b"<svg>seed</svg>").unwrap();
+        symlink(&victim, &link_fig).unwrap();
+        let err = revert_figure_to_revision(root, "t1", "evil.svg", None)
+            .expect_err("symlinked figure must be refused");
+        assert!(err.to_string().contains("symlink"), "got: {err}");
+        assert_eq!(fs::read(&victim).unwrap(), victim_before);
+
+        // Symlinked `.autocrank` must fail closed in ensure_lab_dir_untracked.
+        let ws2 = tempdir().unwrap();
+        init_workspace(ws2.path(), "lab-sec-2", "t1", VerificationMode::Hybrid).unwrap();
+        let dot_ac = ws2.path().join(".autocrank");
+        if dot_ac.exists() {
+            fs::remove_dir_all(&dot_ac).unwrap();
+        }
+        symlink(outside.path(), &dot_ac).unwrap();
+        assert!(
+            ensure_lab_dir_untracked(ws2.path()).is_err(),
+            "symlinked .autocrank must be rejected"
+        );
+        assert!(!outside.path().join("lab").exists());
+
+        // Symlinked `threads/t1/notes` must fail closed in create_note.
+        let ws3 = tempdir().unwrap();
+        init_workspace(ws3.path(), "lab-sec-3", "t1", VerificationMode::Hybrid).unwrap();
+        let notes_dir = ws3.path().join("threads/t1/notes");
+        if notes_dir.exists() {
+            fs::remove_dir_all(&notes_dir).unwrap();
+        }
+        symlink(outside.path(), &notes_dir).unwrap();
+        assert!(
+            crate::workspace::create_note(ws3.path(), "t1", "escape").is_err(),
+            "symlinked notes dir must be rejected"
+        );
+        assert!(!outside.path().join("escape.md").exists());
+    }
+}

@@ -1333,6 +1333,7 @@ async fn merge_targets_and_push(
             Some(m) => Some(m.lock().await),
             None => None,
         };
+        let domain_locks_merge = crate::fsutil::acquire_all_domain_locks_async(ctx.root).await?;
         for (idx, target_ref) in merge_targets.iter().enumerate() {
             let remaining_targets = merge_targets[idx + 1..].to_vec();
             let (created_merge_head, conflicts) =
@@ -1377,6 +1378,7 @@ async fn merge_targets_and_push(
                 last_merge_msg = Some(merge_msg);
             }
         }
+        drop(domain_locks_merge);
         drop(ev_guard_merge);
 
         if ctx.opts.pull_only {
@@ -1486,6 +1488,7 @@ async fn resume_sync_merge(
         Some(m) => Some(m.lock().await),
         None => None,
     };
+    let domain_locks_resume = crate::fsutil::acquire_all_domain_locks_async(root).await?;
     let saved = load_sync_state(root);
     let unmerged = unmerged_paths_with_stages(root).await?;
     let ResumeConflictScan {
@@ -1667,6 +1670,7 @@ async fn resume_sync_merge(
     let merge_msg = format_merge_commit_message(&target_label, &branch, &override_cards);
     run_git_ok(root, &["commit", "-m", &merge_msg], None).await?;
     clear_sync_state(root);
+    drop(domain_locks_resume);
     drop(ev_guard);
 
     let effective_pull_default =
@@ -1766,6 +1770,7 @@ async fn run_fresh_sync(
         Some(m) => Some(m.lock().await),
         None => None,
     };
+    let domain_locks_pre = crate::fsutil::acquire_all_domain_locks_async(root).await?;
     let (hard_errs, local_broken_override_cards) =
         check_structural_gate(root, &remote_broken, opts.allow_broken_lock);
     if !hard_errs.is_empty() {
@@ -1823,6 +1828,7 @@ async fn run_fresh_sync(
     if head_sha(root).await.is_none() {
         bail!("repository has no commits yet and no workspace changes to commit");
     }
+    drop(domain_locks_pre);
     drop(ev_guard_pre);
 
     // 2e. Merge remote updates + push (retry once on push race).

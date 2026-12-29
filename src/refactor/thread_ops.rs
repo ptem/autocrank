@@ -66,6 +66,7 @@ pub struct ThreadEditSpec {
 }
 
 pub fn edit_thread_config(root: &Path, slug: &str, spec: ThreadEditSpec) -> Result<ThreadConfig> {
+    let _locks = acquire_domain_locks(root, &[LockDomain::Cards])?;
     let mut cfg = read_thread_config_direct(root, slug)?;
     if let Some(mode) = spec.mode {
         if cfg.status == ThreadStatus::Settled && mode != cfg.mode {
@@ -121,6 +122,7 @@ pub fn update_thread_exports(
     if cards.is_empty() {
         bail!("specify at least one card slug");
     }
+    let _locks = acquire_domain_locks(root, &[LockDomain::Cards])?;
     let mut cfg = read_thread_config_direct(root, slug)?;
     let mut exp_set: BTreeSet<String> = cfg.exports.iter().cloned().collect();
     if remove {
@@ -343,6 +345,7 @@ pub fn settle_thread(
     slug: &str,
     allow_unrefereed: bool,
 ) -> Result<SettleThreadReport> {
+    let _locks = acquire_domain_locks(root, &[LockDomain::Cards, LockDomain::Evidence])?;
     let ws = Workspace::load(root)?;
     let eval = evaluate_workspace(&ws);
     settle_thread_with_ws(&ws, &eval, slug, allow_unrefereed)
@@ -361,6 +364,7 @@ pub fn reopen_thread(
     slug: &str,
     unlock_statements: bool,
 ) -> Result<ReopenThreadReport> {
+    let _locks = acquire_domain_locks(root, &[LockDomain::Cards, LockDomain::Evidence])?;
     let ws = Workspace::load(root)?;
     let td = ws
         .threads
@@ -415,6 +419,7 @@ pub fn reopen_thread(
 
 /// Park or unpark a thread (`active` <-> `parked`). Refuses parking a `settled` thread directly.
 pub fn set_thread_parked(root: &Path, slug: &str, parked: bool) -> Result<()> {
+    let _locks = acquire_domain_locks(root, &[LockDomain::Cards])?;
     let mut cfg = read_thread_config_direct(root, slug)?;
     if parked {
         if cfg.status == ThreadStatus::Settled {

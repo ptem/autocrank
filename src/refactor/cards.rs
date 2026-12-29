@@ -809,18 +809,36 @@ pub(super) fn execute_move_cards_in_tx(
     ))
 }
 
-/// Execute a validated `MoveCardsPlan` (destination thread must already exist on disk).
-pub fn execute_move_cards(root: &Path, plan: MoveCardsPlan) -> Result<MoveCardsOutcome> {
-    let _locks = crate::fsutil::acquire_domain_locks(
-        root,
-        &[
-            crate::fsutil::LockDomain::Cards,
-            crate::fsutil::LockDomain::Evidence,
-            crate::fsutil::LockDomain::Conventions,
-            crate::fsutil::LockDomain::Manuscript,
-            crate::fsutil::LockDomain::LibraryIndex,
-        ],
+/// Plan and execute a card move atomically under all five canonical domain locks so concurrent
+/// edits or `thread settle` cannot invalidate the plan between planning and execution.
+pub fn move_cards(
+    root: &Path,
+    from_thread: &str,
+    card_ids: &[String],
+    to_thread: &str,
+    with_upstream: bool,
+) -> Result<MoveCardsOutcome> {
+    let _locks = crate::fsutil::acquire_domain_locks(root, crate::fsutil::ALL_LOCK_DOMAINS)?;
+    let ws_before = Workspace::load(root)?;
+    let plan = plan_move_cards(
+        &ws_before,
+        from_thread,
+        card_ids,
+        to_thread,
+        with_upstream,
+        false,
     )?;
+    let eval_before = evaluate_workspace(&ws_before);
+    let mut tx = crate::fsutil::FsTransaction::new(root);
+    let (out, _, _) = execute_move_cards_in_tx(&ws_before, &eval_before, plan, &mut tx)?;
+    tx.commit();
+    Ok(out)
+}
+
+/// Execute a validated `MoveCardsPlan` (destination thread must already exist on disk).
+#[cfg(test)]
+pub fn execute_move_cards(root: &Path, plan: MoveCardsPlan) -> Result<MoveCardsOutcome> {
+    let _locks = crate::fsutil::acquire_domain_locks(root, crate::fsutil::ALL_LOCK_DOMAINS)?;
     let ws_before = Workspace::load(root)?;
     let eval_before = evaluate_workspace(&ws_before);
     let mut tx = crate::fsutil::FsTransaction::new(root);

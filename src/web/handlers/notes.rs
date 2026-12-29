@@ -128,6 +128,19 @@ pub async fn new_note_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    let cached = match state.cached_workspace().await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Workspace load error: {e}"),
+            )
+                .into_response();
+        }
+    };
+    if !cached.ws.threads.contains_key(&thread) {
+        return (StatusCode::NOT_FOUND, "Unknown thread").into_response();
+    }
     match create_note(&state.root, &thread, form.name.trim()) {
         Ok((fname, _)) => Redirect::to(&format!(
             "/t/{thread}/notes?file={}",
@@ -944,23 +957,24 @@ pub async fn revert_figure_handler(
     let _lock = state.notes_lock.lock().await;
     match revert_figure_to_revision(&state.root, &thread, &req.rel, req.target_sha.as_deref()) {
         Ok(restored_sha) => {
-            let fig_path = state
-                .root
-                .join("threads")
-                .join(&thread)
-                .join("notes/figures")
-                .join(&req.rel);
-            let (mtime_ms, size) = fs::metadata(&fig_path)
-                .map(|md| {
-                    let mt = md
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    (mt, md.len())
-                })
-                .unwrap_or((0, 0));
+            let (mtime_ms, size) = crate::fsutil::safe_join_anchored(
+                &state.root,
+                &format!("threads/{thread}/notes/figures"),
+                &req.rel,
+            )
+            .ok()
+            .and_then(|fig_path| fs::symlink_metadata(&fig_path).ok())
+            .filter(|md| !md.file_type().is_symlink() && md.is_file())
+            .map(|md| {
+                let mt = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                (mt, md.len())
+            })
+            .unwrap_or((0, 0));
             Json(serde_json::json!({
                 "ok": true,
                 "rel": req.rel,

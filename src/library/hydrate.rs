@@ -314,18 +314,14 @@ pub async fn render_pdf_pages(
                     d.display()
                 );
             }
-            if fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
-                bail!(
-                    "refusing to render PDF pages into symlinked `--out` directory: {}",
-                    d.display()
-                );
-            }
-            let d_abs = if d.is_absolute() {
-                d.to_path_buf()
+            crate::fsutil::reject_symlink_out_path(d, "`--out` directory")?;
+            let d_norm: PathBuf = d.components().collect();
+            let d_abs = if d_norm.is_absolute() {
+                d_norm
             } else {
                 std::env::current_dir()
                     .unwrap_or_else(|_| root.to_path_buf())
-                    .join(d)
+                    .join(d_norm)
             };
             let d_canon = {
                 let mut cur = d_abs.as_path();

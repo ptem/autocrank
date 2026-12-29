@@ -205,6 +205,18 @@ pub fn remove_source_or_excerpt(
         bail!("invalid excerpt slug `{ex}`");
     }
 
+    let _locks = if !dry_run {
+        Some(crate::fsutil::acquire_domain_locks(
+            root,
+            &[
+                crate::fsutil::LockDomain::Cards,
+                crate::fsutil::LockDomain::Evidence,
+                crate::fsutil::LockDomain::LibraryIndex,
+            ],
+        )?)
+    } else {
+        None
+    };
     let index = load_library_index_strict(root)?;
     let Some(src) = index.sources.get(source_id).cloned() else {
         bail!("unknown library source `{source_id}`");

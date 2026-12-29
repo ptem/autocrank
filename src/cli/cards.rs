@@ -3,7 +3,7 @@ use crate::library::backfill_excerpt_receipts;
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace, restamp_legacy_receipts};
 use crate::model::{CardKind, CardPriority, Lifecycle, RouteEntry, RouteStatus, VerificationMode};
 use crate::refactor::{
-    MoveCardsOutcome, MoveCardsPlan, execute_move_cards, plan_move_cards, promote_convention,
+    MoveCardsOutcome, MoveCardsPlan, move_cards, plan_move_cards, promote_convention,
 };
 use crate::workspace::{
     CardLinkField, DeadEndCardSpec, InitOptions, Workspace, add_route, create_card_from_title,
@@ -1361,9 +1361,9 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
             json,
         } => {
             let root = resolve_root(cli_root)?;
-            let ws = Workspace::load(&root)?;
-            let plan = plan_move_cards(&ws, &thread, &cards, &to_thread, with_upstream, false)?;
             if dry_run {
+                let ws = Workspace::load(&root)?;
+                let plan = plan_move_cards(&ws, &thread, &cards, &to_thread, with_upstream, false)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {
@@ -1371,7 +1371,7 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
                 }
                 return Ok(());
             }
-            let out = execute_move_cards(&root, plan)?;
+            let out = move_cards(&root, &thread, &cards, &to_thread, with_upstream)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {

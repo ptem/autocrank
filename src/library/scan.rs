@@ -5,8 +5,8 @@ use super::scan_core::{
     parse_scan_flag,
 };
 use super::{
-    MAX_TRANSCRIPT_BYTES, mutate_library_index, resolve_local_pdf_blob, safe_join_strict_child,
-    validate_library_subpath, validate_library_tex_dir,
+    MAX_TRANSCRIPT_BYTES, mutate_library_index, resolve_local_pdf_blob, validate_library_subpath,
+    validate_library_tex_dir,
 };
 use crate::fsutil::{is_valid_slug, slugify};
 use crate::model::LibrarySource;
@@ -415,7 +415,6 @@ pub async fn scan_source_artifacts(
     src: &LibrarySource,
     preloaded_pdf: Option<&[u8]>,
 ) -> Vec<String> {
-    let lib_dir = root.join("library");
     let mut out = ScanCollector::default();
 
     // 1. PDF blob (always scanned whenever present, even if `has_tex` or `--scanned`).
@@ -437,20 +436,19 @@ pub async fn scan_source_artifacts(
         }
     }
 
-    scan_non_pdf_artifacts(&lib_dir, slug, src, &mut out);
+    scan_non_pdf_artifacts(root, slug, src, &mut out);
     out.into_flags()
 }
 
-fn scan_non_pdf_artifacts(
-    lib_dir: &Path,
-    slug: &str,
-    src: &LibrarySource,
-    out: &mut ScanCollector,
-) {
+fn scan_non_pdf_artifacts(root: &Path, slug: &str, src: &LibrarySource, out: &mut ScanCollector) {
     // Unpacked arXiv `.tex` files (lexicographically sorted, strictly confined under library).
     if let Some(ref td_rel) = src.tex_dir
         && let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(td_rel)
-        && let Ok(td_abs) = safe_join_strict_child(&lib_dir.join(tex_root_name), &tex_sub)
+        && let Ok(td_abs) = crate::fsutil::safe_join_strict_child_anchored(
+            root,
+            &format!("library/{tex_root_name}"),
+            &tex_sub,
+        )
         && td_abs.is_dir()
     {
         scan_tex_dir_artifacts(&td_abs, out);
@@ -460,7 +458,8 @@ fn scan_non_pdf_artifacts(
     let default_tc = format!("cache/{slug}.pages.txt");
     let tc_rel = src.text_cache.as_deref().unwrap_or(&default_tc);
     if let Ok(tc_sub) = validate_library_subpath(tc_rel, "cache")
-        && let Ok(tc_abs) = safe_join_strict_child(&lib_dir.join("cache"), &tc_sub)
+        && let Ok(tc_abs) =
+            crate::fsutil::safe_join_strict_child_anchored(root, "library/cache", &tc_sub)
         && let Some(raw) = read_bounded_file(&tc_abs, MAX_TEXT_CACHE_SCAN_BYTES)
     {
         let text = String::from_utf8_lossy(&raw);
@@ -470,7 +469,8 @@ fn scan_non_pdf_artifacts(
     // Tracked Markdown/text transcript (strictly confined under library/transcripts).
     if let Some(ref tr_rel) = src.transcript
         && let Ok(tr_sub) = validate_library_subpath(tr_rel, "transcripts")
-        && let Ok(tr_abs) = safe_join_strict_child(&lib_dir.join("transcripts"), &tr_sub)
+        && let Ok(tr_abs) =
+            crate::fsutil::safe_join_strict_child_anchored(root, "library/transcripts", &tr_sub)
         && let Some(raw) = read_bounded_file(&tr_abs, MAX_TRANSCRIPT_BYTES)
     {
         let text = String::from_utf8_lossy(&raw);
@@ -486,7 +486,6 @@ pub(super) fn scan_source_artifacts_sync_preserving_pdf(
     slug: &str,
     src: &LibrarySource,
 ) -> Vec<String> {
-    let lib_dir = root.join("library");
     let mut out = ScanCollector::default();
 
     if src.pdf_blob.is_some() {
@@ -504,7 +503,7 @@ pub(super) fn scan_source_artifacts_sync_preserving_pdf(
             scan_pdf_raw_bytes(&bytes, &mut out);
         }
     }
-    scan_non_pdf_artifacts(&lib_dir, slug, src, &mut out);
+    scan_non_pdf_artifacts(root, slug, src, &mut out);
     out.into_flags()
 }
 

@@ -1,7 +1,6 @@
 use super::split_excerpt_frontmatter;
-use crate::fsutil::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
+use crate::fsutil::{atomic_write_bytes, is_valid_slug, serialize_toml_frontmatter};
 use anyhow::{Context, Result, bail};
-use std::fs;
 use std::path::Path;
 
 fn normalize_inline_text(raw: &str) -> String {
@@ -34,11 +33,16 @@ pub fn set_excerpt_erratum(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
-    let p = safe_join(
-        &root.join("library").join("excerpts"),
+    let p = crate::fsutil::safe_join_anchored(
+        root,
+        "library/excerpts",
         &format!("{source_id}/{excerpt_slug}.md"),
     )?;
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let bytes =
+        crate::fsutil::read_regular_file_bounded(&p, crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .with_context(|| format!("read {}", p.display()))?;
+    let raw =
+        String::from_utf8(bytes).with_context(|| format!("decode UTF-8 in {}", p.display()))?;
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
 
     match note {

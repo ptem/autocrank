@@ -149,6 +149,13 @@ pub fn extract_card(root: &Path, opts: ExtractCardOptions) -> Result<ExtractCard
         );
     }
 
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+        ],
+    )?;
     let ws = Workspace::load(root)?;
     let td = ws
         .threads

@@ -314,6 +314,87 @@ pub(crate) fn verify_anchored_dir_chain(root: &Path, sub_rel: &str) -> Result<Pa
     Ok(cur)
 }
 
+/// Normalize trailing slashes and verify that an output path (e.g. CLI `--out ./pages/` or
+/// `./link/sub`) has no symlink leaf or intermediate symlink component. For relative paths, walks
+/// every component starting from `cwd` (never flagging OS symlinks above `cwd` such as macOS
+/// `/var -> /private/var`). For absolute paths, normalizes trailing slashes via `Path::components`
+/// and checks the leaf plus any components below `cwd` or `temp_dir()`.
+pub(crate) fn reject_symlink_out_path(path: &Path, label: &str) -> Result<()> {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        bail!("empty {label} path");
+    }
+    if !normalized.is_absolute() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut cur = cwd;
+        for comp in normalized.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Ok(md) = fs::symlink_metadata(&cur)
+                        && md.file_type().is_symlink()
+                    {
+                        bail!("refusing symlinked {label} path: {}", cur.display());
+                    }
+                }
+                Component::ParentDir => {
+                    cur.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        return Ok(());
+    }
+    if let Ok(md) = fs::symlink_metadata(&normalized)
+        && md.file_type().is_symlink()
+    {
+        bail!("refusing symlinked {label} path: {}", normalized.display());
+    }
+    let mut bases = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.push(cwd.clone());
+        if let Ok(c) = cwd.canonicalize()
+            && !bases.contains(&c)
+        {
+            bases.push(c);
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if !bases.contains(&tmp) {
+        bases.push(tmp.clone());
+    }
+    if let Ok(tc) = tmp.canonicalize()
+        && !bases.contains(&tc)
+    {
+        bases.push(tc);
+    }
+    for base in bases {
+        if let Ok(rel) = normalized.strip_prefix(&base) {
+            let mut cur = base;
+            for comp in rel.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => {
+                        cur.push(seg);
+                        if let Ok(md) = fs::symlink_metadata(&cur)
+                            && md.file_type().is_symlink()
+                        {
+                            bail!("refusing symlinked {label} path: {}", cur.display());
+                        }
+                    }
+                    Component::ParentDir => {
+                        cur.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Root-anchored `safe_join`: verifies the directory chain `root -> sub_rel` contains no symlinks
 /// escaping `root`, then joins `rel` strictly confined within `sub_base`.
 pub(crate) fn safe_join_anchored(root: &Path, sub_rel: &str, rel: &str) -> Result<PathBuf> {
@@ -342,13 +423,7 @@ pub(crate) fn safe_join_anchored(root: &Path, sub_rel: &str, rel: &str) -> Resul
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let target_c = cur.canonicalize().map_err(|_| {
-                        anyhow!("dangling symlink is not allowed inside workspace: {rel}")
-                    })?;
-                    if !target_c.starts_with(&sub_base) {
-                        bail!("symlink escapes confined directory `{sub_rel}`: {rel}");
-                    }
-                    cur = target_c;
+                    bail!("refusing symlink inside `{sub_rel}`: {rel}");
                 }
             }
             Err(e)
@@ -386,23 +461,39 @@ pub(crate) fn safe_join_strict_child_anchored(
 }
 
 /// Read a non-symlink regular file up to `max_bytes`, failing closed on symlinks, directories,
-/// or oversized files.
+/// inode swaps between stat and open, or oversized files.
 pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let md = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if md.file_type().is_symlink() || !md.is_file() {
+    let pre_md = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if pre_md.file_type().is_symlink() || !pre_md.is_file() {
         bail!("refusing non-regular or symlinked file {}", path.display());
     }
-    if md.len() > max_bytes {
+    if pre_md.len() > max_bytes {
         bail!(
             "file {} ({} bytes) exceeds {} byte limit",
             path.display(),
-            md.len(),
+            pre_md.len(),
             max_bytes
         );
     }
     let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut buf = Vec::with_capacity(md.len().min(64 * 1024) as usize);
+    let post_md = file
+        .metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    if !post_md.is_file() {
+        bail!("refusing non-regular file after open {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_md.dev() != post_md.dev() || pre_md.ino() != post_md.ino() {
+            bail!(
+                "file {} changed identity between stat and open (possible symlink race)",
+                path.display()
+            );
+        }
+    }
+    let mut buf = Vec::with_capacity(post_md.len().min(64 * 1024) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .with_context(|| format!("read {}", path.display()))?;
@@ -1643,22 +1734,291 @@ impl LockDomain {
 const DOMAIN_LOCK_STALE_SECS: u64 = 30;
 const DOMAIN_RECLAIM_STALE_SECS: u64 = 60;
 const DOMAIN_LOCK_TIMEOUT_SECS: u64 = 15;
+const DOMAIN_LOCK_EMPTY_GRACE_SECS: u64 = 2;
+const MAX_LOCK_FILE_BYTES: u64 = 4096;
 
 thread_local! {
     static HELD_DOMAIN_LOCKS: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_stat_state_and_start_ticks(raw: &str) -> Option<(char, u64)> {
+    let rparen = raw.rfind(')')?;
+    let tail = raw.get(rparen + 1..)?.trim();
+    let mut fields = tail.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 is `state` (index 0 after `)`); field 22 is `starttime` (index 19 after `)`).
+    let start_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, start_ticks))
+}
+
+fn current_process_start_ticks() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|raw| parse_linux_proc_stat_state_and_start_ticks(&raw))
+            .map(|(_, ticks)| ticks)
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn current_pid_namespace() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link("/proc/self/ns/pid")
+            .ok()
+            .map(|p| p.to_string_lossy().replace(':', "_"))
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn generate_lock_token() -> String {
+    let pid = std::process::id();
+    let start_ticks = current_process_start_ticks();
+    let pid_ns = current_pid_namespace();
     let mut buf = [0u8; 8];
-    if getrandom::fill(&mut buf).is_ok() {
-        format!("{}:{}", std::process::id(), hex::encode(buf))
+    let nonce = if getrandom::fill(&mut buf).is_ok() {
+        hex::encode(buf)
     } else {
-        format!(
-            "{}:{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        )
+        format!("{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))
+    };
+    match (start_ticks > 0, pid_ns) {
+        (true, Some(ns)) => format!("{pid}:{nonce}:{start_ticks}:{ns}"),
+        (true, None) => format!("{pid}:{nonce}:{start_ticks}"),
+        _ => format!("{pid}:{nonce}"),
+    }
+}
+
+fn parse_lock_token_meta(raw: &str) -> Option<(u32, u64, Option<&str>)> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split(':');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let _nonce = parts.next()?;
+    let ticks = parts
+        .next()
+        .and_then(|t| t.parse::<u64>().ok())
+        .unwrap_or(0);
+    let pid_ns = parts.next().filter(|s| !s.is_empty());
+    Some((pid, ticks, pid_ns))
+}
+
+/// Check whether `pid` (bound to Linux `start_ticks` and PID namespace) is definitely dead
+/// (`Some(true)`), definitely alive (`Some(false)`), or indeterminate (`None`, falling back to
+/// mtime grace so cross-PID-namespace locks in `bwrap`/containers and non-Linux PID reuse stay safe).
+fn is_lock_pid_dead(
+    pid: u32,
+    recorded_start_ticks: u64,
+    recorded_pid_ns: Option<&str>,
+) -> Option<bool> {
+    if pid == 0 {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cur_ns = current_pid_namespace()?;
+        let rec_ns = recorded_pid_ns?;
+        if rec_ns != cur_ns || recorded_start_ticks == 0 {
+            // Different PID namespace (e.g. `bwrap --unshare-pid` vs host) or legacy token:
+            // PIDs are not comparable across namespaces, so fall back to mtime staleness.
+            return None;
+        }
+        if pid == std::process::id() {
+            let cur_ticks = current_process_start_ticks();
+            if cur_ticks > 0 && recorded_start_ticks != cur_ticks {
+                return Some(true);
+            }
+            return Some(false);
+        }
+        let stat_path = format!("/proc/{pid}/stat");
+        match fs::read_to_string(&stat_path) {
+            Ok(raw) => {
+                let (state, live_ticks) = parse_linux_proc_stat_state_and_start_ticks(&raw)?;
+                if matches!(state, 'Z' | 'X' | 'x') {
+                    return Some(true);
+                }
+                if live_ticks != recorded_start_ticks {
+                    return Some(true);
+                }
+                Some(false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(true),
+            Err(_) => None,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = (recorded_start_ticks, recorded_pid_ns);
+        if pid == std::process::id() {
+            return Some(false);
+        }
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output()
+            .ok()?;
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+            Some(true)
+        } else {
+            // Without start-time verification on non-Linux Unix, fall back to mtime grace so a
+            // reused PID after a crash can never block lock recovery forever.
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (recorded_start_ticks, recorded_pid_ns);
+        None
+    }
+}
+
+fn ensure_private_subdir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                bail!(
+                    "refusing symlink or non-directory lock path {}",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                match fs::DirBuilder::new().mode(0o700).create(path) {
+                    Ok(()) => Ok(()),
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let md = fs::symlink_metadata(path)
+                            .with_context(|| format!("stat {}", path.display()))?;
+                        if md.file_type().is_symlink() || !md.is_dir() {
+                            bail!(
+                                "refusing symlink or non-directory lock path {}",
+                                path.display()
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(ce) => Err(ce).with_context(|| format!("create {}", path.display())),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir(path).with_context(|| format!("create {}", path.display()))
+            }
+        }
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+/// Best-effort pure-std append of `.autocrank/` and `.autocrank-tx-*` to `<common_dir>/info/exclude`
+/// when inside a Git repository, refusing any symlinks along `.git`, `info`, or `exclude`.
+fn ensure_autocrank_git_excludes_best_effort(root_canon: &Path) {
+    let mut cur = root_canon.to_path_buf();
+    let common_dir = loop {
+        let dot_git = cur.join(".git");
+        if let Ok(md) = fs::symlink_metadata(&dot_git) {
+            if md.file_type().is_symlink() {
+                return;
+            }
+            if md.is_dir() {
+                break dot_git;
+            }
+            if md.is_file() {
+                let Ok(bytes) = read_regular_file_bounded(&dot_git, 64 * 1024) else {
+                    return;
+                };
+                let Ok(raw) = String::from_utf8(bytes) else {
+                    return;
+                };
+                let Some(line) = raw
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                let p = PathBuf::from(line);
+                let git_dir = if p.is_absolute() { p } else { cur.join(p) };
+                let cd_file = git_dir.join("commondir");
+                let resolved = if let Ok(cd_bytes) = read_regular_file_bounded(&cd_file, 64 * 1024)
+                    && let Ok(cd_raw) = String::from_utf8(cd_bytes)
+                    && !cd_raw.trim().is_empty()
+                {
+                    let cdp = PathBuf::from(cd_raw.trim());
+                    if cdp.is_absolute() {
+                        cdp
+                    } else {
+                        git_dir.join(cdp)
+                    }
+                } else {
+                    git_dir
+                };
+                break resolved;
+            }
+            return;
+        }
+        if !cur.pop() {
+            return;
+        }
+    };
+    if !fs::symlink_metadata(&common_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return;
+    }
+    let info_dir = common_dir.join("info");
+    match fs::symlink_metadata(&info_dir) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {}
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fs::create_dir(&info_dir).is_err() {
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    let exclude = info_dir.join("exclude");
+    let existing = match fs::symlink_metadata(&exclude) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_file() => {
+            match read_regular_file_bounded(&exclude, 1024 * 1024)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
+                Some(s) => s,
+                None => return,
+            }
+        }
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    let missing: Vec<&str> = [".autocrank/", ".autocrank-tx-*"]
+        .into_iter()
+        .filter(|pat| !existing.lines().any(|l| l.trim() == *pat))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+    {
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            let _ = f.write_all(b"\n");
+        }
+        for pat in missing {
+            let _ = writeln!(f, "{pat}");
+        }
     }
 }
 
@@ -1670,52 +2030,156 @@ fn resolve_domain_lock_dir(root: &Path) -> Result<PathBuf> {
         .canonicalize()
         .with_context(|| format!("canonicalize workspace root {}", root.display()))?;
     let dir = verify_anchored_dir_chain(&root_canon, ".autocrank/locks")?;
-    fs::create_dir_all(&dir).with_context(|| format!("create lock dir {}", dir.display()))?;
+    let created = !dir.exists();
+    ensure_private_subdir(&root_canon.join(".autocrank"))?;
+    ensure_private_subdir(&dir)?;
+    if created {
+        ensure_autocrank_git_excludes_best_effort(&root_canon);
+    }
     Ok(dir)
 }
 
-struct ReclaimLockGuard(PathBuf);
-
-impl Drop for ReclaimLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+fn read_lock_token_bounded(path: &Path) -> Option<String> {
+    let bytes = read_regular_file_bounded(path, MAX_LOCK_FILE_BYTES).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
-fn try_acquire_reclaim_lock(reclaim_path: &Path) -> Option<ReclaimLockGuard> {
-    if let Ok(md) = fs::symlink_metadata(reclaim_path) {
-        let is_stale = md.file_type().is_symlink()
-            || md
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_some_and(|age| age > std::time::Duration::from_secs(DOMAIN_RECLAIM_STALE_SECS));
-        if is_stale {
-            let _ = fs::remove_file(reclaim_path);
-        }
-    }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(reclaim_path)
-        .ok()
-        .map(|_| ReclaimLockGuard(reclaim_path.to_path_buf()))
-}
-
-fn is_domain_lock_stale(lock_path: &Path) -> bool {
-    let Ok(md) = fs::symlink_metadata(lock_path) else {
-        return false;
+fn inspect_lock_file_staleness(lock_path: &Path, fallback_stale_secs: u64) -> Result<bool> {
+    let md = match fs::symlink_metadata(lock_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("stat lock {}", lock_path.display())),
     };
-    md.file_type().is_symlink()
-        || md
+    if md.file_type().is_symlink() {
+        return Ok(true);
+    }
+    if !md.is_file() {
+        bail!(
+            "refusing non-regular lock entry at {} (remove the unexpected directory or special file)",
+            lock_path.display()
+        );
+    }
+    let Some(raw) = read_lock_token_bounded(lock_path) else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let past_grace = md
             .modified()
             .ok()
             .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > std::time::Duration::from_secs(DOMAIN_LOCK_STALE_SECS))
+            .is_some_and(|age| age > std::time::Duration::from_secs(DOMAIN_LOCK_EMPTY_GRACE_SECS));
+        return Ok(past_grace);
+    }
+    if let Some((pid, start_ticks, pid_ns)) = parse_lock_token_meta(trimmed)
+        && let Some(is_dead) = is_lock_pid_dead(pid, start_ticks, pid_ns)
+    {
+        return Ok(is_dead);
+    }
+    let stale_by_mtime = md
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(fallback_stale_secs));
+    Ok(stale_by_mtime)
+}
+
+fn remove_owned_lock_file(path: &Path, token: &str) {
+    if let Some(existing) = read_lock_token_bounded(path)
+        && existing.trim() == token
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+struct ReclaimLockGuard {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for ReclaimLockGuard {
+    fn drop(&mut self) {
+        remove_owned_lock_file(&self.path, &self.token);
+    }
+}
+
+fn try_acquire_reclaim_lock(reclaim_path: &Path) -> Result<Option<ReclaimLockGuard>> {
+    if inspect_lock_file_staleness(reclaim_path, DOMAIN_RECLAIM_STALE_SECS)? {
+        let _ = fs::remove_file(reclaim_path);
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(reclaim_path)
+    {
+        Ok(mut f) => {
+            let token = generate_lock_token();
+            if f.write_all(token.as_bytes())
+                .and_then(|()| f.flush())
+                .is_err()
+            {
+                let _ = fs::remove_file(reclaim_path);
+                return Ok(None);
+            }
+            Ok(Some(ReclaimLockGuard {
+                path: reclaim_path.to_path_buf(),
+                token,
+            }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => {
+            Err(e).with_context(|| format!("acquire reclaim lock {}", reclaim_path.display()))
+        }
+    }
+}
+
+fn acquire_raw_domain_lock_file(lock_dir: &Path, domain: LockDomain) -> Result<(PathBuf, String)> {
+    let lock_path = lock_dir.join(format!("{}.lock", domain.file_stem()));
+    let reclaim_path = lock_dir.join(format!("{}.lock.reclaim", domain.file_stem()));
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(DOMAIN_LOCK_TIMEOUT_SECS);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let token = generate_lock_token();
+                if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+                    let _ = fs::remove_file(&lock_path);
+                    return Err(e)
+                        .with_context(|| format!("write lock token {}", lock_path.display()));
+                }
+                return Ok((lock_path, token));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if inspect_lock_file_staleness(&lock_path, DOMAIN_LOCK_STALE_SECS)?
+                    && let Some(_reclaim) = try_acquire_reclaim_lock(&reclaim_path)?
+                    && inspect_lock_file_staleness(&lock_path, DOMAIN_LOCK_STALE_SECS)?
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for `{}` domain lock at {}",
+                        domain.file_stem(),
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("acquire lock {}", lock_path.display()));
+            }
+        }
+    }
 }
 
 /// Exclusive cross-process, same-thread-reentrant domain lock guard.
-/// Must never be held across `.await` points (use `tokio::task::spawn_blocking` in async code).
+/// Must never be held across `.await` points (use `CrossProcessDomainLocks` /
+/// `acquire_all_domain_locks_async` when locking across async Git subprocess steps).
 pub struct FileLock {
     path: PathBuf,
     token: Option<String>,
@@ -1746,14 +2210,57 @@ impl Drop for FileLock {
             }
             true
         });
-        if release_os_lock
-            && let Some(ref tok) = self.token
-            && let Ok(existing) = fs::read_to_string(&self.path)
-            && existing.trim() == tok
-        {
-            let _ = fs::remove_file(&self.path);
+        if release_os_lock && let Some(ref tok) = self.token {
+            remove_owned_lock_file(&self.path, tok);
         }
     }
+}
+
+/// Send-safe non-thread-local cross-process domain lock bundle suitable for holding across async
+/// Git operations (`sync`, `cook merge`, `land_branch_into_workspace`).
+pub struct CrossProcessDomainLocks {
+    held: Vec<(PathBuf, String)>,
+}
+
+impl Drop for CrossProcessDomainLocks {
+    fn drop(&mut self) {
+        for (path, tok) in self.held.drain(..).rev() {
+            remove_owned_lock_file(&path, &tok);
+        }
+    }
+}
+
+pub const ALL_LOCK_DOMAINS: &[LockDomain] = &[
+    LockDomain::Cards,
+    LockDomain::Evidence,
+    LockDomain::Conventions,
+    LockDomain::Manuscript,
+    LockDomain::LibraryIndex,
+];
+
+/// Acquire all five canonical domain locks across processes on a blocking worker thread so async
+/// Git workflows (`autocrank sync`, `autocrank cook merge`) serialize against concurrent CLI/Web
+/// mutations without touching `thread_local! HELD_DOMAIN_LOCKS`.
+pub async fn acquire_all_domain_locks_async(root: &Path) -> Result<CrossProcessDomainLocks> {
+    let root_buf = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let lock_dir = resolve_domain_lock_dir(&root_buf)?;
+        let mut held = Vec::with_capacity(ALL_LOCK_DOMAINS.len());
+        for &domain in ALL_LOCK_DOMAINS {
+            match acquire_raw_domain_lock_file(&lock_dir, domain) {
+                Ok(pair) => held.push(pair),
+                Err(e) => {
+                    for (p, tok) in held.drain(..).rev() {
+                        remove_owned_lock_file(&p, &tok);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(CrossProcessDomainLocks { held })
+    })
+    .await
+    .map_err(|e| anyhow!("domain lock worker task failed: {e}"))?
 }
 
 /// Acquire an exclusive cross-process domain lock for `root` (reentrant on the same OS thread).
@@ -1777,52 +2284,14 @@ pub fn acquire_domain_lock(root: &Path, domain: LockDomain) -> Result<FileLock> 
         });
     }
 
-    let reclaim_path = lock_dir.join(format!("{}.lock.reclaim", domain.file_stem()));
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(DOMAIN_LOCK_TIMEOUT_SECS);
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let token = generate_lock_token();
-                if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(e)
-                        .with_context(|| format!("write lock token {}", lock_path.display()));
-                }
-                HELD_DOMAIN_LOCKS.with(|map| {
-                    map.borrow_mut().insert(lock_path.clone(), 1);
-                });
-                return Ok(FileLock {
-                    path: lock_path,
-                    token: Some(token),
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_domain_lock_stale(&lock_path)
-                    && let Some(_reclaim) = try_acquire_reclaim_lock(&reclaim_path)
-                    && is_domain_lock_stale(&lock_path)
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
-                }
-                if std::time::Instant::now() >= deadline {
-                    bail!(
-                        "timed out waiting for `{}` domain lock at {}",
-                        domain.file_stem(),
-                        lock_path.display()
-                    );
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("acquire lock {}", lock_path.display()));
-            }
-        }
-    }
+    let (acquired_path, token) = acquire_raw_domain_lock_file(&lock_dir, domain)?;
+    HELD_DOMAIN_LOCKS.with(|map| {
+        map.borrow_mut().insert(acquired_path.clone(), 1);
+    });
+    Ok(FileLock {
+        path: acquired_path,
+        token: Some(token),
+    })
 }
 
 /// Acquire multiple domain locks in strict canonical order (`Cards < Evidence < Conventions <
@@ -1845,12 +2314,96 @@ enum FsUndo {
     RemoveEmptyDir(PathBuf),
 }
 
+fn strip_cur_dirs(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect()
+}
+
+fn verify_path_no_symlinks_under(root_canon: &Path, root_raw: &Path, target: &Path) -> Result<()> {
+    let target_norm = strip_cur_dirs(target);
+    let root_raw_norm = strip_cur_dirs(root_raw);
+    let rel = if let Ok(r) = target_norm.strip_prefix(root_canon) {
+        r.to_path_buf()
+    } else if !root_raw_norm.as_os_str().is_empty()
+        && let Ok(r) = target_norm.strip_prefix(&root_raw_norm)
+    {
+        r.to_path_buf()
+    } else if root_raw_norm.as_os_str().is_empty() && !target_norm.is_absolute() {
+        target_norm.clone()
+    } else if !target_norm.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(r) = strip_cur_dirs(&cwd.join(&target_norm))
+            .strip_prefix(root_canon)
+            .ok()
+            .or_else(|| {
+                cwd.canonicalize()
+                    .ok()
+                    .and_then(|c| {
+                        strip_cur_dirs(&c.join(&target_norm))
+                            .strip_prefix(root_canon)
+                            .ok()
+                            .map(Path::to_path_buf)
+                    })
+                    .as_deref()
+                    .map(|_| Path::new(""))
+            })
+    {
+        if !r.as_os_str().is_empty() || strip_cur_dirs(&cwd.join(&target_norm)) == root_canon {
+            r.to_path_buf()
+        } else {
+            let cwd_c = cwd.canonicalize().unwrap_or(cwd);
+            strip_cur_dirs(&cwd_c.join(&target_norm))
+                .strip_prefix(root_canon)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    anyhow!(
+                        "refusing transaction operation outside workspace root {}: {}",
+                        root_canon.display(),
+                        target.display()
+                    )
+                })?
+        }
+    } else {
+        bail!(
+            "refusing transaction operation outside workspace root {}: {}",
+            root_canon.display(),
+            target.display()
+        );
+    };
+    let mut cur = root_canon.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            bail!(
+                "refusing non-normal path component in transaction path {}",
+                target.display()
+            );
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    bail!(
+                        "refusing symlinked path during FsTransaction: {}",
+                        cur.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
 /// Composable same-filesystem rollback transaction for multi-file refactors (`card move`,
 /// `thread extract`, `thread merge`, `source rename`, `crystallize apply`).
 /// Any error or early return before `commit()` automatically rolls back all recorded mutations
-/// in reverse LIFO order via `Drop`.
+/// in reverse LIFO order via `Drop`. If any rollback step fails, staging files are preserved on
+/// disk and a recovery warning is emitted to stderr.
 pub struct FsTransaction {
     root: PathBuf,
+    root_raw: PathBuf,
     staging_dir: Option<PathBuf>,
     stage_seq: usize,
     undos: Vec<FsUndo>,
@@ -1863,6 +2416,7 @@ impl FsTransaction {
         let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         Self {
             root: root_c,
+            root_raw: root.to_path_buf(),
             staging_dir: None,
             stage_seq: 0,
             undos: Vec::new(),
@@ -1891,22 +2445,37 @@ impl FsTransaction {
     }
 
     pub fn create_dir_all(&mut self, dir: &Path) -> Result<()> {
-        if dir.is_dir() {
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, dir)?;
+        if let Ok(md) = fs::symlink_metadata(dir) {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                bail!("refusing symlink or non-directory path {}", dir.display());
+            }
             return Ok(());
         }
         let mut missing = Vec::new();
         let mut cur = dir.to_path_buf();
-        while !cur.exists() {
+        while fs::symlink_metadata(&cur).is_err() {
             missing.push(cur.clone());
             let Some(parent) = cur.parent() else {
                 break;
             };
             cur = parent.to_path_buf();
         }
+        if let Ok(md) = fs::symlink_metadata(&cur)
+            && (md.file_type().is_symlink() || !md.is_dir())
+        {
+            bail!(
+                "refusing symlink or non-directory ancestor {}",
+                cur.display()
+            );
+        }
         for d in missing.into_iter().rev() {
             match fs::create_dir(&d) {
                 Ok(()) => self.undos.push(FsUndo::RemoveEmptyDir(d)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&d)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) => {}
                 Err(e) => {
                     return Err(e).with_context(|| format!("create directory {}", d.display()));
                 }
@@ -1916,6 +2485,7 @@ impl FsTransaction {
     }
 
     pub fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, path)?;
         if let Some(parent) = path.parent() {
             self.create_dir_all(parent)?;
         }
@@ -1925,6 +2495,7 @@ impl FsTransaction {
     }
 
     pub fn overwrite(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, path)?;
         match fs::symlink_metadata(path) {
             Ok(md) => {
                 if md.file_type().is_symlink() || !md.is_file() {
@@ -1933,7 +2504,8 @@ impl FsTransaction {
                         path.display()
                     );
                 }
-                let old = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                let old = read_regular_file_bounded(path, MAX_WORKSPACE_TEXT_FILE_BYTES)
+                    .with_context(|| format!("read {}", path.display()))?;
                 atomic_write_bytes(path, bytes)?;
                 self.undos.push(FsUndo::RestoreFile {
                     path: path.to_path_buf(),
@@ -1947,6 +2519,8 @@ impl FsTransaction {
     }
 
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, from)?;
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, to)?;
         if fs::symlink_metadata(to).is_ok() {
             bail!(
                 "refusing transaction rename: destination {} already exists",
@@ -1966,6 +2540,7 @@ impl FsTransaction {
     }
 
     pub fn remove_file(&mut self, path: &Path) -> Result<()> {
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, path)?;
         let stage = self.ensure_staging_dir()?;
         let slot = stage.join(format!("f-{}", self.stage_seq));
         self.stage_seq += 1;
@@ -1978,6 +2553,7 @@ impl FsTransaction {
     }
 
     pub fn remove_dir_staged(&mut self, dir: &Path) -> Result<()> {
+        verify_path_no_symlinks_under(&self.root, &self.root_raw, dir)?;
         let stage = self.ensure_staging_dir()?;
         let slot = stage.join(format!("d-{}", self.stage_seq));
         self.stage_seq += 1;
@@ -2010,24 +2586,70 @@ impl Drop for FsTransaction {
         if self.committed {
             return;
         }
+        let mut rollback_errors: Vec<String> = Vec::new();
         for undo in self.undos.drain(..).rev() {
             match undo {
                 FsUndo::RemoveFile(p) => {
-                    let _ = fs::remove_file(&p);
+                    if let Err(e) = verify_path_no_symlinks_under(&self.root, &self.root_raw, &p) {
+                        rollback_errors.push(format!("remove {}: {e}", p.display()));
+                    } else if let Err(e) = fs::remove_file(&p)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        rollback_errors.push(format!("remove {}: {e}", p.display()));
+                    }
                 }
                 FsUndo::RestoreFile { path, bytes } => {
-                    let _ = atomic_write_bytes(&path, &bytes);
+                    if let Err(e) = verify_path_no_symlinks_under(&self.root, &self.root_raw, &path)
+                        .and_then(|()| atomic_write_bytes(&path, &bytes))
+                    {
+                        rollback_errors.push(format!("restore {}: {e}", path.display()));
+                    }
                 }
                 FsUndo::RenameBack { from, to } => {
-                    let _ = fs::rename(&from, &to);
+                    if let Err(e) = verify_path_no_symlinks_under(&self.root, &self.root_raw, &to)
+                        .and_then(|()| fs::rename(&from, &to).map_err(anyhow::Error::from))
+                    {
+                        rollback_errors.push(format!(
+                            "restore {} -> {}: {e}",
+                            from.display(),
+                            to.display()
+                        ));
+                    }
                 }
                 FsUndo::RemoveEmptyDir(d) => {
-                    let _ = fs::remove_dir(&d);
+                    if let Err(e) = fs::remove_dir(&d)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        rollback_errors.push(format!("remove dir {}: {e}", d.display()));
+                    }
                 }
             }
         }
         if let Some(ref stage) = self.staging_dir {
-            let _ = fs::remove_dir_all(stage);
+            if rollback_errors.is_empty() {
+                // Non-recursive removal: never destroy staged backups if anything remained behind.
+                if let Err(e) = fs::remove_dir(stage)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "[autocrank] WARNING: FsTransaction staging dir {} was not empty after rollback ({e}); preserved for manual recovery",
+                        stage.display()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "[autocrank] WARNING: FsTransaction rollback failed ({} error(s)); preserving staging backup at {}:\n  - {}",
+                    rollback_errors.len(),
+                    stage.display(),
+                    rollback_errors.join("\n  - ")
+                );
+            }
+        } else if !rollback_errors.is_empty() {
+            eprintln!(
+                "[autocrank] WARNING: FsTransaction rollback encountered {} error(s):\n  - {}",
+                rollback_errors.len(),
+                rollback_errors.join("\n  - ")
+            );
         }
     }
 }
@@ -2414,5 +3036,180 @@ mod tests {
                 .starts_with(".autocrank-tx-")
         });
         assert!(!stray_tx, "committed transaction must remove staging dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn domain_lock_reclaims_dead_pid_rejects_dir_and_preserves_failed_tx_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        let lock_dir = root.join(".autocrank/locks");
+        fs::create_dir_all(&lock_dir).unwrap();
+
+        // 1. V1 M1 / V2 #33: Dead PID lock in the SAME PID namespace is reclaimed immediately (<1s).
+        let lock_path = lock_dir.join("cards.lock");
+        let dead_tok = match current_pid_namespace() {
+            Some(ns) => format!("99999999:deadbeef:12345:{ns}\n"),
+            None => "99999999:deadbeef:12345\n".to_string(),
+        };
+        fs::write(&lock_path, dead_tok).unwrap();
+        let t0 = std::time::Instant::now();
+        let guard = acquire_domain_lock(root, LockDomain::Cards).unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "dead PID lock must be reclaimed immediately, took {:?}",
+            t0.elapsed()
+        );
+        drop(guard);
+
+        // 1b. Cross-PID-namespace fresh lock must NOT be reclaimed as dead.
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&lock_path, "99999999:deadbeef:12345:pid_[9999999999]\n").unwrap();
+            assert!(
+                !inspect_lock_file_staleness(&lock_path, 30).unwrap(),
+                "fresh lock from another PID namespace must fall back to mtime grace, not reclaim"
+            );
+            fs::remove_file(&lock_path).unwrap();
+        }
+
+        // 2. V8 B8: Directory at lock path fails closed immediately instead of timing out.
+        let ev_lock_dir = lock_dir.join("evidence.lock");
+        fs::create_dir_all(&ev_lock_dir).unwrap();
+        let t1 = std::time::Instant::now();
+        let dir_err = acquire_domain_lock(root, LockDomain::Evidence)
+            .err()
+            .expect("directory at lock path must fail closed");
+        assert!(
+            dir_err.to_string().contains("non-regular lock entry")
+                && t1.elapsed() < std::time::Duration::from_secs(2),
+            "unexpected error/elapsed: {dir_err} ({:?})",
+            t1.elapsed()
+        );
+        fs::remove_dir(&ev_lock_dir).unwrap();
+
+        // 3. V1 L1: Creating `.autocrank/locks` appends `.autocrank/` and `.autocrank-tx-*` to `.git/info/exclude`.
+        let git_ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(git_ws.path().join(".git/info")).unwrap();
+        let _g = acquire_domain_lock(git_ws.path(), LockDomain::Cards).unwrap();
+        let exclude = fs::read_to_string(git_ws.path().join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.contains(".autocrank/"),
+            "missing .autocrank/ in {exclude}"
+        );
+        assert!(
+            exclude.contains(".autocrank-tx-*"),
+            "missing .autocrank-tx-* in {exclude}"
+        );
+
+        // 4. V1 H3: Failed rollback in FsTransaction::drop preserves staging dir instead of destroying staged cards.
+        let tx_ws = tempfile::tempdir().unwrap();
+        let tx_root = tx_ws.path();
+        let ro_dir = tx_root.join("cards");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let card = ro_dir.join("c00.md");
+        fs::write(&card, b"precious card body").unwrap();
+        {
+            let mut tx = FsTransaction::new(tx_root);
+            tx.remove_file(&card).unwrap();
+            // Make parent dir read-only so Drop's rename-back fails!
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // Restore permissions so tempdir cleanup works.
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let stage_dirs: Vec<PathBuf> = fs::read_dir(tx_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with(".autocrank-tx-"))
+            })
+            .collect();
+        assert_eq!(
+            stage_dirs.len(),
+            1,
+            "failed rollback must preserve staging dir instead of destroying staged file"
+        );
+        assert_eq!(
+            fs::read(stage_dirs[0].join("f-0")).unwrap(),
+            b"precious card body"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_out_path_catches_trailing_slash_and_intermediate_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_out");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("pages");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let with_slash = PathBuf::from(format!("{}/", link.display()));
+        assert!(
+            reject_symlink_out_path(&with_slash, "out").is_err(),
+            "trailing-slash symlink `--out ./pages/` must be rejected"
+        );
+        let nested = link.join("sub");
+        assert!(
+            reject_symlink_out_path(&nested, "out").is_err(),
+            "intermediate symlink `--out ./pages/sub` must be rejected"
+        );
+        // Absolute path traversing `..` into a symlink must also be rejected.
+        let a_dir = dir.path().join("a");
+        fs::create_dir_all(&a_dir).unwrap();
+        let via_parent = a_dir.join("../pages/sub");
+        assert!(
+            reject_symlink_out_path(&via_parent, "out").is_err(),
+            "absolute path with `..` entering symlink `{}` must be rejected",
+            via_parent.display()
+        );
+        assert!(reject_symlink_out_path(&target.join("nested"), "out").is_ok());
+
+        // Intra-subtree symlink inside `library/excerpts` must be rejected without dereferencing.
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join("library/excerpts/s1")).unwrap();
+        fs::create_dir_all(ws.path().join("library/excerpts/s2")).unwrap();
+        fs::write(ws.path().join("library/excerpts/s2/thm1.md"), "real").unwrap();
+        std::os::unix::fs::symlink(
+            "../s2/thm1.md",
+            ws.path().join("library/excerpts/s1/link.md"),
+        )
+        .unwrap();
+        assert!(
+            safe_join_anchored(ws.path(), "library/excerpts", "s1/link.md").is_err(),
+            "intra-subtree symlink must be rejected by safe_join_anchored"
+        );
+
+        // FsTransaction constructed from a symlinked root must still reject symlinked intermediates
+        // and paths outside the workspace root.
+        let tx_outer = tempfile::tempdir().unwrap();
+        let real_ws = tx_outer.path().join("real_ws");
+        let outside = tx_outer.path().join("outside");
+        fs::create_dir_all(real_ws.join("threads")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("conventions.toml"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, real_ws.join("threads/t1")).unwrap();
+        let sym_ws = tx_outer.path().join("sym_ws");
+        std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+        let mut tx = FsTransaction::new(&sym_ws);
+        assert!(
+            tx.overwrite(&sym_ws.join("threads/t1/conventions.toml"), b"pwned")
+                .is_err(),
+            "FsTransaction via symlinked root must catch intermediate symlink"
+        );
+        assert!(
+            tx.overwrite(&outside.join("conventions.toml"), b"pwned")
+                .is_err(),
+            "FsTransaction must fail closed on paths outside workspace root"
+        );
+        assert_eq!(
+            fs::read(outside.join("conventions.toml")).unwrap(),
+            b"secret"
+        );
     }
 }

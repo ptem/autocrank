@@ -34,8 +34,8 @@ use tex::*;
 pub(crate) use crate::fsutil::safe_join_strict_child;
 use crate::fsutil::{
     FenceState, atomic_write_bytes, canonicalize_text, is_h2_heading, is_valid_slug,
-    match_h2_keyword, resolve_git_user_name, safe_join, serialize_toml_frontmatter, sha256_bytes,
-    slugify, split_toml_frontmatter_raw, unique_slug_in, write_new_file_exclusive,
+    match_h2_keyword, resolve_git_user_name, serialize_toml_frontmatter, sha256_bytes, slugify,
+    split_toml_frontmatter_raw, unique_slug_in, write_new_file_exclusive,
 };
 pub use crate::identifiers::parse_source_ref;
 use crate::model::*;
@@ -581,9 +581,18 @@ fn load_source_excerpts_dir(
             ));
             continue;
         }
-        match fs::read_to_string(&p)
-            .map_err(anyhow::Error::from)
-            .and_then(|raw| parse_excerpt_doc(&raw))
+        let Ok(f_meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if f_meta.file_type().is_symlink() || !f_meta.is_file() {
+            continue;
+        }
+        match crate::fsutil::read_regular_file_bounded(
+            &p,
+            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+        )
+        .and_then(|bytes| String::from_utf8(bytes).map_err(anyhow::Error::from))
+        .and_then(|raw| parse_excerpt_doc(&raw))
         {
             Ok(doc) => {
                 map.insert(slug, doc);
@@ -644,7 +653,7 @@ fn load_source_excerpt_receipts_dir(
             continue;
         };
         if f_meta.file_type().is_symlink()
-            || f_meta.file_type().is_dir()
+            || !f_meta.is_file()
             || p.extension().and_then(|e| e.to_str()) != Some("json")
         {
             continue;
@@ -657,9 +666,12 @@ fn load_source_excerpt_receipts_dir(
         if !is_valid_slug(&slug) {
             continue;
         }
-        match fs::read_to_string(&p)
-            .map_err(anyhow::Error::from)
-            .and_then(|raw| Ok(serde_json::from_str::<ExcerptVerifyReceipt>(&raw)?))
+        match crate::fsutil::read_regular_file_bounded(
+            &p,
+            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+        )
+        .and_then(|bytes| String::from_utf8(bytes).map_err(anyhow::Error::from))
+        .and_then(|raw| Ok(serde_json::from_str::<ExcerptVerifyReceipt>(&raw)?))
         {
             Ok(rec) => {
                 map.insert(slug, rec);
@@ -676,8 +688,16 @@ fn load_source_excerpt_receipts_dir(
 }
 
 fn load_library_excerpt_receipts(root: &Path, data: &mut LibraryData) {
-    let ev_ex_root = root.join(".evidence").join("_excerpts");
-    if !fs::symlink_metadata(&ev_ex_root).is_ok_and(|m| m.file_type().is_dir()) {
+    let ev_ex_root = match crate::fsutil::verify_anchored_dir_chain(root, ".evidence/_excerpts") {
+        Ok(p) => p,
+        Err(e) => {
+            data.parse_errors.push(format!(".evidence/_excerpts: {e}"));
+            return;
+        }
+    };
+    if !fs::symlink_metadata(&ev_ex_root)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    {
         return;
     }
     let Ok(src_dirs) = fs::read_dir(&ev_ex_root) else {
@@ -747,7 +767,10 @@ pub fn write_excerpt_verify_receipt_with_hash(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
-    let dir = root.join(".evidence").join("_excerpts").join(source_id);
+    let dir = crate::fsutil::verify_anchored_dir_chain(
+        root,
+        &format!(".evidence/_excerpts/{source_id}"),
+    )?;
     fs::create_dir_all(&dir)?;
     let attr = if method == ExcerptVerifyMethod::HumanVerified {
         signed_by.filter(|s| !s.trim().is_empty())
@@ -764,6 +787,12 @@ pub fn write_excerpt_verify_receipt_with_hash(
         extra: BTreeMap::new(),
     };
     let path = dir.join(format!("{excerpt_slug}.json"));
+    if fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_symlink() || !md.is_file()) {
+        bail!(
+            "refusing symlink or non-regular excerpt receipt {}",
+            path.display()
+        );
+    }
     let data = serde_json::to_string_pretty(&rec)? + "\n";
     atomic_write_bytes(&path, data.as_bytes())?;
     Ok(rec)
@@ -777,12 +806,16 @@ pub fn load_single_excerpt_receipt(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         return None;
     }
-    let path = root
-        .join(".evidence")
-        .join("_excerpts")
-        .join(source_id)
-        .join(format!("{excerpt_slug}.json"));
-    let raw = fs::read_to_string(path).ok()?;
+    let dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!(".evidence/_excerpts/{source_id}"))
+            .ok()?;
+    let path = dir.join(format!("{excerpt_slug}.json"));
+    let bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
     let rec = serde_json::from_str::<ExcerptVerifyReceipt>(&raw).ok()?;
     if rec.source_id == source_id && rec.excerpt_slug == excerpt_slug {
         Some(rec)
@@ -795,12 +828,15 @@ pub fn remove_excerpt_verify_receipt(root: &Path, source_id: &str, excerpt_slug:
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         return;
     }
-    let path = root
-        .join(".evidence")
-        .join("_excerpts")
-        .join(source_id)
-        .join(format!("{excerpt_slug}.json"));
-    let _ = fs::remove_file(path);
+    let Ok(dir) =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!(".evidence/_excerpts/{source_id}"))
+    else {
+        return;
+    };
+    let path = dir.join(format!("{excerpt_slug}.json"));
+    if fs::symlink_metadata(&path).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file()) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Backfill `.evidence/_excerpts/<source>/<slug>.json` receipts for any pre-existing
@@ -1594,8 +1630,11 @@ pub fn excerpt_matches_source_tex(root: &Path, source_id: &str, body: &str) -> b
     let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(tex_rel) else {
         return false;
     };
-    let Ok(tex_dir) = safe_join_strict_child(&root.join("library").join(tex_root_name), &tex_sub)
-    else {
+    let Ok(tex_dir) = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        &format!("library/{tex_root_name}"),
+        &tex_sub,
+    ) else {
         return false;
     };
     if !tex_dir.is_dir() {
@@ -1715,7 +1754,8 @@ pub fn create_excerpt_with_meta(
     let Some(src_entry) = lib.index.sources.get(source_id) else {
         bail!("unknown library source `{source_id}` (add it first via `autocrank source add`)");
     };
-    let dir = root.join("library").join("excerpts").join(source_id);
+    let dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("library/excerpts/{source_id}"))?;
     fs::create_dir_all(&dir)?;
 
     let (text, auto_verified) = match body.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1938,11 +1978,16 @@ pub fn set_excerpt_suspect_with_reason(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
-    let p = safe_join(
-        &root.join("library").join("excerpts"),
+    let p = crate::fsutil::safe_join_anchored(
+        root,
+        "library/excerpts",
         &format!("{source_id}/{excerpt_slug}.md"),
     )?;
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let raw_bytes =
+        crate::fsutil::read_regular_file_bounded(&p, crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .with_context(|| format!("read {}", p.display()))?;
+    let raw =
+        String::from_utf8(raw_bytes).with_context(|| format!("decode UTF-8 in {}", p.display()))?;
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
     let (old_verbatim, _) = split_excerpt_body(&body);
     let old_hash = excerpt_body_hash(&old_verbatim);
@@ -2056,17 +2101,31 @@ pub(super) fn verify_excerpt_sha_on_disk(
             "Invalid source or excerpt slug".into(),
         ));
     }
-    let path = safe_join(
-        &root.join("library").join("excerpts"),
+    let path = crate::fsutil::safe_join_anchored(
+        root,
+        "library/excerpts",
         &format!("{source_id}/{excerpt_slug}.md"),
     )
     .map_err(|e| SaveExcerptError::BadInput(e.to_string()))?;
-    if !path.is_file() {
-        return Err(SaveExcerptError::NotFound(format!(
-            "Excerpt `{source_id}#{excerpt_slug}` not found (it may have been deleted or renamed)."
-        )));
+    match fs::symlink_metadata(&path) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_file() => {}
+        Ok(_) => {
+            return Err(SaveExcerptError::BadInput(format!(
+                "Refusing symlink or non-regular excerpt `{source_id}#{excerpt_slug}`."
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SaveExcerptError::NotFound(format!(
+                "Excerpt `{source_id}#{excerpt_slug}` not found (it may have been deleted or renamed)."
+            )));
+        }
+        Err(e) => return Err(SaveExcerptError::Internal(e.into())),
     }
-    let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
+    let existing_bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .map_err(SaveExcerptError::Internal)?;
     if sha256_bytes(&existing_bytes) != expected_sha256 {
         return Err(SaveExcerptError::Conflict(conflict_msg.to_string()));
     }
@@ -2242,11 +2301,16 @@ pub fn set_excerpt_status(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
-    let p = safe_join(
-        &root.join("library").join("excerpts"),
+    let p = crate::fsutil::safe_join_anchored(
+        root,
+        "library/excerpts",
         &format!("{source_id}/{excerpt_slug}.md"),
     )?;
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let raw_bytes =
+        crate::fsutil::read_regular_file_bounded(&p, crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .with_context(|| format!("read {}", p.display()))?;
+    let raw =
+        String::from_utf8(raw_bytes).with_context(|| format!("decode UTF-8 in {}", p.display()))?;
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
     if status == ExcerptStatus::Verified && fm.suspect {
         bail!(

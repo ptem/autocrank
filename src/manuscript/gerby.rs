@@ -74,11 +74,28 @@ struct GerbyTagLedger {
 impl GerbyTagLedger {
     fn load(path: &Path) -> Result<Self> {
         let mut ledger = Self::default();
-        if !path.is_file() {
-            return Ok(ledger);
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    bail!(
+                        "refusing symlink or non-regular Gerby tags file {}",
+                        path.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ledger),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed stating Gerby tags at {}", path.display()));
+            }
         }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed reading existing Gerby tags at {}", path.display()))?;
+        let bytes = crate::fsutil::read_regular_file_bounded(
+            path,
+            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+        )
+        .with_context(|| format!("failed reading existing Gerby tags at {}", path.display()))?;
+        let raw = String::from_utf8(bytes)
+            .with_context(|| format!("Gerby tags file {} is not valid UTF-8", path.display()))?;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -328,15 +345,7 @@ struct GerbyBundle<'a> {
 }
 
 fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
-    if let Ok(md) = fs::symlink_metadata(path)
-        && md.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to write Gerby export through symlinked {label}: {}",
-            path.display()
-        );
-    }
-    Ok(())
+    crate::fsutil::reject_symlink_out_path(path, label)
 }
 
 fn write_gerby_bundle(
@@ -582,12 +591,15 @@ pub fn export_manuscript_to_gerby_with_backing(
         .filter(|(_, _, mode, _)| *mode != CardRenderMode::Proof)
         .map(|(card_ref, _, _, _)| card_ref)
         .collect();
+    reject_symlink_path(out_dir, "Gerby output directory")?;
+    let tags_dir_pre = out_dir.join("tags");
+    reject_symlink_path(&tags_dir_pre, "Gerby tags directory")?;
     let mut exp = GerbyManuscriptExporter {
         ws,
         ws_eval,
         link_ctx: RenderLinkContext::build(ws, &insp.manifest),
         verified_only,
-        ledger: GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?,
+        ledger: GerbyTagLedger::load(&tags_dir_pre.join("tags"))?,
         used_in_run: BTreeSet::new(),
         source_ids: BTreeSet::new(),
         spool_mounts: BTreeSet::new(),
@@ -711,7 +723,10 @@ pub fn export_workspace_to_gerby(
     out_dir: &Path,
     verified_only: bool,
 ) -> Result<GerbyExportStats> {
-    let mut ledger = GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?;
+    reject_symlink_path(out_dir, "Gerby output directory")?;
+    let tags_dir_pre = out_dir.join("tags");
+    reject_symlink_path(&tags_dir_pre, "Gerby tags directory")?;
+    let mut ledger = GerbyTagLedger::load(&tags_dir_pre.join("tags"))?;
     let mut used_in_run: BTreeSet<String> = BTreeSet::new();
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
     let mut spool_mounts: BTreeSet<String> = BTreeSet::new();

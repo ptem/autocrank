@@ -577,10 +577,16 @@ pub(crate) fn resolve_manuscript_receipt_source_path(
         if ns == WORKSPACE_MANUSCRIPT_NAMESPACE {
             return safe_join(root, rel_ms).ok();
         }
-        return safe_join(&root.join("threads").join(ns), rel_ms).ok();
+        if !crate::fsutil::is_valid_slug(ns) {
+            return None;
+        }
+        return crate::fsutil::safe_join_anchored(root, &format!("threads/{ns}"), rel_ms).ok();
     }
     let ts = receipt_rel.strip_prefix(".evidence/")?.split('/').next()?;
-    safe_join(&root.join("threads").join(ts), rel_ms).ok()
+    if !crate::fsutil::is_valid_slug(ts) {
+        return None;
+    }
+    crate::fsutil::safe_join_anchored(root, &format!("threads/{ts}"), rel_ms).ok()
 }
 
 pub fn load_paper_manifest(root: &Path, slug: &str) -> Result<PaperManifest> {
@@ -605,13 +611,24 @@ pub fn save_paper_manifest(root: &Path, slug: &str, manifest: &PaperManifest) ->
     Ok(path)
 }
 
-/// Read a UTF-8 file if present, returning an empty string only when missing (`NotFound`),
-/// while propagating any real I/O or UTF-8 decode error.
+/// Read a regular non-symlink UTF-8 file if present, returning an empty string only when missing
+/// (`NotFound`), while failing closed on symlinks, oversized files, or UTF-8/I/O errors.
 pub fn read_optional_file(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                bail!("refusing symlink or non-regular file `{}`", path.display());
+            }
+            let bytes = crate::fsutil::read_regular_file_bounded(
+                path,
+                crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+            )
+            .with_context(|| format!("failed to read `{}`", path.display()))?;
+            String::from_utf8(bytes)
+                .with_context(|| format!("failed to decode UTF-8 in `{}`", path.display()))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e).with_context(|| format!("failed to read `{}`", path.display())),
+        Err(e) => Err(e).with_context(|| format!("failed to stat `{}`", path.display())),
     }
 }
 

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::fsutil::{
     LockDomain, acquire_domain_lock, atomic_write_bytes, is_valid_slug, resolve_git_user_name,
-    safe_join, serialize_toml_frontmatter, sha256_bytes,
+    serialize_toml_frontmatter, sha256_bytes,
 };
 use crate::model::*;
 use anyhow::{Context, Result, bail};
@@ -47,6 +47,13 @@ pub fn verify_all_source_excerpts_with_options(
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::LibraryIndex,
+        ],
+    )?;
     let lib = load_library(root);
     if !lib.index.sources.contains_key(source_id) {
         bail!("unknown library source `{source_id}`");
@@ -62,11 +69,18 @@ pub fn verify_all_source_excerpts_with_options(
             {
                 continue;
             }
-            let p = safe_join(
-                &root.join("library").join("excerpts"),
+            let p = crate::fsutil::safe_join_anchored(
+                root,
+                "library/excerpts",
                 &format!("{source_id}/{ex_slug}.md"),
             )?;
-            let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+            let raw_bytes = crate::fsutil::read_regular_file_bounded(
+                &p,
+                crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+            )
+            .with_context(|| format!("read {}", p.display()))?;
+            let raw = String::from_utf8(raw_bytes)
+                .with_context(|| format!("decode UTF-8 in {}", p.display()))?;
             let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
             if fm.suspect || (!include_flagged && fm.has_erratum()) {
                 continue;
@@ -153,14 +167,20 @@ pub fn commit_verified_excerpts(
             "No staged excerpts to commit.".into(),
         ));
     }
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::LibraryIndex,
+        ],
+    )
+    .map_err(BatchVerifyError::Internal)?;
     let lib = super::load_library(root);
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut drifted: Vec<String> = Vec::new();
     let mut suspect_blocked: Vec<String> = Vec::new();
     let mut missing_pdf_blocked: Vec<String> = Vec::new();
     let mut prepared: Vec<PreparedBatchItem> = Vec::with_capacity(items.len());
-    let ex_root = root.join("library").join("excerpts");
-
     for item in items {
         if !is_valid_slug(&item.source) || !is_valid_slug(&item.excerpt) {
             return Err(BatchVerifyError::BadInput(format!(
@@ -175,15 +195,33 @@ pub fn commit_verified_excerpts(
                 item.source, item.excerpt
             )));
         }
-        let path = safe_join(&ex_root, &format!("{}/{}.md", item.source, item.excerpt))
-            .map_err(|e| BatchVerifyError::BadInput(e.to_string()))?;
-        if !path.is_file() {
-            return Err(BatchVerifyError::NotFound(format!(
-                "Excerpt `{}#{}` not found on disk",
-                item.source, item.excerpt
-            )));
+        let path = crate::fsutil::safe_join_anchored(
+            root,
+            "library/excerpts",
+            &format!("{}/{}.md", item.source, item.excerpt),
+        )
+        .map_err(|e| BatchVerifyError::BadInput(e.to_string()))?;
+        match fs::symlink_metadata(&path) {
+            Ok(md) if !md.file_type().is_symlink() && md.is_file() => {}
+            Ok(_) => {
+                return Err(BatchVerifyError::BadInput(format!(
+                    "Refusing symlink or non-regular excerpt `{}#{}`",
+                    item.source, item.excerpt
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BatchVerifyError::NotFound(format!(
+                    "Excerpt `{}#{}` not found on disk",
+                    item.source, item.excerpt
+                )));
+            }
+            Err(e) => return Err(BatchVerifyError::Internal(e.into())),
         }
-        let bytes = fs::read(&path).map_err(|e| BatchVerifyError::Internal(e.into()))?;
+        let bytes = crate::fsutil::read_regular_file_bounded(
+            &path,
+            crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+        )
+        .map_err(BatchVerifyError::Internal)?;
         let raw_sha = sha256_bytes(&bytes);
         let raw = String::from_utf8(bytes)
             .map_err(|e| BatchVerifyError::Internal(anyhow::anyhow!("invalid UTF-8: {e}")))?;

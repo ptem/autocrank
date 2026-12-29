@@ -190,15 +190,15 @@ pub struct AttachedCheckReceipt {
 
 pub(super) fn ensure_lab_dir_untracked(ws_root: &Path) -> Result<PathBuf> {
     let rel = ".autocrank/lab";
+    let dir = crate::fsutil::verify_anchored_dir_chain(ws_root, rel)?;
     let tracked = crate::git::git_readonly_cmd(ws_root)
-        .args(["ls-files", "--error-unmatch", rel])
+        .args(["ls-files", "--error-unmatch", ".autocrank", rel])
         .output()
         .is_ok_and(|o| o.status.success());
     if tracked {
         bail!("refusing to write runtime state: `{rel}` is tracked by git; untrack it first");
     }
     ensure_git_info_exclude_entry(ws_root, ".autocrank/");
-    let dir = ws_root.join(rel);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -214,15 +214,23 @@ pub fn staged_plan_path(ws_root: &Path, thread: &str, trail_file: &str) -> Resul
             .and_then(|s| s.to_str())
             .unwrap_or(&safe_trail),
     );
-    Ok(ws_root
-        .join(".autocrank/lab/crystallize")
-        .join(format!("{thread}--{stem}.json")))
+    let cryst_dir =
+        crate::fsutil::verify_anchored_dir_chain(ws_root, ".autocrank/lab/crystallize")?;
+    Ok(cryst_dir.join(format!("{thread}--{stem}.json")))
 }
 
 pub fn save_staged_plan(ws_root: &Path, plan: &CrystallizePlan) -> Result<PathBuf> {
-    let lab_dir = ensure_lab_dir_untracked(ws_root)?;
-    fs::create_dir_all(lab_dir.join("crystallize"))?;
+    let _lab_dir = ensure_lab_dir_untracked(ws_root)?;
+    let cryst_dir =
+        crate::fsutil::verify_anchored_dir_chain(ws_root, ".autocrank/lab/crystallize")?;
+    fs::create_dir_all(&cryst_dir)?;
     let path = staged_plan_path(ws_root, &plan.thread, &plan.trail_file)?;
+    if fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_symlink() || !md.is_file()) {
+        bail!(
+            "refusing symlink or non-regular staged plan {}",
+            path.display()
+        );
+    }
     let json = serde_json::to_vec_pretty(plan)?;
     atomic_write_bytes(&path, &json)?;
     Ok(path)
@@ -234,11 +242,16 @@ pub fn load_staged_plan(
     trail_file: &str,
 ) -> Result<Option<CrystallizePlan>> {
     let path = staged_plan_path(ws_root, thread, trail_file)?;
-    if !path.is_file() {
+    if fs::symlink_metadata(&path).is_err() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read staged plan {}", path.display()))?;
+    let bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .with_context(|| format!("read staged crystallize plan {}", path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("decode staged crystallize plan {}", path.display()))?;
     let plan: CrystallizePlan = serde_json::from_str(&raw)
         .with_context(|| format!("invalid staged plan JSON {}", path.display()))?;
     if plan.schema != CRYSTALLIZE_SCHEMA_VERSION {

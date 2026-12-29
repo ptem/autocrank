@@ -259,6 +259,15 @@ pub fn create_card_from_excerpt(
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::Conventions,
+            crate::fsutil::LockDomain::LibraryIndex,
+        ],
+    )?;
     let ws = Workspace::load(root)?;
     let Some(td) = ws.threads.get(thread) else {
         bail!("unknown thread `{thread}`");

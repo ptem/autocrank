@@ -61,10 +61,6 @@ pub fn build_ledger_entry(input: LedgerEntryInput<'_>, inv: &DriverInvocation) -
     }
 }
 
-pub fn ledger_runs_dir(ws_root: &Path) -> PathBuf {
-    ws_root.join(".ledger").join("runs")
-}
-
 /// Ensures `.ledger/` is listed in the repo's local git `info/exclude` (including linked worktrees
 /// and workspace subdirectories) so `.ledger/runs/*.json` never pollutes `git status`.
 pub fn ensure_ledger_git_exclude(ws_root: &Path) {
@@ -72,12 +68,18 @@ pub fn ensure_ledger_git_exclude(ws_root: &Path) {
 }
 
 pub fn write_run_ledger_entry(ws_root: &Path, entry: &RunLedgerEntry) -> Result<PathBuf> {
-    let dir = ledger_runs_dir(ws_root);
+    let dir = crate::fsutil::verify_anchored_dir_chain(ws_root, ".ledger/runs")?;
     fs::create_dir_all(&dir)?;
     ensure_ledger_git_exclude(ws_root);
     let ts = entry.recorded_at.format("%Y%m%dT%H%M%SZ");
     let fname = format!("{ts}-{}.json", entry.run_id);
     let dest = dir.join(&fname);
+    if fs::symlink_metadata(&dest).is_ok_and(|md| md.file_type().is_symlink() || !md.is_file()) {
+        anyhow::bail!(
+            "refusing symlink or non-regular ledger file {}",
+            dest.display()
+        );
+    }
     let body = serde_json::to_string_pretty(entry)?;
     crate::workspace::atomic_write_bytes(&dest, body.as_bytes())?;
     Ok(dest)
@@ -89,7 +91,10 @@ pub fn record_run_ledger_best_effort(ws_root: &Path, entry: &RunLedgerEntry) {
 }
 
 pub fn load_run_ledger(ws_root: &Path, thread_filter: Option<&str>) -> Vec<RunLedgerEntry> {
-    let dir = ledger_runs_dir(ws_root);
+    const MAX_LEDGER_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(dir) = crate::fsutil::verify_anchored_dir_chain(ws_root, ".ledger/runs") else {
+        return Vec::new();
+    };
     let Ok(rd) = fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -99,7 +104,10 @@ pub fn load_run_ledger(ws_root: &Path, thread_filter: Option<&str>) -> Vec<RunLe
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&p) else {
+        let Ok(bytes) = crate::fsutil::read_regular_file_bounded(&p, MAX_LEDGER_ENTRY_BYTES) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
             continue;
         };
         let Ok(entry) = serde_json::from_str::<RunLedgerEntry>(&raw) else {
@@ -1805,5 +1813,57 @@ mod tests {
         let summary = summarize_ledger(&entries);
         assert_eq!(summary.total_runs, 1);
         assert_eq!(summary.total_input_tokens, 1000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_rejects_symlinked_runs_dir_and_leaf_files() {
+        use std::os::unix::fs::symlink;
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let entry = RunLedgerEntry {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            run_id: "sym-run-1".into(),
+            recorded_at: chrono::Utc::now(),
+            task_type: "referee".into(),
+            role: "referee".into(),
+            thread: "t1".into(),
+            card: Some("c1".into()),
+            claim_hash_before: None,
+            claim_hash_after: None,
+            driver: "mock".into(),
+            model: Some("mock-m".into()),
+            effort: None,
+            harness: "mock".into(),
+            wall_ms: 10,
+            raw_outcome: "PASS".into(),
+            policy_flags: vec![],
+            requests: vec![],
+        };
+
+        // Symlinked `.ledger` directory must fail closed on write and return empty on load.
+        symlink(outside.path(), ws.path().join(".ledger")).unwrap();
+        assert!(
+            write_run_ledger_entry(ws.path(), &entry).is_err(),
+            "symlinked .ledger must be rejected"
+        );
+        assert!(
+            !outside.path().join("runs").exists(),
+            "must not create dirs outside workspace"
+        );
+        assert!(load_run_ledger(ws.path(), None).is_empty());
+
+        // Real `.ledger/runs` with a symlinked leaf JSON file must skip the symlinked entry.
+        fs::remove_file(ws.path().join(".ledger")).unwrap();
+        let written = write_run_ledger_entry(ws.path(), &entry).unwrap();
+        let outside_json = outside.path().join("injected.json");
+        fs::write(&outside_json, fs::read(&written).unwrap()).unwrap();
+        symlink(
+            &outside_json,
+            ws.path().join(".ledger/runs/injected-link.json"),
+        )
+        .unwrap();
+        let loaded = load_run_ledger(ws.path(), None);
+        assert_eq!(loaded.len(), 1, "symlinked leaf JSON must be ignored");
     }
 }

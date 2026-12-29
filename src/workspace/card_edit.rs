@@ -603,17 +603,29 @@ pub fn edit_card_structured(
     let _cards_lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Cards)
         .map_err(|e| CardEditError::Io(e.to_string()))?;
     check_thread_not_settled(root, thread)?;
-    let path = root
-        .join("threads")
-        .join(thread)
-        .join("cards")
-        .join(format!("{claim}.md"));
-    if !path.is_file() {
-        return Err(CardEditError::NotFound(format!(
-            "card `{thread}/{claim}` not found"
-        )));
+    let cards_dir =
+        crate::fsutil::verify_anchored_dir_chain(root, &format!("threads/{thread}/cards"))
+            .map_err(|e| CardEditError::Io(e.to_string()))?;
+    let path = cards_dir.join(format!("{claim}.md"));
+    match fs::symlink_metadata(&path) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_file() => {}
+        Ok(_) => {
+            return Err(CardEditError::BadInput(format!(
+                "refusing symlink or non-regular card file `{thread}/{claim}`"
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CardEditError::NotFound(format!(
+                "card `{thread}/{claim}` not found"
+            )));
+        }
+        Err(e) => return Err(CardEditError::Io(e.to_string())),
     }
-    let existing_bytes = fs::read(&path).map_err(|e| CardEditError::Io(e.to_string()))?;
+    let existing_bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .map_err(|e| CardEditError::Io(e.to_string()))?;
     let cur_sha = sha256_bytes(&existing_bytes);
     let raw_existing = String::from_utf8(existing_bytes)
         .map_err(|e| CardEditError::Io(format!("card file is not valid UTF-8: {e}")))?;

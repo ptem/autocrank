@@ -72,7 +72,7 @@ pub fn validate_library_index_transition(
             }
             (SourceProvenance::OpenedTex, Some(root)) => {
                 let has_tex = new_src.tex_dir.as_deref().is_some_and(|d| {
-                    crate::fsutil::safe_join(&root.join("library"), d).is_ok_and(|p| {
+                    crate::fsutil::safe_join_anchored(root, "library", d).is_ok_and(|p| {
                         p.is_dir() && std::fs::read_dir(&p).is_ok_and(|mut it| it.next().is_some())
                     })
                 });

@@ -8,7 +8,7 @@ use crate::model::SourceKind;
 use crate::web::http::{json_error, verify_mutation, wants_json};
 use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
-use crate::workspace::{is_valid_slug, safe_join};
+use crate::workspace::is_valid_slug;
 use axum::{
     Form,
     extract::{Path as AxPath, State},
@@ -388,11 +388,15 @@ pub async fn library_edit_source_handler(
     let valid_excerpt: Option<&str> = form.excerpt.as_deref().map(str::trim).filter(|ex| {
         !ex.is_empty()
             && is_valid_slug(ex)
-            && safe_join(
-                &state.root.join("library").join("excerpts"),
+            && crate::fsutil::safe_join_anchored(
+                &state.root,
+                "library/excerpts",
                 &format!("{source}/{ex}.md"),
             )
-            .is_ok_and(|p| p.is_file())
+            .is_ok_and(|p| {
+                std::fs::symlink_metadata(&p)
+                    .is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+            })
     });
     let parsed_kind = if form.kind.trim().is_empty() {
         None
