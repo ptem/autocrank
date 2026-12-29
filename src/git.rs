@@ -360,8 +360,17 @@ pub(crate) fn ensure_git_info_exclude_entry(ws_root: &Path, pattern: &str) {
 
 /// Pure-Rust zero-subprocess lookup of a Git ref SHA from loose `refs/...` or `packed-refs`.
 pub(crate) fn read_ref_sha_fast(common_dir: &Path, ref_name: &str) -> Option<String> {
+    if ref_name.is_empty()
+        || ref_name.starts_with('/')
+        || ref_name.contains('\\')
+        || ref_name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
     let loose = common_dir.join(ref_name);
-    if let Ok(raw) = fs::read_to_string(&loose) {
+    if let Some(raw) = read_small_regular_file_utf8(&loose, 256) {
         let trimmed = raw.trim();
         if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(trimmed.to_string());
@@ -707,22 +716,50 @@ pub(crate) async fn run_git_raw(
         "-c",
         "protocol.ext.allow=never",
     ]);
-    if let Some(&sub) = args.first()
-        && matches!(sub, "diff" | "show" | "log")
+    let sub_idx = {
+        let mut i = 0usize;
+        let mut found = None;
+        while i < args.len() {
+            let tok = args[i];
+            if tok == "--" {
+                break;
+            }
+            if matches!(
+                tok,
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+            ) {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            found = Some(i);
+            break;
+        }
+        found
+    };
+    if let Some(idx) = sub_idx
+        && matches!(
+            args[idx],
+            "diff" | "show" | "log" | "diff-tree" | "diff-index" | "diff-files"
+        )
     {
-        cmd.arg(sub);
-        let pre_dash = args[1..]
+        cmd.args(&args[..=idx]);
+        let after = &args[idx + 1..];
+        let pre_dash = after
             .iter()
             .position(|a| *a == "--")
-            .map(|idx| &args[1..1 + idx])
-            .unwrap_or(&args[1..]);
+            .map(|p| &after[..p])
+            .unwrap_or(after);
         if !pre_dash.contains(&"--no-ext-diff") {
             cmd.arg("--no-ext-diff");
         }
         if !pre_dash.contains(&"--no-textconv") {
             cmd.arg("--no-textconv");
         }
-        cmd.args(&args[1..]);
+        cmd.args(after);
     } else {
         cmd.args(args);
     }
@@ -779,6 +816,14 @@ pub(crate) async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8
 
 /// Count commits in `HEAD..<remote_ref>` asynchronously with hooks and fsmonitor disabled.
 pub(crate) async fn count_behind_ref_async(root: &Path, remote_ref: &str) -> Option<usize> {
+    let trimmed = remote_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
         "-c",
@@ -787,7 +832,8 @@ pub(crate) async fn count_behind_ref_async(root: &Path, remote_ref: &str) -> Opt
         "core.hooksPath=/dev/null",
         "rev-list",
         "--count",
-        &format!("HEAD..{remote_ref}"),
+        "--end-of-options",
+        &format!("HEAD..{trimmed}"),
     ])
     .current_dir(root)
     .env("GIT_TERMINAL_PROMPT", "0")

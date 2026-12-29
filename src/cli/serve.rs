@@ -159,9 +159,20 @@ fn is_owned_non_symlink_dir(dir: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if let Some(uid) = current_unix_uid()
-            && md.uid() != uid
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Some(uid) = current_unix_uid() else {
+            return false;
+        };
+        if md.uid() != uid || (md.permissions().mode() & 0o022) != 0 {
+            return false;
+        }
+        if let Some(parent) = dir.parent()
+            && parent.file_name().is_some_and(|n| n == "autocrank")
+            && let Ok(pmd) = fs::symlink_metadata(parent)
+            && (pmd.file_type().is_symlink()
+                || !pmd.is_dir()
+                || pmd.uid() != uid
+                || (pmd.permissions().mode() & 0o022) != 0)
         {
             return false;
         }
@@ -223,10 +234,107 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
             dir.display()
         );
     }
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+
+    // Collect the chain of missing trailing components so every directory we create is born
+    // with `0o700` atomically (no `0o755` umask race window), while checking ancestor safety.
+    let mut to_create: Vec<PathBuf> = Vec::new();
+    let mut cur = dir.to_path_buf();
+    while fs::symlink_metadata(&cur).is_err() {
+        to_create.push(cur.clone());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() || parent == cur {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+
+    #[cfg(unix)]
+    let expected_uid = current_unix_uid()
+        .ok_or_else(|| anyhow!("cannot determine current Unix UID for private state dir"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !cur.as_os_str().is_empty()
+            && let Ok(anc_md) = fs::symlink_metadata(&cur)
+        {
+            let anc_mode = anc_md.permissions().mode();
+            // Reject ancestors owned by another non-root user, or root-owned world-writable
+            // directories missing the sticky bit (allowing `/tmp` sticky `1777`).
+            if anc_md.uid() != expected_uid && anc_md.uid() != 0 {
+                bail!(
+                    "refusing to use state directory under ancestor {} owned by uid {} (expected {})",
+                    cur.display(),
+                    anc_md.uid(),
+                    expected_uid
+                );
+            }
+            if anc_md.uid() != expected_uid && (anc_mode & 0o002) != 0 && (anc_mode & 0o1000) == 0 {
+                bail!(
+                    "refusing to use state directory under world-writable non-sticky parent {}",
+                    cur.display()
+                );
+            }
+            if cur.file_name().is_some_and(|n| n == "autocrank") {
+                if anc_md.file_type().is_symlink() || !anc_md.is_dir() {
+                    bail!(
+                        "refusing to use symlink or non-directory ancestor {}",
+                        cur.display()
+                    );
+                }
+                if anc_md.uid() != expected_uid {
+                    bail!(
+                        "refusing to use ancestor {} owned by uid {} (expected {})",
+                        cur.display(),
+                        anc_md.uid(),
+                        expected_uid
+                    );
+                }
+            }
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        for sub in to_create.into_iter().rev() {
+            match builder.create(&sub) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("create {}", sub.display())),
+            }
+            let smd = fs::symlink_metadata(&sub)
+                .with_context(|| format!("stat created {}", sub.display()))?;
+            if smd.file_type().is_symlink() || !smd.is_dir() || smd.uid() != expected_uid {
+                bail!("refusing unsafe newly created state path {}", sub.display());
+            }
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("chmod 0700 {}", sub.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(parent) = dir.parent()
+            && parent.file_name().is_some_and(|n| n == "autocrank")
+        {
+            let pmd = fs::symlink_metadata(parent)
+                .with_context(|| format!("stat {}", parent.display()))?;
+            if pmd.file_type().is_symlink() || !pmd.is_dir() || pmd.uid() != expected_uid {
+                bail!(
+                    "refusing unsafe state ancestor directory {}",
+                    parent.display()
+                );
+            }
+            if (pmd.permissions().mode() & 0o022) != 0 {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("chmod 0700 {}", parent.display()))?;
+            }
+        }
         let md = fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
         if md.file_type().is_symlink() || !md.is_dir() {
             bail!(
@@ -234,21 +342,23 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
                 dir.display()
             );
         }
-        if let Some(uid) = current_unix_uid()
-            && md.uid() != uid
-        {
+        if md.uid() != expected_uid {
             bail!(
                 "refusing to use state directory {} owned by uid {} (expected {})",
                 dir.display(),
                 md.uid(),
-                uid
+                expected_uid
             );
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("chmod 0700 {}", dir.display()))?;
         let after =
             fs::symlink_metadata(dir).with_context(|| format!("verify {}", dir.display()))?;
-        if (after.mode() & 0o077) != 0 {
+        if after.file_type().is_symlink()
+            || !after.is_dir()
+            || after.uid() != expected_uid
+            || (after.mode() & 0o077) != 0
+        {
             bail!(
                 "state directory {} permissions {:o} are not private (expected 0700)",
                 dir.display(),
@@ -334,24 +444,124 @@ impl Drop for ServerRegistrationGuard {
     }
 }
 
+fn is_autocrank_exe_token(tok: &str) -> bool {
+    let base = Path::new(tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tok)
+        .to_ascii_lowercase();
+    base == "autocrank" || base.starts_with("autocrank-") || base.starts_with("autocrank.")
+}
+
+fn is_nohup_exe_token(tok: &str) -> bool {
+    Path::new(tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tok)
+        .eq_ignore_ascii_case("nohup")
+}
+
 /// Pure classifier for whether a process argv belongs to a running `autocrank serve` instance
-/// (explicitly excluding `serve status`, `serve stop`, and `serve restart` helper commands).
+/// (anchored strictly to `argv[0]`, or `argv[1]` under `nohup`, and explicitly excluding
+/// `serve status`, `serve stop`, and `serve restart` helper commands).
 pub(crate) fn cmdline_looks_like_autocrank_serve(argv: &[String]) -> bool {
-    let Some(exe_idx) = argv.iter().position(|tok| {
-        let base = Path::new(tok)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(tok);
-        base.to_ascii_lowercase().contains("autocrank")
-    }) else {
+    let Some(first) = argv.first() else {
         return false;
     };
-    let rest = &argv[exe_idx + 1..];
-    let Some(serve_pos) = rest.iter().position(|t| t == "serve") else {
+    let start_idx = if is_autocrank_exe_token(first) {
+        1
+    } else if is_nohup_exe_token(first) && argv.get(1).is_some_and(|t| is_autocrank_exe_token(t)) {
+        2
+    } else {
         return false;
     };
-    let next_arg = rest.get(serve_pos + 1).map(String::as_str);
-    !matches!(next_arg, Some("status" | "stop" | "restart"))
+    let mut i = start_idx;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if tok == "--root" || tok == "-r" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--root=") {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if tok != "serve" {
+            return false;
+        }
+        let next_arg = argv.get(i + 1).map(String::as_str);
+        return !matches!(next_arg, Some("status" | "stop" | "restart"));
+    }
+    false
+}
+
+fn resolve_argv_root_matches(val: &str, entry: &ServerEntry, proc_cwd: Option<&Path>) -> bool {
+    let raw = PathBuf::from(val);
+    let resolved = if raw.is_absolute() {
+        raw
+    } else if let Some(cwd) = proc_cwd {
+        cwd.join(raw)
+    } else {
+        // Non-Linux platforms do not expose `/proc/<pid>/cwd`; avoid comparing a remote
+        // relative `--root` against the caller's working directory and falsely pruning live servers.
+        return true;
+    };
+    let cand = resolved.canonicalize().unwrap_or(resolved);
+    let want = entry
+        .workspace
+        .canonicalize()
+        .unwrap_or_else(|_| entry.workspace.clone());
+    cand == want
+}
+
+fn cmdline_matches_entry(argv: &[String], entry: &ServerEntry, proc_cwd: Option<&Path>) -> bool {
+    if !cmdline_looks_like_autocrank_serve(argv) {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if tok == "--port" || tok == "-p" {
+            let Some(val) = argv.get(i + 1) else {
+                return false;
+            };
+            let Ok(p) = val.parse::<u16>() else {
+                return false;
+            };
+            if p != 0 && p != entry.port {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--port=") {
+            let Ok(p) = val.parse::<u16>() else {
+                return false;
+            };
+            if p != 0 && p != entry.port {
+                return false;
+            }
+        } else if tok == "--root" || tok == "-r" {
+            let Some(val) = argv.get(i + 1) else {
+                return false;
+            };
+            if !resolve_argv_root_matches(val, entry, proc_cwd) {
+                return false;
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = tok.strip_prefix("--root=")
+            && !resolve_argv_root_matches(val, entry, proc_cwd)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -380,6 +590,12 @@ fn read_linux_process_start_ticks(_pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn inspect_process_cmdline(pid: u32) -> Option<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = current_unix_uid()?;
+    let proc_md = fs::metadata(format!("/proc/{pid}")).ok()?;
+    if proc_md.uid() != uid {
+        return None;
+    }
     // Reject zombie processes (`Z`) so exited servers waiting on reap are treated as dead.
     let _ = read_linux_process_start_ticks(pid)?;
     let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
@@ -396,8 +612,9 @@ fn inspect_process_cmdline(pid: u32) -> Option<Vec<String>> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn inspect_process_cmdline(pid: u32) -> Option<Vec<String>> {
+    let uid = current_unix_uid()?;
     let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "stat=,command="])
+        .args(["-p", &pid.to_string(), "-o", "uid=,stat=,command="])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -409,6 +626,10 @@ fn inspect_process_cmdline(pid: u32) -> Option<Vec<String>> {
         return None;
     }
     let mut parts = line.split_whitespace();
+    let proc_uid = parts.next()?.parse::<u32>().ok()?;
+    if proc_uid != uid {
+        return None;
+    }
     let stat = parts.next()?;
     if stat.starts_with('Z') || stat.starts_with('X') {
         return None;
@@ -422,18 +643,12 @@ fn inspect_process_cmdline(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
-pub(crate) fn is_live_autocrank_server(pid: u32) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    inspect_process_cmdline(pid).is_some_and(|argv| cmdline_looks_like_autocrank_serve(&argv))
-}
-
 #[cfg(target_os = "linux")]
 fn matches_expected_start_ticks(entry: &ServerEntry) -> bool {
-    entry
-        .process_start_ticks
-        .is_none_or(|expected| read_linux_process_start_ticks(entry.pid) == Some(expected))
+    let Some(expected) = entry.process_start_ticks else {
+        return false;
+    };
+    read_linux_process_start_ticks(entry.pid) == Some(expected)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -441,8 +656,24 @@ fn matches_expected_start_ticks(_entry: &ServerEntry) -> bool {
     true
 }
 
+#[cfg(target_os = "linux")]
+fn read_linux_process_cwd(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_linux_process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 fn is_live_server_entry(entry: &ServerEntry) -> bool {
-    is_live_autocrank_server(entry.pid) && matches_expected_start_ticks(entry)
+    if entry.pid <= 1 {
+        return false;
+    }
+    let proc_cwd = read_linux_process_cwd(entry.pid);
+    matches_expected_start_ticks(entry)
+        && inspect_process_cmdline(entry.pid)
+            .is_some_and(|argv| cmdline_matches_entry(&argv, entry, proc_cwd.as_deref()))
 }
 
 fn send_unix_signal(pid: u32, sig: &str) -> bool {
@@ -1102,6 +1333,80 @@ mod tests {
             "autocrank",
             "check"
         ])));
+        // Must stay anchored to argv[0] (or nohup + argv[1]): unrelated binaries mentioning
+        // `autocrank` and `serve` in their arguments must be rejected.
+        assert!(!cmdline_looks_like_autocrank_serve(&mk(&[
+            "/usr/bin/python3",
+            "script.py",
+            "autocrank",
+            "serve",
+            "--port",
+            "8765"
+        ])));
+        assert!(!cmdline_looks_like_autocrank_serve(&mk(&[
+            "/usr/bin/vim",
+            "/home/u/autocrank/notes.md",
+            "serve"
+        ])));
+        assert!(cmdline_looks_like_autocrank_serve(&mk(&[
+            "/usr/bin/nohup",
+            "/home/u/.local/bin/autocrank",
+            "serve",
+            "--port",
+            "8765"
+        ])));
+        // Missing process_start_ticks must fail closed on Linux.
+        let missing_ticks = ServerEntry {
+            pid: std::process::id(),
+            port: 8765,
+            host: "127.0.0.1".into(),
+            workspace: PathBuf::from("/tmp/ws"),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            read_only: false,
+            allow_hosts: Vec::new(),
+            background: false,
+            log_path: None,
+            instance_id: "x".into(),
+            process_start_ticks: None,
+        };
+        #[cfg(target_os = "linux")]
+        assert!(!matches_expected_start_ticks(&missing_ticks));
+        // Port/workspace mismatch in argv must be rejected by cmdline_matches_entry.
+        assert!(!cmdline_matches_entry(
+            &mk(&["autocrank", "serve", "--port", "9999"]),
+            &missing_ticks,
+            None,
+        ));
+        assert!(cmdline_matches_entry(
+            &mk(&["autocrank", "--root", "/tmp/ws", "serve", "--port", "8765"]),
+            &missing_ticks,
+            None,
+        ));
+        // Relative `--root` resolves against the server's CWD, not the caller's CWD.
+        let rel_td = tempfile::tempdir().unwrap();
+        let rel_ws = rel_td.path().join("my-ws");
+        let other_dir = rel_td.path().join("elsewhere");
+        fs::create_dir_all(&rel_ws).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        let rel_entry = ServerEntry {
+            workspace: rel_ws.canonicalize().unwrap(),
+            ..missing_ticks.clone()
+        };
+        assert!(cmdline_matches_entry(
+            &mk(&["autocrank", "--root", "./my-ws", "serve", "--port", "8765"]),
+            &rel_entry,
+            Some(rel_td.path()),
+        ));
+        assert!(!cmdline_matches_entry(
+            &mk(&["autocrank", "--root", "./my-ws", "serve", "--port", "8765"]),
+            &rel_entry,
+            Some(&other_dir),
+        ));
+        assert!(cmdline_matches_entry(
+            &mk(&["autocrank", "--root", "./my-ws", "serve", "--port", "8765"]),
+            &rel_entry,
+            None,
+        ));
     }
 
     #[test]

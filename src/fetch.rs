@@ -83,7 +83,7 @@ pub(crate) fn is_safe_public_ip(ip: std::net::IpAddr) -> bool {
 }
 
 pub fn is_safe_public_https_url(u: &url::Url) -> bool {
-    if u.scheme() != "https" {
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
         return false;
     }
     match u.host() {
@@ -108,7 +108,7 @@ pub fn is_safe_public_https_url(u: &url::Url) -> bool {
 }
 
 pub(crate) fn is_safe_arxiv_https_url(u: &url::Url) -> bool {
-    if u.scheme() != "https" {
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
         return false;
     }
     match u.host() {
@@ -171,11 +171,30 @@ fn build_redirect_policy(policy: HttpFetchPolicy) -> reqwest::redirect::Policy {
     })
 }
 
+/// Redact embedded credentials, query strings, and fragments from a URL before placing it in
+/// error messages or logs.
+pub(crate) fn redact_url_for_display(raw: &str) -> String {
+    let Ok(mut u) = url::Url::parse(raw) else {
+        return "<invalid-url>".to_string();
+    };
+    let had_query = u.query().is_some();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    if had_query {
+        format!("{u}?<redacted>")
+    } else {
+        u.to_string()
+    }
+}
+
 pub fn build_safe_http_client(
     policy: HttpFetchPolicy,
     timeout_secs: u64,
 ) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .user_agent("autocrank/0.1 (math research workbench)")
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(timeout_secs))
@@ -189,6 +208,7 @@ fn build_safe_streaming_http_client(
     read_timeout_secs: u64,
 ) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .user_agent("autocrank/0.1 (math research workbench)")
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
@@ -222,7 +242,8 @@ pub(crate) async fn read_bounded_bytes(
 }
 
 /// Stream a public HTTPS URL into a fresh `NamedTempFile` (`O_EXCL`, `0o600`) inside `tmp_dir`,
-/// computing its SHA-256 on the fly with strict byte bounds and per-chunk idle read timeout.
+/// computing its SHA-256 on the fly with strict byte bounds, per-chunk idle timeout, total
+/// wall-clock transfer deadline, and minimum sustained throughput guard against trickle attacks.
 pub async fn download_url_to_tempfile_sha256(
     url_str: &str,
     tmp_dir: &Path,
@@ -230,16 +251,23 @@ pub async fn download_url_to_tempfile_sha256(
     read_timeout_secs: u64,
     label: &str,
 ) -> Result<(u64, String, tempfile::NamedTempFile)> {
-    let parsed = url::Url::parse(url_str).with_context(|| format!("invalid URL `{url_str}`"))?;
+    const MAX_STREAM_DOWNLOAD_SECS: u64 = 30 * 60;
+    const THROUGHPUT_GRACE_SECS: u64 = 30;
+    const MIN_STREAM_BYTES_PER_SEC: u64 = 4096;
+
+    let safe_display = redact_url_for_display(url_str);
+    let parsed =
+        url::Url::parse(url_str).with_context(|| format!("invalid URL `{safe_display}`"))?;
     if !is_safe_public_https_url(&parsed) {
-        bail!("refusing non-HTTPS or non-public URL `{url_str}`");
+        bail!("refusing non-HTTPS, credentialed, or non-public URL `{safe_display}`");
     }
     let client = build_safe_streaming_http_client(HttpFetchPolicy::PublicHttps, read_timeout_secs)?;
-    let mut resp = client
-        .get(parsed)
-        .send()
+    let started = tokio::time::Instant::now();
+    let total_deadline = started + std::time::Duration::from_secs(MAX_STREAM_DOWNLOAD_SECS);
+    let mut resp = tokio::time::timeout_at(total_deadline, client.get(parsed).send())
         .await
-        .with_context(|| format!("GET {label} `{url_str}`"))?;
+        .map_err(|_| anyhow::anyhow!("{label} download timed out waiting for headers"))?
+        .with_context(|| format!("GET {label} `{safe_display}`"))?;
     if !resp.status().is_success() {
         bail!("{label} download failed with HTTP {}", resp.status());
     }
@@ -252,16 +280,30 @@ pub async fn download_url_to_tempfile_sha256(
     let mut tmp = tempfile::NamedTempFile::new_in(tmp_dir)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .with_context(|| format!("stream {label} chunk"))?
-    {
+    loop {
+        let next = tokio::time::timeout_at(total_deadline, resp.chunk())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{label} download exceeded {MAX_STREAM_DOWNLOAD_SECS}s total transfer deadline"
+                )
+            })?
+            .with_context(|| format!("stream {label} chunk"))?;
+        let Some(chunk) = next else {
+            break;
+        };
         total = total
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| anyhow::anyhow!("{label} size overflow"))?;
         if total > max_bytes {
             bail!("{label} exceeds maximum size ({max_bytes} bytes)");
+        }
+        let elapsed_secs = started.elapsed().as_secs();
+        if elapsed_secs >= THROUGHPUT_GRACE_SECS && total / elapsed_secs < MIN_STREAM_BYTES_PER_SEC
+        {
+            bail!(
+                "{label} transfer throughput too slow ({total} bytes in {elapsed_secs}s; aborting potential trickle stall)"
+            );
         }
         hasher.update(&chunk);
         tmp.write_all(&chunk)?;
@@ -289,6 +331,17 @@ mod tests {
         assert!(!is_safe_public_https_url(
             &url::Url::parse("https://10.0.0.1/a.spool").unwrap()
         ));
+        assert!(!is_safe_public_https_url(
+            &url::Url::parse("https://user:secret@example.org/a.spool").unwrap()
+        ));
+        assert!(!is_safe_arxiv_https_url(
+            &url::Url::parse("https://tok@arxiv.org/abs/2401.00001").unwrap()
+        ));
+        let redacted = redact_url_for_display("https://user:pass@example.org/a.spool?token=xyz#h");
+        assert!(
+            !redacted.contains("user") && !redacted.contains("pass") && !redacted.contains("xyz")
+        );
+        assert!(redacted.starts_with("https://example.org/a.spool?"));
         assert!(is_safe_public_https_url(
             &url::Url::parse("https://stacks.math.columbia.edu/spools/stacks.spool").unwrap()
         ));

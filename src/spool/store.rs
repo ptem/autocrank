@@ -42,24 +42,36 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Content-addressed blob path: `<store>/blobs/sha256/<ab>/<sha256>.spool`.
-pub fn spool_blob_path(file_sha256: &str) -> Result<PathBuf> {
+/// Content-addressed blob path under an explicit store root:
+/// `<store_root>/blobs/sha256/<ab>/<sha256>.spool`.
+pub(crate) fn spool_blob_path_in(store_root: &Path, file_sha256: &str) -> Result<PathBuf> {
     let norm = file_sha256.trim().to_ascii_lowercase();
     if !is_valid_sha256_hex(&norm) {
         bail!("invalid spool sha256 `{file_sha256}`");
     }
-    let root = spool_store_root()?;
-    Ok(root
+    Ok(store_root
         .join("blobs")
         .join("sha256")
         .join(&norm[..2])
         .join(format!("{norm}.spool")))
 }
 
+/// Content-addressed blob path: `<store>/blobs/sha256/<ab>/<sha256>.spool`.
+pub fn spool_blob_path(file_sha256: &str) -> Result<PathBuf> {
+    let root = spool_store_root()?;
+    spool_blob_path_in(&root, file_sha256)
+}
+
+/// Return the hydrated local `.spool` blob path under an explicit store root if present on disk.
+pub(crate) fn find_hydrated_spool_blob_in(store_root: &Path, file_sha256: &str) -> Option<PathBuf> {
+    let path = spool_blob_path_in(store_root, file_sha256).ok()?;
+    path.is_file().then_some(path)
+}
+
 /// Return the hydrated local `.spool` blob path if present on disk.
 pub fn find_hydrated_spool_blob(file_sha256: &str) -> Option<PathBuf> {
-    let path = spool_blob_path(file_sha256).ok()?;
-    path.is_file().then_some(path)
+    let root = spool_store_root().ok()?;
+    find_hydrated_spool_blob_in(&root, file_sha256)
 }
 
 /// Compute lowercase hex SHA-256 of a file using streaming 1 MiB reads.

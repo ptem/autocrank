@@ -519,20 +519,24 @@ fn simulate_claude_edit(v: &Value, existing_disk: Option<&str>) -> Option<String
         return Some(text);
     }
     if let Some(edits) = ti.get("edits").and_then(|x| x.as_array()) {
+        if edits.is_empty() {
+            return None;
+        }
         for e in edits {
-            if let (Some(old_s), Some(new_s)) = (
+            let (Some(old_s), Some(new_s)) = (
                 e.get("old_string").and_then(|x| x.as_str()),
                 e.get("new_string").and_then(|x| x.as_str()),
-            ) {
-                let replace_all = e
-                    .get("replace_all")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                if replace_all {
-                    text = text.replace(old_s, new_s);
-                } else {
-                    text = text.replacen(old_s, new_s, 1);
-                }
+            ) else {
+                return None;
+            };
+            let replace_all = e
+                .get("replace_all")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if replace_all {
+                text = text.replace(old_s, new_s);
+            } else {
+                text = text.replacen(old_s, new_s, 1);
             }
         }
         return Some(text);
@@ -562,59 +566,69 @@ fn text_sets_verified_status_raw(text: &str) -> bool {
     })
 }
 
+fn read_existing_file_strict(abs_target: &Path, label: &str) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(abs_target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "Blocked by autocrank hook: could not inspect existing `{label}` ({e}); failing closed.\n"
+        )),
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => Err(format!(
+            "Blocked by autocrank hook: `{label}` is a symlink or non-regular file; failing closed.\n"
+        )),
+        Ok(_) => fs::read_to_string(abs_target).map(Some).map_err(|e| {
+            format!(
+                "Blocked by autocrank hook: could not read existing `{label}` ({e}); failing closed.\n"
+            )
+        }),
+    }
+}
+
 fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok();
+    let existing = match read_existing_file_strict(abs_target, "library/excerpts") {
+        Ok(opt) => opt,
+        Err(msg) => return Some(msg),
+    };
     let before_doc = existing
         .as_deref()
         .and_then(|raw| crate::library::parse_excerpt_doc(raw).ok());
-    if let Some(simulated) = simulate_claude_edit(v, existing.as_deref()) {
-        if let Ok(after_doc) = crate::library::parse_excerpt_doc(&simulated) {
-            match crate::library::validate_excerpt_transition(before_doc.as_ref(), &after_doc) {
-                Err(reason) => return Some(format!("Blocked by autocrank hook: {reason}.\n")),
-                Ok(crate::library::ExcerptTransitionStatus::NewlyVerified) => {
-                    return Some(
-                        "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
-                    );
-                }
-                Ok(crate::library::ExcerptTransitionStatus::Allowed) => return None,
-            }
-        }
-        if text_sets_verified_status_raw(&simulated) {
-            return Some(
-                "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
-            );
-        }
-    }
-    // Fallback check on payload fragments when existing file isn't available yet
-    if let Some(ti) = v.get("tool_input") {
-        for key in ["content", "new_string"] {
-            if ti
-                .get(key)
-                .and_then(|x| x.as_str())
-                .is_some_and(text_sets_verified_status_raw)
-            {
+    let Some(simulated) = simulate_claude_edit(v, existing.as_deref()) else {
+        return Some(
+            "Blocked by autocrank hook: could not simulate edit to `library/excerpts/` safely; failing closed to protect human-only verification and suspect flags.\n"
+                .to_string(),
+        );
+    };
+    if let Ok(after_doc) = crate::library::parse_excerpt_doc(&simulated) {
+        match crate::library::validate_excerpt_transition(before_doc.as_ref(), &after_doc) {
+            Err(reason) => return Some(format!("Blocked by autocrank hook: {reason}.\n")),
+            Ok(crate::library::ExcerptTransitionStatus::NewlyVerified) => {
                 return Some(
-                    "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
+                    "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
                 );
             }
+            Ok(crate::library::ExcerptTransitionStatus::Allowed) => return None,
         }
-        if let Some(edits) = ti.get("edits").and_then(|x| x.as_array())
-            && edits.iter().any(|e| {
-                e.get("new_string")
-                    .and_then(|x| x.as_str())
-                    .is_some_and(text_sets_verified_status_raw)
-            })
-        {
-            return Some(
-                "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
-            );
-        }
+    }
+    if text_sets_verified_status_raw(&simulated) {
+        return Some(
+            "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
+        );
+    }
+    if before_doc
+        .as_ref()
+        .is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified || d.frontmatter.suspect)
+    {
+        return Some(
+            "Blocked by autocrank hook: edit would produce an unparseable excerpt file on a verified or suspect excerpt; failing closed.\n".to_string(),
+        );
     }
     None
 }
 
 fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok();
+    let existing = match read_existing_file_strict(abs_target, "library/index.toml") {
+        Ok(opt) => opt,
+        Err(msg) => return Some(msg),
+    };
     let old_idx: LibraryIndex = match existing.as_deref() {
         Some(raw) => match toml::from_str(raw) {
             Ok(idx) => idx,
@@ -627,7 +641,12 @@ fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<
         },
         None => LibraryIndex::default(),
     };
-    let simulated = simulate_claude_edit(v, existing.as_deref())?;
+    let Some(simulated) = simulate_claude_edit(v, existing.as_deref()) else {
+        return Some(
+            "Blocked by autocrank hook: could not simulate edit to `library/index.toml` safely; use `autocrank source add` / `attach` / `edit`.\n"
+                .to_string(),
+        );
+    };
     let new_idx: LibraryIndex = match toml::from_str(&simulated) {
         Ok(idx) => idx,
         Err(_) => {
@@ -657,7 +676,10 @@ fn is_thread_sources_path(rel: &Path) -> bool {
 }
 
 fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok();
+    let existing = match read_existing_file_strict(abs_target, "sources.toml") {
+        Ok(opt) => opt,
+        Err(msg) => return Some(msg),
+    };
     let old_sf: crate::model::SourcesFile = match existing.as_deref() {
         Some(raw) => match toml::from_str(raw) {
             Ok(sf) => sf,
@@ -670,7 +692,12 @@ fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -
         },
         None => crate::model::SourcesFile::default(),
     };
-    let simulated = simulate_claude_edit(v, existing.as_deref())?;
+    let Some(simulated) = simulate_claude_edit(v, existing.as_deref()) else {
+        return Some(
+            "Blocked by autocrank hook: could not simulate edit to `sources.toml` safely; failing closed.\n"
+                .to_string(),
+        );
+    };
     let new_sf: crate::model::SourcesFile = match toml::from_str(&simulated) {
         Ok(sf) => sf,
         Err(_) => {
@@ -706,7 +733,11 @@ fn is_thread_toml_path(rel: &Path) -> bool {
 }
 
 fn check_pre_thread_toml_violation(v: &Value, abs_target: &Path) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok()?;
+    let existing = match read_existing_file_strict(abs_target, "thread.toml") {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return None,
+        Err(msg) => return Some(msg),
+    };
     let old_cfg: crate::model::ThreadConfig = match toml::from_str(&existing) {
         Ok(cfg) => cfg,
         Err(_) => {
@@ -879,7 +910,14 @@ fn check_pre_conventions_toml_violation(
     abs_target: &Path,
     scope_thread: Option<&str>,
 ) -> Option<String> {
-    let mut ws = Workspace::load(ws_root).ok()?;
+    let mut ws = match Workspace::load(ws_root) {
+        Ok(w) => w,
+        Err(e) => {
+            return Some(format!(
+                "Blocked by autocrank hook: failed loading workspace while checking statement locks for `conventions.toml` edit ({e}); fix workspace errors first.\n"
+            ));
+        }
+    };
     let mut locked_cards: Vec<(String, String)> = Vec::new();
     // Scan all threads because a locked card in another thread can depend on a Definition in `scope_thread`.
     for (th_slug, td) in &ws.threads {
@@ -893,7 +931,10 @@ fn check_pre_conventions_toml_violation(
         return None;
     }
 
-    let existing = fs::read_to_string(abs_target).ok();
+    let existing = match read_existing_file_strict(abs_target, "conventions.toml") {
+        Ok(opt) => opt,
+        Err(msg) => return Some(msg),
+    };
     let simulated = match simulate_claude_edit(v, existing.as_deref()) {
         Some(s) => s,
         None => {
@@ -985,16 +1026,6 @@ fn check_pre_card_kind_violation(
     rel: &Path,
     abs_target: &Path,
 ) -> Option<String> {
-    let Ok(existing) = fs::read_to_string(abs_target) else {
-        let simulated = simulate_claude_edit(v, None)?;
-        if let Ok(parsed_doc) = crate::workspace::parse_claim_file(&simulated)
-            && let Some(spool_err) = check_pre_card_spool_refs(ws_root, rel, &parsed_doc)
-        {
-            return Some(spool_err);
-        }
-        return None;
-    };
-    let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
     let (locked_hash, has_any_lock, lock_thread) = if let Some((thread, card)) =
         card_slug_from_rel(rel)
     {
@@ -1017,16 +1048,44 @@ fn check_pre_card_kind_violation(
         (None, false, None)
     };
 
+    let existing = match read_existing_file_strict(abs_target, &rel.display().to_string()) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            if has_any_lock {
+                return Some(format!(
+                    "Blocked by autocrank hook: `{}` has a statement-locked receipt in `.evidence/` but card file is missing; failing closed.\n",
+                    rel.display()
+                ));
+            }
+            let Some(simulated) = simulate_claude_edit(v, None) else {
+                return Some(format!(
+                    "Blocked by autocrank hook: could not simulate edit to `{}` safely; failing closed.\n",
+                    rel.display()
+                ));
+            };
+            if let Ok(parsed_doc) = crate::workspace::parse_claim_file(&simulated)
+                && let Some(spool_err) = check_pre_card_spool_refs(ws_root, rel, &parsed_doc)
+            {
+                return Some(spool_err);
+            }
+            return None;
+        }
+        Err(msg) => return Some(msg),
+    };
+    let Ok((old_fm, _)) = crate::workspace::split_frontmatter(&existing) else {
+        return Some(format!(
+            "Blocked by autocrank hook: existing card `{}` has invalid frontmatter; failing closed rather than bypassing card guards.\n",
+            rel.display()
+        ));
+    };
+
     let simulated = match simulate_claude_edit(v, Some(&existing)) {
         Some(s) => s,
         None => {
-            if has_any_lock {
-                return Some(format!(
-                    "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`); could not simulate edit safely to verify `## Statement` is unchanged.\n",
-                    old_fm.title
-                ));
-            }
-            return None;
+            return Some(format!(
+                "Blocked by autocrank hook: could not simulate edit to card `{}` safely; failing closed to protect card kind, lifecycle, spool links, and statement locks.\n",
+                old_fm.title
+            ));
         }
     };
 
@@ -1949,7 +2008,20 @@ pub fn evaluate_hook(
 
     let parsed: Value = match serde_json::from_str(stdin_payload) {
         Ok(v) => v,
-        Err(_) => return ok_noop(event),
+        Err(_) => {
+            if matches!(
+                event,
+                EditHookEvent::ClaudePre | EditHookEvent::ClaudePreBash
+            ) {
+                return HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "Blocked by autocrank hook: malformed JSON payload on PreToolUse stdin (failing closed).\n"
+                        .to_string(),
+                };
+            }
+            return ok_noop(event);
+        }
     };
 
     if event == EditHookEvent::ClaudePreBash {
@@ -2366,11 +2438,33 @@ mod tests {
 
         let ok_payload = serde_json::json!({
             "cwd": root,
-            "tool_input": { "file_path": root.join("threads/main/cards/c1.md") }
+            "tool_input": {
+                "file_path": root.join("threads/main/cards/c1.md"),
+                "content": "+++\ntitle = \"Claim 1\"\nkind = \"claim\"\n+++\n\n## Statement\n\nHi.\n"
+            }
         })
         .to_string();
         let res_ok = evaluate_hook(EditHookEvent::ClaudePre, &ok_payload, root);
         assert_eq!(res_ok.exit_code, 0);
+
+        // Unsimulatable edit payload on a protected card or malformed JSON must fail closed.
+        let unsim_payload = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "file_path": root.join("threads/main/cards/c1.md") }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &unsim_payload, root).exit_code,
+            2
+        );
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, "{not json", root).exit_code,
+            2
+        );
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, "{not json", root).exit_code,
+            2
+        );
 
         // 2. Clean PostToolUse returns exit 0 (Claude) and {} (Antigravity)
         let res_clean_claude = evaluate_hook(EditHookEvent::ClaudePost, &ok_payload, root);
@@ -2438,11 +2532,19 @@ mod tests {
         init_workspace(dir.path(), "hook-demo", "main", VerificationMode::Hybrid).unwrap();
         let root = dir.path();
 
-        // 5. ClaudePre blocks flipping status = "verified" in library/excerpts/, but allows draft edits
+        // 5. ClaudePre blocks flipping status = "verified" in library/excerpts/, allows draft edits,
+        //    and fails closed on unsimulatable edit payloads.
+        let ex_path = root.join("library/excerpts/kott5/lem-1.md");
+        fs::create_dir_all(ex_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ex_path,
+            "+++\ntitle = \"Lemma 1\"\nstatus = \"draft\"\n+++\n\nold typo\n",
+        )
+        .unwrap();
         let ex_verify_edit = serde_json::json!({
             "cwd": root,
             "tool_input": {
-                "file_path": root.join("library/excerpts/kott5/lem-1.md"),
+                "file_path": ex_path,
                 "old_string": "status = \"draft\"",
                 "new_string": "status = \"verified\""
             }
@@ -2455,7 +2557,7 @@ mod tests {
         let ex_draft_edit = serde_json::json!({
             "cwd": root,
             "tool_input": {
-                "file_path": root.join("library/excerpts/kott5/lem-1.md"),
+                "file_path": ex_path,
                 "old_string": "old typo",
                 "new_string": "fixed typo"
             }
@@ -2463,6 +2565,19 @@ mod tests {
         .to_string();
         let r_ex_ok = evaluate_hook(EditHookEvent::ClaudePre, &ex_draft_edit, root);
         assert_eq!(r_ex_ok.exit_code, 0);
+
+        let ex_unsim = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": ex_path,
+                "unknown_patch": "status = \"verified\""
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &ex_unsim, root).exit_code,
+            2
+        );
 
         // 6. ClaudePreBash blocks source verify-excerpt and .evidence/ shell mutations, allows reads
         let bash_verify = serde_json::json!({

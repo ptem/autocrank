@@ -251,6 +251,7 @@ fn build_upgrade_http_client(timeout_secs: u64, follow_redirects: bool) -> Resul
         reqwest::redirect::Policy::none()
     };
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .user_agent(format!("autocrank/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(timeout_secs))

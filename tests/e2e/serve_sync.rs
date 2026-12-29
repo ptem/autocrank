@@ -386,7 +386,7 @@ fn e2e_export_digest_setup_harness_and_claude_hooks() {
     assert_eq!(pre_edit_block.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&pre_edit_block.stderr).contains(".evidence/"));
 
-    let pre_edit_ok = run_hook(
+    let pre_edit_unsimulatable = run_hook(
         "claude-pre-edit",
         &serde_json::json!({
             "cwd": root.display().to_string(),
@@ -394,7 +394,25 @@ fn e2e_export_digest_setup_harness_and_claude_hooks() {
         })
         .to_string(),
     );
-    assert!(pre_edit_ok.status.success());
+    assert_eq!(pre_edit_unsimulatable.status.code(), Some(2));
+
+    let pre_edit_ok = run_hook(
+        "claude-pre-edit",
+        &serde_json::json!({
+            "cwd": root.display().to_string(),
+            "tool_input": {
+                "file_path": root.join("threads/main/cards/c1.md").display().to_string(),
+                "old_string": "multiplying by $n > 0$ gives $n^2 \\ge n$.",
+                "new_string": "multiplying both sides by $n > 0$ gives $n^2 \\ge n$."
+            }
+        })
+        .to_string(),
+    );
+    assert!(
+        pre_edit_ok.status.success(),
+        "valid proof edit on unlocked card must pass: {}",
+        String::from_utf8_lossy(&pre_edit_ok.stderr)
+    );
 
     let pre_bash_block = run_hook(
         "claude-pre-bash",

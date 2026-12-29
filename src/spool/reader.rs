@@ -449,46 +449,109 @@ const SPOOL_ALLOWED_TABLES: &[&str] = &[
 ];
 
 const SPOOL_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SPOOL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_STAT_FACETS_KINDS_BYTES: usize = 64 * 1024;
+const MAX_STAT_FACETS_CHAPTERS_BYTES: usize = 256 * 1024;
+const MAX_STAT_FACET_KINDS: usize = 200;
+const MAX_STAT_FACET_CHAPTERS: usize = 500;
+const MAX_STAT_FACET_LABEL_CHARS: usize = 256;
 
-/// Scoped watchdog that calls `sqlite3_interrupt` if a read-only SQLite operation exceeds
-/// `timeout`, preventing hostile B-trees or crafted queries from stalling a thread forever.
+struct WatchdogState {
+    next_id: u64,
+    deadlines: BTreeMap<(std::time::Instant, u64), rusqlite::InterruptHandle>,
+}
+
+struct SpoolWatchdog {
+    state: Mutex<WatchdogState>,
+    cvar: Condvar,
+}
+
+fn global_spool_watchdog() -> &'static Arc<SpoolWatchdog> {
+    static INSTANCE: OnceLock<Arc<SpoolWatchdog>> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let wd = Arc::new(SpoolWatchdog {
+            state: Mutex::new(WatchdogState {
+                next_id: 1,
+                deadlines: BTreeMap::new(),
+            }),
+            cvar: Condvar::new(),
+        });
+        let wd_bg = Arc::clone(&wd);
+        let _ = std::thread::Builder::new()
+            .name("spool-sqlite-watchdog".into())
+            .spawn(move || -> ! {
+                loop {
+                    let mut guard = wd_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = std::time::Instant::now();
+                    let mut expired = Vec::new();
+                    while let Some((&(deadline, id), _)) = guard.deadlines.first_key_value() {
+                        if deadline <= now {
+                            if let Some(h) = guard.deadlines.remove(&(deadline, id)) {
+                                expired.push(h);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let next_wait = guard
+                        .deadlines
+                        .first_key_value()
+                        .map(|(&(deadline, _), _)| deadline.saturating_duration_since(now));
+                    if !expired.is_empty() {
+                        drop(guard);
+                        for h in expired {
+                            h.interrupt();
+                        }
+                        continue;
+                    }
+                    match next_wait {
+                        Some(dur) => {
+                            let (g, _) = wd_bg
+                                .cvar
+                                .wait_timeout(guard, dur)
+                                .unwrap_or_else(|e| e.into_inner());
+                            drop(g);
+                        }
+                        None => {
+                            let g = wd_bg.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            drop(g);
+                        }
+                    }
+                }
+            });
+        wd
+    })
+}
+
+/// Scoped watchdog backed by a single shared timer thread that calls `sqlite3_interrupt` if a
+/// read-only SQLite operation exceeds `timeout`, preventing hostile B-trees or crafted queries
+/// from stalling a thread indefinitely without per-query thread spawn overhead.
 pub struct ScopedSpoolTimeout {
-    done: Arc<(Mutex<bool>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    key: (std::time::Instant, u64),
 }
 
 impl ScopedSpoolTimeout {
     pub fn arm(handle: rusqlite::InterruptHandle, timeout: Duration) -> Self {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let done_bg = Arc::clone(&done);
-        let thread = std::thread::Builder::new()
-            .name("spool-sqlite-watchdog".into())
-            .spawn(move || {
-                let (lock, cvar) = &*done_bg;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (finished, _) = cvar
-                    .wait_timeout_while(guard, timeout, |done_flag| !*done_flag)
-                    .unwrap_or_else(|e| e.into_inner());
-                if !*finished {
-                    handle.interrupt();
-                }
-            })
-            .ok();
-        Self { done, thread }
+        let wd = global_spool_watchdog();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = wd.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1);
+        let prev_earliest = guard.deadlines.first_key_value().map(|(&k, _)| k);
+        let key = (deadline, id);
+        guard.deadlines.insert(key, handle);
+        if prev_earliest.is_none_or(|p| key < p) {
+            wd.cvar.notify_one();
+        }
+        Self { key }
     }
 }
 
 impl Drop for ScopedSpoolTimeout {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.done;
-        {
-            let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *flag = true;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        let wd = global_spool_watchdog();
+        let mut guard = wd.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.deadlines.remove(&self.key);
     }
 }
 
@@ -672,14 +735,6 @@ fn validate_spool_sqlite_master(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn enable_spool_mmap(conn: &Connection) {
-    #[cfg(target_pointer_width = "64")]
-    let mmap_bytes: i64 = 2_147_483_648;
-    #[cfg(not(target_pointer_width = "64"))]
-    let mmap_bytes: i64 = 268_435_456;
-    let _ = conn.pragma_update(None, "mmap_size", mmap_bytes);
-}
-
 fn open_hardened_ro_connection(path: &Path, cache_kib: i64) -> Result<Connection> {
     let uri = sqlite_immutable_ro_uri(path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -692,6 +747,7 @@ fn open_hardened_ro_connection(path: &Path, cache_kib: i64) -> Result<Connection
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "cell_size_check", "ON")?;
     conn.pragma_update(None, "mmap_size", 0_i64)?;
     let _ = conn.pragma_update(None, "cache_size", -cache_kib);
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 64 * 1024 * 1024);
@@ -818,10 +874,21 @@ impl SpoolReader {
         if let (Some(k_raw), Some(c_raw)) = (
             manifest.extra.get("stat_facets_kinds_json"),
             manifest.extra.get("stat_facets_chapters_json"),
-        ) && let (Ok(kinds), Ok(chapters)) = (
-            serde_json::from_str::<Vec<(String, usize)>>(k_raw),
-            serde_json::from_str::<Vec<(String, usize)>>(c_raw),
-        ) {
+        ) && k_raw.len() <= MAX_STAT_FACETS_KINDS_BYTES
+            && c_raw.len() <= MAX_STAT_FACETS_CHAPTERS_BYTES
+            && let (Ok(mut kinds), Ok(mut chapters)) = (
+                serde_json::from_str::<Vec<(String, usize)>>(k_raw),
+                serde_json::from_str::<Vec<(String, usize)>>(c_raw),
+            )
+            && kinds.len() <= MAX_STAT_FACET_KINDS
+            && chapters.len() <= MAX_STAT_FACET_CHAPTERS
+            && kinds.iter().chain(chapters.iter()).all(|(lbl, _)| {
+                lbl.chars().count() <= MAX_STAT_FACET_LABEL_CHARS
+                    && crate::fsutil::validate_no_control_bytes(lbl, "facet").is_ok()
+            })
+        {
+            kinds.truncate(MAX_STAT_FACET_KINDS);
+            chapters.truncate(MAX_STAT_FACET_CHAPTERS);
             let _ = unfiltered_facets.set(SpoolFacets { kinds, chapters });
         }
         let shared = Arc::new(SpoolShared {
@@ -837,7 +904,6 @@ impl SpoolReader {
             unfiltered_facets,
             unfiltered_browse: OnceLock::new(),
         });
-        enable_spool_mmap(&conn);
         Ok(Self { conn, shared })
     }
 
@@ -877,7 +943,6 @@ impl SpoolReader {
     /// Open an additional pooled read-only connection reusing already-verified `SpoolShared` state.
     pub fn open_with_shared(path: &Path, shared: Arc<SpoolShared>) -> Result<Self> {
         let conn = open_hardened_ro_connection(path, 8_192)?;
-        enable_spool_mmap(&conn);
         Ok(Self { conn, shared })
     }
 
@@ -998,6 +1063,7 @@ impl SpoolReader {
     }
 
     pub fn get_item(&self, id: &str) -> Result<Option<SpoolItem>> {
+        let _guard = ScopedSpoolTimeout::arm(self.interrupt_handle(), SPOOL_QUERY_TIMEOUT);
         self.conn
             .query_row(
                 "SELECT id, slug, kind, title, statement, interface_hash, full_hash, \
@@ -1476,6 +1542,7 @@ impl SpoolReader {
         kind_filter: Option<&str>,
         chapter_filter: Option<&str>,
     ) -> Result<SpoolFacets> {
+        let _guard = ScopedSpoolTimeout::arm(self.interrupt_handle(), SPOOL_QUERY_TIMEOUT);
         let trimmed_q = query.map(str::trim).filter(|s| !s.is_empty());
         let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
         let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
@@ -2613,6 +2680,7 @@ impl SpoolReader {
         limit: usize,
         populate_snippets: bool,
     ) -> Result<SpoolSearchPage> {
+        let _guard = ScopedSpoolTimeout::arm(self.interrupt_handle(), SPOOL_QUERY_TIMEOUT);
         let lim = limit.clamp(1, 600);
         let kind_filter = filters
             .kind
@@ -2909,6 +2977,7 @@ impl SpoolReader {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SpoolSearchHit>> {
+        let _guard = ScopedSpoolTimeout::arm(self.interrupt_handle(), SPOOL_QUERY_TIMEOUT);
         let lim = limit.clamp(1, 60);
         let q_trim = query.trim();
         let cite_key = self.shared.manifest.effective_cite_key();
@@ -3011,6 +3080,7 @@ impl SpoolReader {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SpoolSymbolHit>> {
+        let _guard = ScopedSpoolTimeout::arm(self.interrupt_handle(), SPOOL_QUERY_TIMEOUT);
         let lim = i64::try_from(limit.clamp(1, 50)).unwrap_or(12);
         let q = query.trim().trim_start_matches('\\').to_ascii_lowercase();
         let pattern = format!("%{q}%");
@@ -3083,6 +3153,10 @@ impl SpoolReader {
             .prepare("SELECT key, value FROM manifest ORDER BY key")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (k, v) = row?;
+            let is_numeric_stat = k.starts_with("stat_")
+                && !v.is_empty()
+                && v.len() <= 20
+                && v.bytes().all(|b| b.is_ascii_digit());
             if matches!(
                 k.as_str(),
                 "built_at"
@@ -3093,7 +3167,7 @@ impl SpoolReader {
                     | "min_reader_major"
                     | "min_reader_minor"
                     | "hash_spec"
-            ) || k.starts_with("stat_")
+            ) || is_numeric_stat
             {
                 continue;
             }

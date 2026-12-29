@@ -40,6 +40,7 @@ pub struct SpoolFetchReport {
     pub hydrated_local: Vec<String>,
     pub hydrated_remote: Vec<String>,
     pub missing: Vec<(String, String)>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,15 +313,72 @@ pub fn commit_prepared_spool_add(
     })
 }
 
+fn verify_hydrated_manifest_matches(
+    mount: &str,
+    expected_pack_name: &str,
+    expected_kind: &str,
+    expected_content_hash: &str,
+    mf: &crate::spool::SpoolManifest,
+) -> Result<()> {
+    if mf.content_hash != expected_content_hash {
+        bail!("hydrated `.spool` failed logical content_hash verification for `@{mount}`");
+    }
+    if mf.name != expected_pack_name {
+        bail!(
+            "hydrated `.spool` manifest name `{}` does not match `@{mount}` pack_name `{expected_pack_name}` in spools.toml",
+            mf.name
+        );
+    }
+    if mf.kind != expected_kind {
+        bail!(
+            "hydrated `.spool` manifest kind `{}` does not match `@{mount}` kind `{expected_kind}` in spools.toml",
+            mf.kind
+        );
+    }
+    Ok(())
+}
+
+fn persist_hydrated_scan_flags(root: &Path, updates: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _lock = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
+    let ws_latest = Workspace::load(root)?;
+    let mut cfg = ws_latest.spools.config.clone();
+    let mut changed = false;
+    for (mount, flags) in updates {
+        if let Some(entry) = cfg.spools.get_mut(mount)
+            && entry.scan_flags != *flags
+        {
+            entry.scan_flags = flags.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        save_spools_config(root, &cfg)?;
+    }
+    Ok(())
+}
+
 /// Hydrate a mounted spool from an uploaded local `.spool` file by staging it in `store/tmp`,
-/// verifying its SHA-256 and logical `content_hash` against `spools.toml`, and only then
-/// committing it into the content-addressed machine store.
+/// verifying its SHA-256, logical `content_hash`, manifest `name`/`kind`, and text-scan flags
+/// against `spools.toml`, and only then committing it into the content-addressed machine store.
 pub fn hydrate_spool_from_file(root: &Path, mount: &str, uploaded_path: &Path) -> Result<String> {
+    let store = crate::spool::store::spool_store_root()?;
+    hydrate_spool_from_file_in(root, &store, mount, uploaded_path)
+}
+
+pub(crate) fn hydrate_spool_from_file_in(
+    root: &Path,
+    store_root: &Path,
+    mount: &str,
+    uploaded_path: &Path,
+) -> Result<String> {
     let ws = Workspace::load(root)?;
     let Some(m) = ws.spools.get_mount(mount) else {
         bail!("unknown spool mount `@{mount}`");
     };
-    let (sha, staged) = stage_spool_file(uploaded_path)?;
+    let (sha, staged) = crate::spool::store::stage_spool_file_in(store_root, uploaded_path)?;
     if sha != m.file_sha256 {
         bail!(
             "uploaded `.spool` SHA-256 ({}) does not match `@{mount}` in spools.toml (expected {})",
@@ -328,15 +386,14 @@ pub fn hydrate_spool_from_file(root: &Path, mount: &str, uploaded_path: &Path) -
             &m.file_sha256[..12.min(m.file_sha256.len())]
         );
     }
-    let reader = SpoolReader::open(staged.path())?;
-    let _guard = ScopedSpoolTimeout::arm(reader.interrupt_handle(), SPOOL_VALIDATE_TIMEOUT);
-    let computed_ch = reader.compute_logical_content_hash()?;
-    if computed_ch != m.content_hash {
-        bail!("uploaded `.spool` failed logical content_hash verification for `@{mount}`");
+    let (mf, scan_flags, _) = validate_spool_blob(staged.path())?;
+    verify_hydrated_manifest_matches(mount, &m.pack_name, &m.kind, &m.content_hash, &mf)?;
+    crate::spool::store::commit_staged_spool_in(store_root, staged, &sha)?;
+    if scan_flags != m.scan_flags {
+        let mut updates = BTreeMap::new();
+        updates.insert(mount.to_string(), scan_flags);
+        persist_hydrated_scan_flags(root, &updates)?;
     }
-    drop(_guard);
-    drop(reader);
-    commit_staged_spool(staged, &sha)?;
     Ok(sha)
 }
 
@@ -354,11 +411,58 @@ pub async fn spool_add(
 
 /// Hydrate missing `.spool` blobs declared in `spools.toml` from `--from` directories (matching
 /// by exact `file_sha256`) or from declared HTTPS `sources` URLs unless `offline == true`.
+/// Always validates manifest identity (`pack_name`, `kind`, `content_hash`) and `scan_flags`,
+/// including for blobs already present in the shared machine store.
 pub async fn spool_fetch(
     root: &Path,
     mount_filter: Option<&str>,
     from_dirs: &[PathBuf],
     offline: bool,
+) -> Result<SpoolFetchReport> {
+    let store = crate::spool::store::spool_store_root()?;
+    spool_fetch_in(root, &store, mount_filter, from_dirs, offline, true).await
+}
+
+/// Read-only variant of `spool_fetch` used by `autocrank sync`: hydrates missing blobs into the
+/// machine store and verifies manifest integrity without mutating tracked `spools.toml`.
+pub async fn spool_fetch_readonly(
+    root: &Path,
+    mount_filter: Option<&str>,
+    from_dirs: &[PathBuf],
+    offline: bool,
+) -> Result<SpoolFetchReport> {
+    let store = crate::spool::store::spool_store_root()?;
+    spool_fetch_in(root, &store, mount_filter, from_dirs, offline, false).await
+}
+
+fn record_hydrated_scan_flags(
+    mount: &str,
+    recorded_flags: &[String],
+    scanned_flags: Vec<String>,
+    persist_scan_flags: bool,
+    scan_flag_updates: &mut BTreeMap<String, Vec<String>>,
+    warnings: &mut Vec<String>,
+) {
+    if scanned_flags == recorded_flags {
+        return;
+    }
+    if persist_scan_flags {
+        scan_flag_updates.insert(mount.to_string(), scanned_flags);
+    } else {
+        warnings.push(format!(
+            "spool `@{mount}` scan_flags in spools.toml differ from hydrated blob ({} flag(s)); run `autocrank spool fetch {mount}` to refresh",
+            scanned_flags.len()
+        ));
+    }
+}
+
+pub(crate) async fn spool_fetch_in(
+    root: &Path,
+    store_root: &Path,
+    mount_filter: Option<&str>,
+    from_dirs: &[PathBuf],
+    offline: bool,
+    persist_scan_flags: bool,
 ) -> Result<SpoolFetchReport> {
     let ws = Workspace::load(root)?;
     if let Some(m) = mount_filter
@@ -372,42 +476,86 @@ pub async fn spool_fetch(
         bail!("cannot fetch spools while `spools.toml` has errors: {err}");
     }
     let mut report = SpoolFetchReport::default();
+    let mut scan_flag_updates: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (mount, m) in &ws.spools.config.spools {
         if mount_filter.is_some_and(|f| f != mount) {
             continue;
         }
-        if let Some(blob) = find_hydrated_spool_blob(&m.file_sha256)
-            && hash_file_sha256(&blob).ok().as_deref() == Some(m.file_sha256.as_str())
+        if let Some(existing_blob) =
+            crate::spool::store::find_hydrated_spool_blob_in(store_root, &m.file_sha256)
+            && hash_file_sha256(&existing_blob).ok().as_deref() == Some(m.file_sha256.as_str())
         {
+            let expected_ch = m.content_hash.clone();
+            let expected_name = m.pack_name.clone();
+            let expected_kind = m.kind.clone();
+            let mount_owned = mount.clone();
+            let scan_flags = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                let (mf, scan_flags, _) = validate_spool_blob(&existing_blob)?;
+                verify_hydrated_manifest_matches(
+                    &mount_owned,
+                    &expected_name,
+                    &expected_kind,
+                    &expected_ch,
+                    &mf,
+                )?;
+                Ok(scan_flags)
+            })
+            .await
+            .map_err(|e| anyhow!("spool fetch verify task failed: {e}"))??;
+            record_hydrated_scan_flags(
+                mount,
+                &m.scan_flags,
+                scan_flags,
+                persist_scan_flags,
+                &mut scan_flag_updates,
+                &mut report.warnings,
+            );
             report.already_hydrated.push(mount.clone());
             continue;
         }
         let mut hydrated = false;
         for dir in from_dirs {
-            if let Some(found) = find_local_spool_by_sha256(dir, &m.file_sha256) {
-                let expected_file_sha = m.file_sha256.clone();
-                let expected_ch = m.content_hash.clone();
-                let res = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let (sha, staged) = stage_spool_file(&found)?;
-                    if sha != expected_file_sha {
-                        bail!(
-                            "staged local spool file_sha256 mismatch (expected `{expected_file_sha}`, got `{sha}`)"
-                        );
-                    }
-                    let (mf, _, _) = validate_spool_blob(staged.path())?;
-                    if mf.content_hash != expected_ch {
-                        bail!("staged local spool content_hash mismatch");
-                    }
-                    commit_staged_spool(staged, &sha)?;
-                    Ok(())
-                })
-                .await
-                .map_err(|e| anyhow!("spool fetch verify task failed: {e}"))?;
-                if res.is_ok() {
-                    report.hydrated_local.push(mount.clone());
-                    hydrated = true;
-                    break;
+            let Some(found) = find_local_spool_by_sha256(dir, &m.file_sha256) else {
+                continue;
+            };
+            let expected_file_sha = m.file_sha256.clone();
+            let expected_ch = m.content_hash.clone();
+            let expected_name = m.pack_name.clone();
+            let expected_kind = m.kind.clone();
+            let mount_owned = mount.clone();
+            let store_owned = store_root.to_path_buf();
+            let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                let (sha, staged) = crate::spool::store::stage_spool_file_in(&store_owned, &found)?;
+                if sha != expected_file_sha {
+                    bail!(
+                        "staged local spool file_sha256 mismatch (expected `{expected_file_sha}`, got `{sha}`)"
+                    );
                 }
+                let (mf, scan_flags, _) = validate_spool_blob(staged.path())?;
+                verify_hydrated_manifest_matches(
+                    &mount_owned,
+                    &expected_name,
+                    &expected_kind,
+                    &expected_ch,
+                    &mf,
+                )?;
+                crate::spool::store::commit_staged_spool_in(&store_owned, staged, &sha)?;
+                Ok(scan_flags)
+            })
+            .await
+            .map_err(|e| anyhow!("spool fetch verify task failed: {e}"))?;
+            if let Ok(scan_flags) = res {
+                record_hydrated_scan_flags(
+                    mount,
+                    &m.scan_flags,
+                    scan_flags,
+                    persist_scan_flags,
+                    &mut scan_flag_updates,
+                    &mut report.warnings,
+                );
+                report.hydrated_local.push(mount.clone());
+                hydrated = true;
+                break;
             }
         }
         if hydrated {
@@ -415,31 +563,49 @@ pub async fn spool_fetch(
         }
         if !offline {
             for url in &m.sources {
-                if let Ok((sha, staged)) = stage_spool_url(url, Some(&m.file_sha256)).await {
-                    let expected_ch = m.content_hash.clone();
-                    let ok = tokio::task::spawn_blocking(move || -> Result<()> {
-                        let (mf, _, _) = validate_spool_blob(staged.path())?;
-                        if mf.content_hash != expected_ch {
-                            bail!("staged remote spool content_hash mismatch");
-                        }
-                        commit_staged_spool(staged, &sha)?;
-                        Ok(())
-                    })
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some();
-                    if ok {
-                        report.hydrated_remote.push(mount.clone());
-                        hydrated = true;
-                        break;
-                    }
+                let Ok((sha, staged)) = stage_spool_url(url, Some(&m.file_sha256)).await else {
+                    continue;
+                };
+                let expected_ch = m.content_hash.clone();
+                let expected_name = m.pack_name.clone();
+                let expected_kind = m.kind.clone();
+                let mount_owned = mount.clone();
+                let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                    let (mf, scan_flags, _) = validate_spool_blob(staged.path())?;
+                    verify_hydrated_manifest_matches(
+                        &mount_owned,
+                        &expected_name,
+                        &expected_kind,
+                        &expected_ch,
+                        &mf,
+                    )?;
+                    commit_staged_spool(staged, &sha)?;
+                    Ok(scan_flags)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+                if let Some(scan_flags) = res {
+                    record_hydrated_scan_flags(
+                        mount,
+                        &m.scan_flags,
+                        scan_flags,
+                        persist_scan_flags,
+                        &mut scan_flag_updates,
+                        &mut report.warnings,
+                    );
+                    report.hydrated_remote.push(mount.clone());
+                    hydrated = true;
+                    break;
                 }
             }
         }
         if !hydrated {
             report.missing.push((mount.clone(), m.file_sha256.clone()));
         }
+    }
+    if persist_scan_flags {
+        persist_hydrated_scan_flags(root, &scan_flag_updates)?;
     }
     Ok(report)
 }
