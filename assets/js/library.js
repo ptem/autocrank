@@ -1335,7 +1335,7 @@
       bodyHtml = '<table class="lib-src-table"><thead><tr>'
         + '<th style="width:32px"><input type="checkbox" class="lib-chk" id="lib-select-all-vis" data-act="toggle-vis-sel"' + (allChecked ? " checked" : "") + ' aria-label="Select all visible" /></th>'
         + '<th style="width:76px">Ref</th><th>Title &amp; Authors</th><th style="width:60px">Year</th>'
-        + '<th style="width:220px">Status</th><th style="width:128px;text-align:right">Open</th>'
+        + '<th style="width:320px">Status</th><th style="width:128px;text-align:right">Open</th>'
         + "</tr></thead><tbody>"
         + flat.map(function (entry) {
             var s = entry.src, h = entry.h;

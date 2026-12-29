@@ -205,7 +205,7 @@ pub(super) fn fmt_scheme(cs: ColorScheme) -> &'static str {
 pub(super) fn fmt_editor(ed: EditorDefault) -> &'static str {
     match ed {
         EditorDefault::Auto => "Auto",
-        EditorDefault::Preview => "Preview",
+        EditorDefault::Preview => "Read",
         EditorDefault::Split => "Split",
     }
 }

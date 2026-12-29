@@ -676,8 +676,17 @@ fn render_board_diag_strip(diagnostics: &[String]) -> String {
     } else {
         "workspace issues"
     };
+    if count == 1 {
+        return format!(
+            r#"  <div class="cb-diag-strip small t-err" role="alert" title="{tip}"><span class="cb-diag-text"><strong>1 workspace issue:</strong> {first}</span></div>"#
+        );
+    }
+    let items: String = unique
+        .iter()
+        .map(|d| format!("<li>{}</li>", escape_html(d)))
+        .collect();
     format!(
-        r#"  <div class="cb-diag-strip small t-err" role="alert" title="{tip}"><span class="cb-diag-text"><strong>{count} {issue_word}:</strong> {first}{extra}</span></div>"#
+        r#"  <details class="cb-diag-strip small t-err" role="alert" title="{tip}"><summary class="cb-diag-text" style="cursor:pointer;list-style:none"><strong>{count} {issue_word}:</strong> {first}{extra}</summary><ul class="cm-diag-list" style="margin:6px 0 2px;padding-left:18px">{items}</ul></details>"#
     )
 }
 

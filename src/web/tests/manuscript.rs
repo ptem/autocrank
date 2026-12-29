@@ -1137,7 +1137,7 @@ async fn card_modal_endpoint_tooltips_and_fisheye_collapse_markup() {
     assert!(modal_html.contains("Proof"));
     assert!(modal_html.contains("Notes"));
     assert!(modal_html.contains("Safe to edit anytime"));
-    assert!(modal_html.contains("Bound checks (1)"));
+    assert!(modal_html.contains("Check scripts (1)"));
     assert!(modal_html.contains("sanity-1"));
     assert!(modal_html.contains(r#"data-card-modal="t1/base-lemma""#));
     assert!(modal_html.contains(r#"href="/t/t2/graph?select=cross-corollary""#));

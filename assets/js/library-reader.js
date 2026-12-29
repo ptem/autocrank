@@ -898,14 +898,14 @@
     var discardCnt = st.selectedVerifyDiscard ? st.selectedVerifyDiscard.size : 0;
     var footerHtml = '<div class="lib-verify-foot">'
       + '<div class="lib-verify-foot-left">'
-      + "<span>" + totalStaged + " of " + L.totalPending() + " queued &middot; Source " + (curIdx + 1) + " of " + qPapers.length + "</span>"
+      + "<span>" + totalStaged + " of " + L.totalPending() + " selected &middot; Source " + (curIdx + 1) + " of " + qPapers.length + "</span>"
       + (nextUnfinished ? '<button type="button" class="lib-txt-link live" data-vpaper="' + esc(nextUnfinished.id) + '">Next source: ' + esc(nextUnfinished._ref || nextUnfinished.id) + " &rarr;</button>"
-          : (totalStaged > 0 ? '<button type="button" class="lib-txt-link live" data-act="open-precommit">All sources reviewed &middot; Review &amp; sign &rarr;</button>' : ""))
+          : (totalStaged > 0 ? '<button type="button" class="lib-txt-link live" data-act="open-precommit">All sources reviewed &middot; Sign selected &rarr;</button>' : ""))
       + "</div>"
       + '<div class="lib-btn-row">'
       + '<span id="lib-verify-discard-slot">' + L.renderVerifyDiscardBtnHtml(discardCnt, st.readOnly) + "</span>"
       + (totalStaged ? '<button type="button" class="ctrl-xs ghost" data-act="clear-staged">Unstage all</button>' : "")
-      + (!st.readOnly ? '<button type="button" class="ctrl-sm primary" id="lib-verify-commit-btn"' + (totalStaged ? "" : " disabled") + ' data-act="open-precommit">Review &amp; sign (' + totalStaged + ")</button>" : "")
+      + (!st.readOnly ? '<button type="button" class="ctrl-sm primary" id="lib-verify-commit-btn"' + (totalStaged ? "" : " disabled") + ' data-act="open-precommit">Sign selected (' + totalStaged + ")</button>" : "")
       + "</div></div>";
 
     return '<div class="lib-workspace-col"><div class="lib-workspace-inner">' + leftRail

@@ -163,7 +163,7 @@ fn render_workbench_and_board_blocks(
     let slug_ex_a = format_model_label("claude-opus-4-6-20260401", false);
     let slug_ex_b = format_model_label("gpt-5.4-high-reasoning-2026", false);
     let slug_desc = format!(
-        "Compact names (<code>{slug_ex_a}</code>, <code>{slug_ex_b}</code>) on cards and runners; full dated slugs stay in tooltips and <code>/stats</code>."
+        "Compact names (<code>{slug_ex_a}</code>, <code>{slug_ex_b}</code>) on cards and runners; full dated slugs stay in tooltips and Stats."
     );
     let grp_ctrl = tristate_bool_radios(
         "board_group_sources",
@@ -196,18 +196,18 @@ fn render_workbench_and_board_blocks(
         Some("editor_default"),
         RowOverrideState::for_local(is_repo, repo_cfg.editor_default.is_some()),
         "Default editor layout",
-        Some("Auto opens Preview below 1720px and Split on ultrawide monitors in Lab."),
+        Some("Auto opens Read below 1720px and Split on ultrawide monitors in Lab."),
         &ed_ctrl,
-        "default editor layout lab auto preview split",
+        "default editor layout lab auto read preview split",
         "",
     );
     let r_width = render_inline_row(
         Some("preview_width"),
         RowOverrideState::for_local(is_repo, repo_cfg.preview_width.is_some()),
-        "Preview text width",
+        "Read text width",
         Some("Line measure for rendered mathematical prose in Lab."),
         &pw_ctrl,
-        "preview text width sizing measure 76ch 104ch standard wide full prose layout",
+        "read preview text width sizing measure 76ch 104ch standard wide full prose layout",
         "",
     );
     let r_slugs = render_inline_row(
@@ -1065,7 +1065,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         RowOverrideState::for_local(is_repo, repo_cfg.sync_auto_check_secs.is_some()),
         "Sync upstream check interval",
         Some(
-            "Runs a non-blocking <code>git fetch --prune</code> when opening <code>/sync</code> if the last check is older than this interval.",
+            "Runs a non-blocking <code>git fetch --prune</code> when opening Sync if the last check is older than this interval.",
         ),
         &sync_ctrl,
         "sync upstream auto check interval git fetch prune manual minutes polling",

@@ -104,7 +104,7 @@ impl EffectiveExcerptStatus {
             Self::ModifiedAfterVerify => "modified",
             Self::UnreadableReceipt => "invalid receipt",
             Self::MissingReceipt => "missing receipt",
-            Self::OcrUnverified => "ocr_unverified",
+            Self::OcrUnverified => "OCR unverified",
             Self::Draft => "draft",
             Self::Missing => "missing",
         }

@@ -734,6 +734,7 @@
         }
       }
       inspBlockers.setAttribute("title", inspBlockers.textContent);
+      if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(inspBlockers);
       var domHref = nodeById[activeId] && nodeById[activeId].querySelector("a.cb-open-link") && nodeById[activeId].querySelector("a.cb-open-link").getAttribute("href");
       var href = domHref || info.href;
       var modalRef = (!DATA.staticExport && (info.kind === "card" || info.kind === "dead_end") && info.thread && info.slug) ? (info.thread + "/" + info.slug) : "";

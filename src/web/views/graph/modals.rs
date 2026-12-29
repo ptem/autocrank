@@ -165,7 +165,7 @@ pub(super) fn render_board_swarm_modal(
     <button type="button" id="cb-swarm-modal-close" class="cb-modal-close" aria-label="Close">&times;</button>
   </div>
   <form id="cb-swarm-form" class="cb-modal-body">
-    <div class="small muted">Runs one bounded cook + blind referee pass per selected claim in isolated git worktrees. Clean passes auto-land sequentially; gaps and conflicts keep their branches intact.</div>
+    <div class="small muted">Unattended batch runner: runs one bounded prove + blind referee pass per selected claim in isolated git worktrees. Clean passes auto-land sequentially; gaps and conflicts keep their branches intact.</div>
     <div id="cb-swarm-preflight" class="cb-swarm-preflight" hidden>
       <div class="cb-swarm-preflight-head">
         <span id="cb-swarm-preflight-status" class="cb-swarm-preflight-status">Checking environment &amp; models&hellip;</span>

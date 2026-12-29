@@ -211,7 +211,7 @@ pub fn summarize_ledger(entries: &[RunLedgerEntry]) -> LedgerSummary {
 pub fn format_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.2}M", n as f64 / 1_000_000.0)
-    } else if n >= 10_000 {
+    } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
@@ -1721,7 +1721,8 @@ mod tests {
         let empty_sum = summarize_ledger(&[]);
         assert!(render_stats_table(&empty_sum, None).contains("No local run ledger entries"));
         assert_eq!(format_tokens(0), "0");
-        assert_eq!(format_tokens(9_999), "9999");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(5_800), "5.8k");
         assert_eq!(format_tokens(12_500), "12.5k");
         assert_eq!(format_tokens(2_500_000), "2.50M");
         assert_eq!(format_duration_ms(450), "450ms");

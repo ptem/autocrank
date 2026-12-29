@@ -570,10 +570,11 @@ pub async fn inspect_git_preflight(
     let mut target_dirty_by_card: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if !has_head {
+        let n = stageable_paths.len();
+        let file_w = if n == 1 { "file" } else { "files" };
         let hint = if can_one_click_commit {
             format!(
-                "Click 'Commit workspace changes' to create the initial commit ({} file(s)), or run `git add -A && git commit -m init`.",
-                stageable_paths.len()
+                "Click \"Commit workspace ({n})\" to create the initial commit ({n} {file_w}), or run `git add -A && git commit -m init`."
             )
         } else if !identity_configured {
             "Configure Git identity (`git config --global user.name \"Your Name\"` and `user.email`), then create an initial commit.".into()
@@ -614,10 +615,11 @@ pub async fn inspect_git_preflight(
         target_dirty_cards = affected_cards_set.into_iter().collect();
 
         if !target_dirty_paths.is_empty() {
+            let n = stageable_paths.len();
+            let file_w = if n == 1 { "file" } else { "files" };
             let hint = if can_one_click_commit {
                 format!(
-                    "Click 'Commit workspace changes' to commit {} workspace file(s), or commit manually in Git.",
-                    stageable_paths.len()
+                    "Click \"Commit workspace ({n})\" to commit {n} workspace {file_w}, or commit manually in Git."
                 )
             } else if !identity_configured {
                 "Configure Git identity (`git config --global user.name \"Your Name\"` and `user.email`), then commit your changes.".into()
@@ -636,10 +638,11 @@ pub async fn inspect_git_preflight(
         }
 
         if !stageable_paths.is_empty() {
+            let n = stageable_paths.len();
+            let file_w = if n == 1 { "file" } else { "files" };
             let autoland_hint = if can_one_click_commit {
                 format!(
-                    "Click 'Commit workspace changes' ({} file(s)), commit manually, or uncheck Auto-land.",
-                    stageable_paths.len()
+                    "Click \"Commit workspace ({n})\" ({n} {file_w}), commit manually, or uncheck Auto-land."
                 )
             } else if !identity_configured {
                 "Configure Git identity and commit manually, or uncheck Auto-land.".into()
@@ -662,11 +665,12 @@ pub async fn inspect_git_preflight(
                 .cloned()
                 .collect();
             if !other_dirty.is_empty() {
+                let n_other = other_dirty.len();
+                let other_w = if n_other == 1 { "file" } else { "files" };
                 warnings.push(PreflightIssue {
                     code: "git_uncommitted_other".into(),
                     message: format!(
-                        "Working tree has {} unrelated uncommitted workspace file(s) ({}); isolated worktrees run from HEAD.",
-                        other_dirty.len(),
+                        "Working tree has {n_other} unrelated uncommitted workspace {other_w} ({}); isolated worktrees run from HEAD.",
                         summarize_paths(&other_dirty, 3)
                     ),
                     fix_hint: Some(

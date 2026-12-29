@@ -122,9 +122,10 @@ fn render_checks_pane(
 
     let mut checks_html = String::new();
     let accept_all_btn = if !ro && !clean_slots.is_empty() {
+        let n = clean_slots.len();
+        let noun = if n == 1 { "update" } else { "updates" };
         format!(
-            r#"<button type="button" class="btn ms-xs" data-ms-accept-clean="1" title="Fast-forward all cleanly updated cards in the manuscript">Accept {} clean</button>"#,
-            clean_slots.len()
+            r#"<button type="button" class="btn ms-xs" data-ms-accept-clean="1" title="Fast-forward all cleanly updated cards in the manuscript">Apply {n} clean {noun}</button>"#
         )
     } else {
         format!(

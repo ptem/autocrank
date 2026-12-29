@@ -145,8 +145,13 @@
   function applySashWidth(dlg) {
     var grid = dlg && dlg.querySelector("#cm-grid");
     if (!grid) return;
+    var isCodeTab = activeTab === "lean" || activeTab === "diff";
     grid.classList.toggle("is-expanded-right", expandedRight);
-    if (!expandedRight) grid.style.setProperty("--cm-right-w", rightW + "px");
+    grid.classList.toggle("is-code-tab", isCodeTab);
+    if (!expandedRight) {
+      var effW = isCodeTab ? Math.max(rightW, 560) : rightW;
+      grid.style.setProperty("--cm-right-w", effW + "px");
+    }
   }
 
   function setActiveTab(dlg, name) {
@@ -172,8 +177,8 @@
       expBtn.hidden = !expandable;
       if (!expandable) expandedRight = false;
       expBtn.textContent = expandedRight ? "Split" : "Expand";
-      applySashWidth(dlg);
     }
+    applySashWidth(dlg);
     if (name === "diff") {
       var ed = editorApi();
       if (!(ed && ed.isShowingConflictDiff && ed.isShowingConflictDiff())) {

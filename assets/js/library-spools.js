@@ -590,8 +590,8 @@
     if (ui.loadingSearch && ui.hits.length) {
       countTxt += " · updating…";
     }
-    return '<div class="lib-spool-summary">'
-      + '<span class="mono small muted truncate">' + esc(countTxt) + "</span>"
+    return '<div class="lib-spool-summary" title="Spools are mounted read-only external reference packs. Type @ in any editor to cite them.">'
+      + '<span class="mono small muted truncate">' + esc(countTxt) + ' &middot; Read-only reference packs (type @ to cite)</span>'
       + (hasFilter ? '<button type="button" class="lib-txt-link" data-spool-clear-filters="1">Clear</button>' : "")
       + "</div>";
   }

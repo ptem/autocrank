@@ -83,7 +83,7 @@ GEOMETRY_JS = r"""
       const br = bar.getBoundingClientRect();
       if (br.width <= 0 || br.height <= 0) continue;
       const hs = [];
-      for (const el of bar.querySelectorAll(':scope > button, :scope > .btn, :scope > select, :scope > .seg, :scope > input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="hidden"]), :scope > .cb-hud-zoom')) {
+      for (const el of bar.querySelectorAll(':scope > button, :scope > .btn, :scope > select, :scope > .seg, :scope > .ms-seg, :scope > .lib-search-wrap > input, :scope > input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="hidden"]), :scope > .cb-hud-zoom')) {
         if (el.classList.contains('cb-modal-close')) continue;
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;

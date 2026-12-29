@@ -592,7 +592,7 @@ async fn dead_end_cards_board_workbench_and_preview_render() {
 
     // 2. Card Studio Modal rendering of dead-branch shows CX WITNESS (not Stale/FAIL) and omits Statement fidelity check
     let wb_dead_html = app.get_ok("/t/t1/c/dead-branch/modal").await;
-    assert!(wb_dead_html.contains("CX WITNESS"));
+    assert!(wb_dead_html.contains("COUNTEREXAMPLE"));
     assert!(!wb_dead_html.contains("Statement fidelity check"));
     assert!(wb_dead_html.contains("Branched from"));
     assert!(wb_dead_html.contains("Targets"));

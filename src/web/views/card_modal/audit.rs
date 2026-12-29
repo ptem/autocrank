@@ -170,7 +170,7 @@ fn check_row_status(
                 && ch.kind == CheckKind::Falsification =>
         {
             if crate::model::is_dead_end_cx_witness_receipt(CardKind::DeadEnd, r) {
-                ("mute", "CX WITNESS".to_string(), true)
+                ("mute", "COUNTEREXAMPLE".to_string(), true)
             } else if r.passed {
                 ("warn", "NO CX".to_string(), false)
             } else if r.is_runner_error() {
@@ -349,7 +349,7 @@ fn render_checks_section(ctx: &CardModalCtx<'_>) -> String {
 
     format!(
         r#"<div class="cm-hr-sec">
-  <div class="cm-hr-head"><span class="cm-hr-lbl">Bound checks ({})</span></div>
+  <div class="cm-hr-head"><span class="cm-hr-lbl">Check scripts ({})</span></div>
   {rows}
 </div>"#,
         ctx.doc.frontmatter.checks.len()
@@ -716,6 +716,63 @@ fn render_audit_conv_row(key: &str, cv: &crate::model::Convention) -> String {
     )
 }
 
+fn wrap_source_chip(link: String, flags: &str) -> String {
+    if flags.is_empty() {
+        link
+    } else {
+        format!(r#"<div style="flex:1 1 100%">{link}{flags}</div>"#)
+    }
+}
+
+fn render_audited_excerpt_group(ctx: &CardModalCtx<'_>, lib_thread: Option<&str>) -> String {
+    let Some(aud_raw) = ctx.doc.frontmatter.audited_excerpt.as_deref() else {
+        return String::new();
+    };
+    let (sid, ex_opt) = parse_source_ref(aud_raw);
+    let exists = match ex_opt {
+        Some(ex) => ctx
+            .ws
+            .library
+            .excerpts
+            .get(sid)
+            .is_some_and(|m| m.contains_key(ex)),
+        None => ctx.ws.library.index.sources.contains_key(sid),
+    };
+    let chip_html = if exists {
+        let href = match ex_opt {
+            Some(ex) => urls::library_excerpt_url(sid, ex, lib_thread),
+            None => urls::library_source_url(sid, lib_thread),
+        };
+        let tone = ex_opt
+            .and_then(|ex| {
+                ctx.ws
+                    .library
+                    .excerpts
+                    .get(sid)
+                    .and_then(|m| m.get(ex))
+                    .map(|ed| crate::graph::excerpt_status_glyph(&ctx.ws.library, sid, ex, ed).tone)
+            })
+            .unwrap_or("mute");
+        let aud_flags = crate::web::views::source_flags::source_scan_flags_for(ctx.ws, sid);
+        wrap_source_chip(
+            format!(
+                r#"<a class="cm-chip-link" href="{}" title="Open audited excerpt in Library"><span class="st-dot {tone}"></span><span>{}</span></a>"#,
+                escape_html(&href),
+                escape_html(aud_raw),
+            ),
+            &aud_flags,
+        )
+    } else {
+        format!(
+            r#"<span class="cm-chip-link" title="Missing audited excerpt"><span class="st-dot err"></span><code>{}</code></span>"#,
+            escape_html(aud_raw),
+        )
+    };
+    format!(
+        r#"<div class="cm-chip-group"><div class="xs muted">Audits excerpt</div><div class="cm-chip-list">{chip_html}</div></div>"#
+    )
+}
+
 fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
     let is_dead = ctx.doc.frontmatter.kind == CardKind::DeadEnd;
     let is_static = ctx.mode.is_static_export();
@@ -746,52 +803,7 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         )
     };
 
-    let mut groups = String::new();
-
-    if let Some(aud_raw) = ctx.doc.frontmatter.audited_excerpt.as_deref() {
-        let (sid, ex_opt) = parse_source_ref(aud_raw);
-        let exists = match ex_opt {
-            Some(ex) => ctx
-                .ws
-                .library
-                .excerpts
-                .get(sid)
-                .is_some_and(|m| m.contains_key(ex)),
-            None => ctx.ws.library.index.sources.contains_key(sid),
-        };
-        let chip_html = if exists {
-            let href = match ex_opt {
-                Some(ex) => urls::library_excerpt_url(sid, ex, lib_thread),
-                None => urls::library_source_url(sid, lib_thread),
-            };
-            let tone = ex_opt
-                .and_then(|ex| {
-                    ctx.ws
-                        .library
-                        .excerpts
-                        .get(sid)
-                        .and_then(|m| m.get(ex))
-                        .map(|ed| {
-                            crate::graph::excerpt_status_glyph(&ctx.ws.library, sid, ex, ed).tone
-                        })
-                })
-                .unwrap_or("mute");
-            let aud_flags = crate::web::views::source_flags::source_scan_flags_for(ctx.ws, sid);
-            format!(
-                r#"<a class="cm-chip-link" href="{}" title="Open audited excerpt in Library"><span class="st-dot {tone}"></span><span>{}</span>{aud_flags}</a>"#,
-                escape_html(&href),
-                escape_html(aud_raw),
-            )
-        } else {
-            format!(
-                r#"<span class="cm-chip-link" title="Missing audited excerpt"><span class="st-dot err"></span><code>{}</code></span>"#,
-                escape_html(aud_raw),
-            )
-        };
-        groups.push_str(&format!(
-            r#"<div class="cm-chip-group"><div class="xs muted">Audits excerpt</div><div class="cm-chip-list">{chip_html}</div></div>"#,
-        ));
-    }
+    let mut groups = render_audited_excerpt_group(ctx, lib_thread);
 
     let from_card_key = (!is_static).then(|| format!("{}/{}", ctx.td.slug, ctx.card_id));
 
@@ -887,10 +899,13 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
                         None,
                         from_card_key.as_deref(),
                     );
-                    format!(
-                        r#"<a class="cm-chip-link{susp_cls}" href="{}" title="Open source in Library"><span class="st-dot {dot_tone}"></span><span>{}</span>{flags}</a>"#,
-                        escape_html(&href),
-                        escape_html(raw),
+                    wrap_source_chip(
+                        format!(
+                            r#"<a class="cm-chip-link{susp_cls}" href="{}" title="Open source in Library"><span class="st-dot {dot_tone}"></span><span>{}</span></a>"#,
+                            escape_html(&href),
+                            escape_html(raw),
+                        ),
+                        &flags,
                     )
                 } else {
                     format!(
@@ -902,10 +917,13 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
                 || ctx.ws.library.excerpts.contains_key(sid)
             {
                 let href = urls::library_source_url(sid, lib_thread);
-                format!(
-                    r#"<a class="cm-chip-link" href="{}" title="Open source in Library"><span class="st-dot mute"></span><span>{}</span>{flags}</a>"#,
-                    escape_html(&href),
-                    escape_html(raw),
+                wrap_source_chip(
+                    format!(
+                        r#"<a class="cm-chip-link" href="{}" title="Open source in Library"><span class="st-dot mute"></span><span>{}</span></a>"#,
+                        escape_html(&href),
+                        escape_html(raw),
+                    ),
+                    &flags,
                 )
             } else if ctx.td.sources.sources.contains_key(sid) {
                 let href = format!("/t/{}/ledger", escape_html(&ctx.td.slug));
@@ -1075,7 +1093,7 @@ fn render_properties_section(ctx: &CardModalCtx<'_>) -> String {
             <option value="claim"{}>claim</option>
             <option value="definition"{}>definition</option>
             <option value="example"{}>example</option>
-            <option value="dead_end"{}>dead_end</option>
+            <option value="dead_end"{}>dead end</option>
           </select>
         </div>
         <div class="cm-prop-cell">

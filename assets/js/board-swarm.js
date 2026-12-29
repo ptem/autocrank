@@ -812,12 +812,13 @@
         });
         if (selDirtyPaths.length) {
           hasTargetDirtyBlocker = true;
+          var nStage = (git.stageable_paths || []).length;
           var hint = serverTargetHint || (git.can_one_click_commit
-            ? ("Click 'Commit workspace changes' to commit " + (git.stageable_paths || []).length + " workspace file(s), or commit manually in Git.")
+            ? ('Click "Commit workspace (' + nStage + ')" to commit ' + nStage + " workspace " + (nStage === 1 ? "file" : "files") + ", or commit manually in Git.")
             : "Commit or stash your uncommitted changes before launching.");
           blockers.push({
             code: "git_uncommitted_targets",
-            message: "Uncommitted changes affect selected target(s) (" + summarizePathsJS(selDirtyPaths, 3) + "): isolated worktrees branch from HEAD and would miss them.",
+            message: "Uncommitted changes affect selected " + (selDirtyPaths.length === 1 ? "target" : "targets") + " (" + summarizePathsJS(selDirtyPaths, 3) + "): isolated worktrees branch from HEAD and would miss them.",
             fix_hint: hint
           });
         }
@@ -831,7 +832,7 @@
           if (otherDirty.length) {
             warnings.push({
               code: "git_uncommitted_other",
-              message: "Working tree has " + otherDirty.length + " unrelated uncommitted workspace file(s) (" + summarizePathsJS(otherDirty, 3) + "); isolated worktrees run from HEAD.",
+              message: "Working tree has " + otherDirty.length + " unrelated uncommitted workspace " + (otherDirty.length === 1 ? "file" : "files") + " (" + summarizePathsJS(otherDirty, 3) + "); isolated worktrees run from HEAD.",
               fix_hint: "Commit workspace changes if you want worktrees to include them."
             });
           }

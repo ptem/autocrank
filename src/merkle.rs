@@ -2402,7 +2402,7 @@ fn classify_epistemic_state(
             if ev.has_failed_check {
                 failed_check_label("Dead end", ev.has_check_error)
             } else if ev.has_failed_falsify || ev.has_passed_sanity {
-                ("Dead end (cx witness)".into(), BadgeTone::Muted, false)
+                ("Dead end (counterexample)".into(), BadgeTone::Muted, false)
             } else {
                 ("Dead end".into(), BadgeTone::Muted, false)
             }
@@ -5491,7 +5491,7 @@ Formal.
         let ws_eval = evaluate_workspace(&ws);
         let db_st = ws_eval.card("t1", "dead-branch").unwrap();
         assert_eq!(db_st.state, EpistemicState::DeadEnd);
-        assert_eq!(db_st.label, "Dead end (cx witness)");
+        assert_eq!(db_st.label, "Dead end (counterexample)");
         assert!(!db_st.has_failed_check);
         assert_eq!(crate::graph::card_status_glyph(db_st).quiet_code, "cx");
         assert_eq!(

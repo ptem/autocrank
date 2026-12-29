@@ -217,7 +217,15 @@ fn render_header(ctx: &CardModalCtx<'_>, is_static_page: bool) -> String {
     let t_esc = escape_html(&ctx.td.slug);
     let c_esc = escape_html(ctx.card_id);
     let title_esc = escape_html(&ctx.doc.frontmatter.title);
-    let state_esc = escape_html(&ctx.st.label);
+    let state_label = if ctx.st.statement_lock_broken {
+        ctx.st
+            .label
+            .strip_suffix(" [lock broken]")
+            .unwrap_or(&ctx.st.label)
+    } else {
+        ctx.st.label.as_str()
+    };
+    let state_esc = escape_html(state_label);
     let hash_esc = escape_html(&ctx.st.short_hash);
 
     let back_btn = if is_static_page {
@@ -414,6 +422,7 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
     };
     let t_esc = escape_html(&ctx.td.slug);
     let c_esc = escape_html(ctx.card_id);
+    let card_key_slash = format!("{}/{}", ctx.td.slug, ctx.card_id);
     let diags_html = if !ctx.ws_eval.diagnostics.is_empty() {
         let mut seen = std::collections::HashSet::new();
         let unique: Vec<&str> = ctx
@@ -423,21 +432,43 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
             .map(String::as_str)
             .filter(|d| seen.insert(*d))
             .collect();
-        if unique.len() == 1 {
-            format!(
-                r#"<div class="alert warning cm-diag-bar"><strong>Workspace diagnostic:</strong> {}</div>"#,
-                escape_html(unique[0])
-            )
-        } else {
-            let items: String = unique
+        let (local_diags, other_diags): (Vec<&str>, Vec<&str>) = unique
+            .into_iter()
+            .partition(|d| d.contains(&card_key_slash) || d.contains(ctx.card_id));
+        let mut parts = String::new();
+        if !local_diags.is_empty() {
+            if local_diags.len() == 1 {
+                parts.push_str(&format!(
+                    r#"<div><strong>Workspace diagnostic:</strong> {}</div>"#,
+                    escape_html(local_diags[0])
+                ));
+            } else {
+                let items: String = local_diags
+                    .iter()
+                    .map(|d| format!("<li>{}</li>", escape_html(d)))
+                    .collect();
+                parts.push_str(&format!(
+                    r#"<div><strong>Workspace diagnostics ({})</strong><ul class="cm-diag-list">{items}</ul></div>"#,
+                    local_diags.len()
+                ));
+            }
+        }
+        if !other_diags.is_empty() {
+            let items: String = other_diags
                 .iter()
                 .map(|d| format!("<li>{}</li>", escape_html(d)))
                 .collect();
-            format!(
-                r#"<div class="alert warning cm-diag-bar"><strong>Workspace diagnostics ({})</strong><ul class="cm-diag-list">{items}</ul></div>"#,
-                unique.len()
-            )
+            let noun = if other_diags.len() == 1 {
+                "other workspace diagnostic"
+            } else {
+                "other workspace diagnostics"
+            };
+            parts.push_str(&format!(
+                r#"<details class="cm-diag-other"><summary class="small" style="cursor:pointer">{} {noun}</summary><ul class="cm-diag-list">{items}</ul></details>"#,
+                other_diags.len()
+            ));
         }
+        format!(r#"<div class="alert warning cm-diag-bar">{parts}</div>"#)
     } else {
         String::new()
     };

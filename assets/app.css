@@ -1670,13 +1670,13 @@ html[data-theme="balmer"] .settings-nav-item.active {
 .settings-ovr-count {
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--live);
+  color: var(--chrome-live);
 }
 .settings-ovr-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--live);
+  background: var(--chrome-live);
   flex: 0 0 auto;
 }
 
@@ -2292,10 +2292,11 @@ input[type="text"].settings-cap-input.is-invalid {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
-  margin-top: 7px;
-  min-height: 24px;
-  font-size: 13px;
+  gap: 3px 8px;
+  margin-top: 5px;
+  min-height: 22px;
+  font-size: 12px;
+  line-height: 1.35;
   font-weight: 500;
 }
 .stats-outcome {
@@ -3141,6 +3142,9 @@ button.btn-ghost:hover, .btn.btn-ghost:hover {
 
 /* Dense 28px control scale in toolbars, sidebars, modal rows, and inline bars */
 .ctrl-sm,
+input[type="text"].ctrl-sm,
+input[type="search"].ctrl-sm,
+select.ctrl-sm,
 .cb-toolbar button,
 .cb-toolbar .btn,
 .cb-toolbar select,
@@ -3477,6 +3481,9 @@ pre.log-out {
   display: flex;
   align-items: center;
   min-width: 0;
+}
+details.cb-diag-strip {
+  display: block;
 }
 .cb-diag-text {
   min-width: 0;
@@ -4538,7 +4545,7 @@ button.cb-card-title:hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@media (max-width: 1440px) {
+@media (max-width: 1180px) {
   .cb-legend-hint { display: none; }
 }
 
@@ -4886,6 +4893,7 @@ details.cb-modal-group[open] > summary.cb-modal-sec-head::before {
 /* Board Cook modal, chips & drawer (flat hairlines, no duplicate card glow) */
 .cb-swarm-modal {
   width: min(680px, calc(100vw - 32px));
+  max-height: min(92vh, 920px);
 }
 .cb-swarm-preflight {
   border: 1px solid var(--border);
@@ -7290,6 +7298,7 @@ button:disabled,
 .ms-paper-stage.is-split-pdf .ms-loom-canvas {
   margin: 0;
   max-width: none;
+  padding-left: 44px;
   padding-right: 18px;
 }
 .ms-editor-sash {
@@ -9363,6 +9372,9 @@ dialog.card-modal.is-loading .cm-body {
   grid-template-columns: minmax(320px, 1fr) 1px clamp(280px, var(--cm-right-w, 420px), calc(100% - 321px));
   overflow: hidden;
 }
+.cm-grid.is-code-tab {
+  --cm-right-w: 560px;
+}
 .cm-grid.is-expanded-right {
   grid-template-columns: 0px 0px minmax(0, 1fr);
 }
@@ -9997,8 +10009,8 @@ details.cm-disc[open] > summary .cm-chev { transform: rotate(90deg); }
 .cm-conv-list { display: flex; flex-direction: column; gap: 6px; }
 .cm-conv-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px;
+  grid-template-columns: minmax(52px, auto) minmax(0, 1fr);
+  gap: 12px;
   align-items: baseline;
   font-size: 12px;
   line-height: 1.45;
@@ -10533,6 +10545,7 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
   user-select: none;
 }
 .lib-src-row:hover { background: var(--card-hover); }
+.lib-src-row:only-child { grid-column: 1 / -1; border-right-color: transparent; }
 .lib-src-row.is-selected { background: var(--active-row); }
 .lib-src-chk-col { padding-top: 2px; display: flex; justify-content: center; }
 .lib-src-chk-col .lib-chk { opacity: 0.16; transition: opacity 0.1s; }

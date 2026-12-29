@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 fn outcome_tone(outcome: &str) -> &'static str {
     match outcome.to_ascii_uppercase().as_str() {
         "PASS" | "OK" | "EQUIVALENT" => "success",
-        "GAP" | "ABSTAIN" | "UNVERIFIABLE" | "NEEDS_REVISION" | "STRONGER" => "warning",
-        "FAIL" | "ERROR" | "WEAKENED" | "DIFFERENT" | "PARSE_ERROR" => "error",
+        "ABSTAIN" | "UNVERIFIABLE" | "NEEDS_REVISION" | "STRONGER" => "warning",
+        "GAP" | "FAIL" | "ERROR" | "WEAKENED" | "DIFFERENT" | "PARSE_ERROR" => "error",
         _ => "muted",
     }
 }
@@ -50,9 +50,16 @@ fn render_outcome_dots(outcomes: &BTreeMap<String, usize>) -> String {
     for k in keys {
         let count = outcomes[k];
         let tone = outcome_tone(k);
+        let disp = if k.eq_ignore_ascii_case("ok") {
+            "OK"
+        } else if k.eq_ignore_ascii_case("error") {
+            "ERROR"
+        } else {
+            k.as_str()
+        };
         parts.push(format!(
             r#"<span class="stats-outcome"><span class="rr-dot {tone}"></span><span class="tabular">{count}</span> <span class="muted">{lbl}</span></span>"#,
-            lbl = escape_html(k),
+            lbl = escape_html(disp),
         ));
     }
     parts.join(" ")
