@@ -1,66 +1,105 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 248" width="840" height="248" role="img" aria-label="Upstream change propagation in autocrank">
+  <style>
+    :root {
+      --bg: #111317;
+      --surface: #15181e;
+      --card: #181b21;
+      --border: #262b35;
+      --border-strong: #394252;
+      --fg: #e7ebf0;
+      --muted: #939eab;
+      --dim: #8792a4;
+      --accent: #60a5fa;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f7f8fa;
+        --card: #ffffff;
+        --border: #dbe0e6;
+        --border-strong: #c5cdd8;
+        --fg: #15191f;
+        --muted: #56606e;
+        --dim: #64748b;
+        --accent: #1d4ed8;
+        --ok: #15803d;
+        --warn: #b45309;
+      }
+    }
+    .bg-frame { fill: var(--bg); stroke: var(--border); }
+    .band { fill: var(--surface); stroke: var(--border); }
+    .band-dash { fill: var(--surface); stroke: var(--border); stroke-dasharray: 4 3; }
+    .card { fill: var(--card); stroke: var(--border-strong); }
+    .rule { stroke: var(--border); }
+    .accent { fill: var(--accent); }
+    .ok { fill: var(--ok); }
+    .warn { fill: var(--warn); }
+    .fg { fill: var(--fg); }
+    .muted { fill: var(--muted); }
+    .dim { fill: var(--dim); }
+    .edge-warn { fill: none; stroke: var(--warn); stroke-width: 1.5; }
+  </style>
   <defs>
     <marker id="edge-warn" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0 1 L 7 4 L 0 7 z" fill="#fbbf24"/>
-    </marker>
-    <marker id="edge-mute" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0 1 L 7 4 L 0 7 z" fill="#394252"/>
+      <path d="M 0 1 L 7 4 L 0 7 z" class="warn"/>
     </marker>
   </defs>
 
-  <!-- Outer architectural frame (autocrank dark palette: bg #111317, border #262b35) -->
-  <rect x="0.5" y="0.5" width="839" height="247" rx="3" fill="#111317" stroke="#262b35"/>
+  <!-- Outer architectural frame -->
+  <rect x="0.5" y="0.5" width="839" height="247" rx="3" class="bg-frame"/>
 
-  <!-- Subtle architectural grid band for hashed graph -->
-  <rect x="24" y="20" width="792" height="142" rx="2" fill="#15181e" stroke="#262b35"/>
-  <text x="38" y="42" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Hashed dependency graph</text>
-  <text x="802" y="42" text-anchor="end" fill="#8792a4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Merkle SHA-256</text>
+  <!-- Architectural grid band for hashed graph -->
+  <rect x="24" y="20" width="792" height="142" rx="2" class="band"/>
+  <text x="38" y="42" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Hashed dependency graph</text>
+  <text x="802" y="42" text-anchor="end" class="dim" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Merkle SHA-256</text>
 
-  <!-- Card 1: Definition edited (2px top accent rule, fixed 224x86 card geometry) -->
+  <!-- Card 1: Definition edited -->
   <g transform="translate(38, 56)">
-    <rect x="0" y="0" width="218" height="88" rx="2" fill="#181b21" stroke="#394252"/>
-    <rect x="0" y="0" width="218" height="2.5" fill="#60a5fa"/>
-    <text x="12" y="22" fill="#939eab" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">DEF</text>
-    <circle cx="155" cy="18.5" r="3" fill="#60a5fa"/>
-    <text x="163" y="22" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">Edited</text>
-    <text x="12" y="47" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">Normalized Laplacian</text>
-    <line x1="12" y1="62" x2="206" y2="62" stroke="#262b35"/>
-    <text x="12" y="77" fill="#8792a4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">hash 84ff94 -&gt; c291a0</text>
+    <rect x="0" y="0" width="218" height="88" rx="2" class="card"/>
+    <rect x="0" y="0" width="218" height="2.5" class="accent"/>
+    <text x="12" y="22" class="muted" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">DEF</text>
+    <circle cx="155" cy="18.5" r="3" class="accent"/>
+    <text x="163" y="22" class="accent" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">Edited</text>
+    <text x="12" y="47" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">Normalized Laplacian</text>
+    <line x1="12" y1="62" x2="206" y2="62" class="rule"/>
+    <text x="12" y="77" class="dim" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">hash 84ff94 -&gt; c291a0</text>
   </g>
 
   <!-- Bezier edge 1 -> 2 -->
-  <path d="M 256 100 C 282 100, 286 100, 308 100" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#edge-warn)"/>
+  <path d="M 256 100 C 282 100, 286 100, 308 100" class="edge-warn" marker-end="url(#edge-warn)"/>
 
   <!-- Card 2: Direct dependent turns Stale -->
   <g transform="translate(314, 56)">
-    <rect x="0" y="0" width="222" height="88" rx="2" fill="#181b21" stroke="#394252"/>
-    <rect x="0" y="0" width="222" height="2.5" fill="#fbbf24"/>
-    <text x="12" y="22" fill="#939eab" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">CLAIM</text>
-    <circle cx="163" cy="18.5" r="3" fill="#fbbf24"/>
-    <text x="171" y="22" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">STALE</text>
-    <text x="12" y="47" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">Cheeger inequality</text>
-    <line x1="12" y1="62" x2="210" y2="62" stroke="#262b35"/>
-    <text x="12" y="77" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Prior pass receipt expired</text>
+    <rect x="0" y="0" width="222" height="88" rx="2" class="card"/>
+    <rect x="0" y="0" width="222" height="2.5" class="warn"/>
+    <text x="12" y="22" class="muted" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">CLAIM</text>
+    <circle cx="163" cy="18.5" r="3" class="warn"/>
+    <text x="171" y="22" class="warn" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">STALE</text>
+    <text x="12" y="47" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">Cheeger inequality</text>
+    <line x1="12" y1="62" x2="210" y2="62" class="rule"/>
+    <text x="12" y="77" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Prior pass receipt expired</text>
   </g>
 
   <!-- Bezier edge 2 -> 3 -->
-  <path d="M 536 100 C 562 100, 566 100, 588 100" fill="none" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#edge-warn)"/>
+  <path d="M 536 100 C 562 100, 566 100, 588 100" class="edge-warn" marker-end="url(#edge-warn)"/>
 
   <!-- Card 3: Downstream dependent flagged DEPS -->
   <g transform="translate(594, 56)">
-    <rect x="0" y="0" width="208" height="88" rx="2" fill="#181b21" stroke="#394252"/>
-    <rect x="0" y="0" width="208" height="2.5" fill="#fbbf24"/>
-    <text x="12" y="22" fill="#939eab" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">CLAIM</text>
-    <circle cx="157" cy="18.5" r="3" fill="#fbbf24"/>
-    <text x="165" y="22" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">DEPS</text>
-    <text x="12" y="47" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">Mixing time corollary</text>
-    <line x1="12" y1="62" x2="196" y2="62" stroke="#262b35"/>
-    <text x="12" y="77" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Waiting on upstream claim</text>
+    <rect x="0" y="0" width="208" height="88" rx="2" class="card"/>
+    <rect x="0" y="0" width="208" height="2.5" class="warn"/>
+    <text x="12" y="22" class="muted" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">CLAIM</text>
+    <circle cx="157" cy="18.5" r="3" class="warn"/>
+    <text x="165" y="22" class="warn" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">DEPS</text>
+    <text x="12" y="47" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13.5" font-weight="600">Mixing time corollary</text>
+    <line x1="12" y1="62" x2="196" y2="62" class="rule"/>
+    <text x="12" y="77" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Waiting on upstream claim</text>
   </g>
 
   <!-- Unhashed quiet lane below -->
-  <rect x="24" y="178" width="792" height="50" rx="2" fill="#15181e" stroke="#262b35" stroke-dasharray="4 3"/>
-  <circle cx="42" cy="203" r="3.5" fill="#4ade80"/>
-  <text x="54" y="207" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Outside the hash</text>
-  <text x="174" y="207" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Card notes, Lab trails, probe scripts, and plots can be edited anytime without staling verdicts.</text>
+  <rect x="24" y="178" width="792" height="50" rx="2" class="band-dash"/>
+  <circle cx="42" cy="203" r="3.5" class="ok"/>
+  <text x="54" y="207" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Outside the hash</text>
+  <text x="174" y="207" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Card notes, Lab trails, probe scripts, and plots can be edited anytime without staling verdicts.</text>
 </svg>

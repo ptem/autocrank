@@ -97,7 +97,7 @@ When citing a large corpus such as the Stacks Project, or reusing settled thread
 autocrank spool add ./stacks.spool
 ```
 
-Typing `@` in any editor searches mounted packs and inserts `[[@stacks/01VB]]`, wiring the link into `sources` for corpus packs or `deps` for card packs. Typing `$@` inside math mode adopts a spool macro into `conventions.toml`. Newly mounted spools start at `adopted` trust (adding a non-blocking caveat until promoted with `autocrank spool trust <mount>`). Any spool item can be forked into an editable Thread card via `autocrank card adopt <thread> @<mount>/<id>`.
+Typing `@` in any editor searches mounted packs and inserts `[[@stacks/01VB]]`, wiring the link into `sources` for corpus packs or `deps` for card packs. Typing `$@` inside math mode adopts a spool macro into `conventions.toml`. Newly mounted `cards` spools start at `adopted` trust (adding a non-blocking caveat until promoted with `autocrank spool trust <mount>`); `corpus` spools such as the Stacks Project are external literature cited in `sources` and do not use `spool trust`. Any spool item can be forked into an editable Thread card via `autocrank card adopt <thread> @<mount>/<id>`.
 
 ![Library Spools view showing mounted pack search, rendered KaTeX with an offline commutative diagram, standing setup, and symbol adoption controls](./images/library-spools.png)
 

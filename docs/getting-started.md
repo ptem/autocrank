@@ -48,9 +48,19 @@ Start the local web app and open `http://127.0.0.1:8765`:
 autocrank serve
 ```
 
-The Board shows a two-node graph with `even-int` feeding `even-sum`. Click `even-sum` to inspect its rendered KaTeX in the Card modal. If you edit `threads/main/cards/even-int.md`, `even-sum` turns `STALE` automatically because its prerequisite hash changed.
+The Board shows a two-node graph with `even-int` feeding `even-sum`. Click `even-sum` to inspect its rendered KaTeX in the Card modal.
 
-From here, checking `even-sum` takes three steps. First, bind a short Python falsification script in `threads/main/checks/test_even.py` (see [Bound checks](./workflows.md#bound-checks)) and run `autocrank run-check main even-sum`. Next, audit the proof in a fresh context with `autocrank referee run main even-sum`, or click **Copy blind referee prompt** in the Card modal's **Audit** tab and paste it into a new web chat. Once you have checked the argument yourself, record sign-off with `autocrank verify main even-sum` and verify the workspace graph with `autocrank check`.
+From here, verifying `even-sum` takes three steps. First, bind a short Python falsification script in `threads/main/checks/test_even.py` by replacing the default `checks = []` line in `even-sum.md` with a `[[checks]]` entry (keeping both `checks = []` and `[[checks]]` is a TOML duplicate-key error; see [Bound checks](./workflows.md#bound-checks)):
+
+```toml
+[[checks]]
+id = "test-even"
+kind = "falsification"
+path = "checks/test_even.py"
+description = "Test sums of even integers across small bounds"
+```
+
+Run `autocrank run-check main even-sum`, then audit the proof in a fresh context with `autocrank referee run main even-sum` (or click **Copy blind referee prompt** in the Card modal's **Audit** tab and paste it into a new web chat). Once you have checked the argument yourself, record sign-off with `autocrank verify main even-sum` and check the workspace graph with `autocrank check`. Now edit `threads/main/cards/even-int.md`: because `even-sum` already holds a receipt on the old prerequisite hash, it turns `STALE` automatically.
 
 ## Optional math and PDF tools
 

@@ -61,6 +61,6 @@ autocrank cook diff cook/main/20261211-120000
 autocrank cook merge cook/main/20261211-120000
 ```
 
-Unattended worker edits start off by default (`allow_unattended_workers = false`) and are never read from committed `project.toml`. When a worker alters a card's statement, conventions, sources, or check scripts, or returns `ABSTAIN`, `autocrank` holds the branch in **Review** instead of auto-landing it.
+Unattended worker edits start off by default (`allow_unattended_workers = false`) and are never read from committed `project.toml`. Runner billing also defaults to `quota_only` (`driver_billing = "quota_only"`), stripping ambient API keys from subscription CLIs and blocking metered HTTP API or BYOK drivers unless you explicitly opt in via **Settings -> Drivers & Sync**, `--allow-api-billing`, or `AUTOCRANK_ALLOW_API_BILLING=1`. When a worker alters a card's statement, conventions, sources, or check scripts, or returns `ABSTAIN`, `autocrank` holds the branch in **Review** instead of auto-landing it.
 
-Full `drivers.toml` defaults, exact per-driver Cook permission flags, custom tool allowlists, and `AUTOCRANK_*` environment variables are in [Install, config, and permissions reference](./ref-config.md). You can inspect local per-run token usage anytime with `autocrank stats`.
+Full `drivers.toml` defaults, billing-guard rules, exact per-driver Cook permission flags, custom tool allowlists, and `AUTOCRANK_*` environment variables are in [Install, config, and permissions reference](./ref-config.md). You can inspect local per-run token usage anytime with `autocrank stats`.

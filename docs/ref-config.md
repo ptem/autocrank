@@ -92,7 +92,7 @@ sh = ["bash"]
 lean = ["lean"]
 ```
 
-Standard math runners and PDF compilers work out of the box. Any custom `[runners]` or `pdf_compiler` command committed in `project.toml` or `thread.toml` requires one-time local machine approval via `autocrank trust show` and `autocrank trust approve` before execution.
+Standard math runners and PDF compilers work out of the box. Any custom `[runners]` or `pdf_compiler` command committed in `project.toml` or `thread.toml`, as well as Lean `lakefile.lean` files and executable or build-flag directives in `lakefile.toml` (`precompileModules`, `precompileImports`, `moreLeancArgs`, `weakLeancArgs`, `moreLinkArgs`, `weakLinkArgs`, `dynlibs`, `plugins`, or custom `buildDir`), requires one-time local machine approval via `autocrank trust show` and `autocrank trust approve` before execution.
 
 ## Managing `autocrank serve`
 
@@ -107,9 +107,19 @@ autocrank serve stop [--port 8765 | --all]
 
 Tracked server metadata is stored under `$XDG_STATE_HOME/autocrank/servers` (falling back through `~/.local/state/autocrank/servers`, `$XDG_RUNTIME_DIR/autocrank/servers`, and the system temp directory if `$HOME` is read-only).
 
-## Driver configuration (`drivers.toml`)
+## Driver configuration (`drivers.toml`) and billing guard
 
 On `autocrank init`, installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) are preferred over metered API keys. Customize drivers in `~/.config/autocrank/drivers.toml`, per-repo `~/.config/autocrank/repos/<repo-key>/drivers.toml`, or **Settings -> Drivers & Sync**.
+
+### Quota-only billing guard (`driver_billing`)
+
+Machine-local runner billing defaults to `quota_only` (`driver_billing = "quota_only"` in `~/.config/autocrank/settings.toml` or per-repo `local.toml`; never read from committed `project.toml`). Under `quota_only`, `autocrank`:
+
+- Strips ambient provider API-key environment variables when launching subscription CLIs so runs stay on subscription quotas rather than falling back to pay-per-token billing.
+- Blocks metered HTTP API drivers (`openai-api`, `gemini-api`, `anthropic-api`, and custom authenticated endpoints) while keeping local unauthenticated endpoints (`ollama-local`) allowed.
+- Blocks `agy-cli` when its local settings declare a BYOK `modelProvider`.
+
+To allow metered API keys or BYOK runs intentionally, switch **API billing guard** under **Settings -> Drivers & Sync** to **Allow API keys** (`driver_billing = "allow_api_key"`), pass `--allow-api-billing` on a single CLI invocation, or set `AUTOCRANK_ALLOW_API_BILLING=1` in an interactive human shell. Overriding `quota_only` is human-only and blocked inside agent hooks.
 
 Built-in driver defaults:
 
@@ -202,5 +212,6 @@ stdin_prompt = true
 | `AUTOCRANK_STATE_DIR` | Override server registry directory (`servers/`). |
 | `AUTOCRANK_SPOOL_DIR` | Override `~/.local/share/autocrank/spools/` local spool blob store. |
 | `AUTOCRANK_OFFLINE` | When set (`1`), disables automatic remote `git fetch` checks when opening `/sync` in the web app. |
+| `AUTOCRANK_ALLOW_API_BILLING` | When set (`1`, `true`, or `yes`) in an interactive human shell, overrides the default `quota_only` runner billing guard for that invocation (same effect as `--allow-api-billing`). |
 | `AUTOCRANK_MANUSCRIPT_CHAR_CAP` | Override whole-manuscript blind audit character cap (`0` = unlimited, default `700000`). |
 | `AUTOCRANK_INSTALL_DIR` / `AUTOCRANK_VERSION` | Target directory and pinned release tag for `install.sh`. |

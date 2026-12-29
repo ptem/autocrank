@@ -244,6 +244,7 @@ def main() -> int:
                     "sessionStorage.removeItem('autocrank_ms_loom_mode');"
                     "document.querySelector('[data-ms-loom-mode=\"fisheye\"]')?.click();"
                     "document.querySelector('[data-ms-rib=\"sec-3\"]')?.click();"
+                    "document.querySelector('[data-ms-fold-proof=\"random-walks/l2-to-l1-reduction:full\"]')?.click();"
                     "document.querySelector('.ms-card-slab[data-ms-slot=\"spectral-gap/mixing-time-corollary:full\"]')?.click();"
                     "document.querySelector('[data-ms-pin-slot=\"spectral-gap/cheeger-inequality:statement\"]')?.click();"
                 ),

@@ -1,59 +1,108 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 256" width="840" height="256" role="img" aria-label="Card anatomy separating hashed content, unhashed notes, and CLI-owned receipts">
+  <style>
+    :root {
+      --bg: #111317;
+      --surface: #15181e;
+      --card: #181b21;
+      --border: #262b35;
+      --border-strong: #394252;
+      --fg: #e7ebf0;
+      --fg-soft: #cfd6e0;
+      --muted: #939eab;
+      --dim: #8792a4;
+      --accent: #60a5fa;
+      --accent-border: #3b82f6;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f7f8fa;
+        --card: #ffffff;
+        --border: #dbe0e6;
+        --border-strong: #c5cdd8;
+        --fg: #15191f;
+        --fg-soft: #28303c;
+        --muted: #56606e;
+        --dim: #64748b;
+        --accent: #1d4ed8;
+        --accent-border: #2563eb;
+        --ok: #15803d;
+        --warn: #b45309;
+      }
+    }
+    .bg-frame { fill: var(--bg); stroke: var(--border); }
+    .panel { fill: var(--surface); stroke: var(--border); }
+    .card { fill: var(--card); stroke: var(--border-strong); }
+    .hashed-box { fill: var(--card); stroke: var(--accent-border); }
+    .unhashed-box { fill: var(--card); stroke: var(--border); stroke-dasharray: 4 3; }
+    .rule { stroke: var(--border); }
+    .bar-strong { fill: var(--border-strong); }
+    .accent { fill: var(--accent); }
+    .ok { fill: var(--ok); }
+    .warn { fill: var(--warn); }
+    .fg { fill: var(--fg); }
+    .fg-soft { fill: var(--fg-soft); }
+    .muted { fill: var(--muted); }
+    .dim { fill: var(--dim); }
+    .edge-live { fill: none; stroke: var(--accent); stroke-width: 1.6; }
+  </style>
   <defs>
     <marker id="arrow-live" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0 1 L 7 4 L 0 7 z" fill="#60a5fa"/>
+      <path d="M 0 1 L 7 4 L 0 7 z" class="accent"/>
     </marker>
   </defs>
 
   <!-- Outer frame -->
-  <rect x="0.5" y="0.5" width="839" height="255" rx="3" fill="#111317" stroke="#262b35"/>
+  <rect x="0.5" y="0.5" width="839" height="255" rx="3" class="bg-frame"/>
 
   <!-- Left panel: Markdown card file -->
-  <rect x="24" y="22" width="468" height="212" rx="2" fill="#15181e" stroke="#262b35"/>
-  <rect x="24" y="22" width="468" height="2" fill="#394252"/>
-  <text x="38" y="45" fill="#e7ebf0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">threads/main/cards/cheeger.md</text>
-  <text x="478" y="45" text-anchor="end" fill="#8792a4" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Markdown + TOML</text>
+  <rect x="24" y="22" width="468" height="212" rx="2" class="panel"/>
+  <rect x="24" y="22" width="468" height="2" class="bar-strong"/>
+  <text x="38" y="45" class="fg" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">threads/main/cards/cheeger.md</text>
+  <text x="478" y="45" text-anchor="end" class="dim" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Markdown + TOML</text>
 
   <!-- Hashed region -->
-  <rect x="38" y="58" width="440" height="104" rx="2" fill="#181b21" stroke="#3b82f6"/>
-  <rect x="38" y="58" width="3" height="104" fill="#60a5fa"/>
-  <text x="52" y="79" fill="#60a5fa" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Hashed into the Merkle digest</text>
-  <text x="466" y="79" text-anchor="end" fill="#8792a4" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11">Sent to blind referees</text>
-  <line x1="52" y1="89" x2="466" y2="89" stroke="#262b35"/>
-  <text x="52" y="109" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Metadata: kind, deps, sources, conventions, checks, proof file</text>
-  <text x="52" y="130" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Sections: Statement (or Definition / Example) and Proof</text>
-  <text x="52" y="150" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Plus standing assumptions, defaults, and prerequisite hashes</text>
+  <rect x="38" y="58" width="440" height="104" rx="2" class="hashed-box"/>
+  <rect x="38" y="58" width="3" height="104" class="accent"/>
+  <text x="52" y="79" class="accent" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Hashed into the Merkle digest</text>
+  <text x="466" y="79" text-anchor="end" class="dim" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11">Sent to blind referees</text>
+  <line x1="52" y1="89" x2="466" y2="89" class="rule"/>
+  <text x="52" y="109" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Metadata: kind, deps, sources, conventions, checks, proof file</text>
+  <text x="52" y="130" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Sections: Statement (or Definition / Example) and Proof</text>
+  <text x="52" y="150" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Plus standing assumptions, defaults, and prerequisite hashes</text>
 
   <!-- Unhashed region -->
-  <rect x="38" y="172" width="440" height="48" rx="2" fill="#181b21" stroke="#262b35" stroke-dasharray="4 3"/>
-  <circle cx="54" cy="196" r="3" fill="#4ade80"/>
-  <text x="65" y="192" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Notes (unhashed)</text>
-  <text x="466" y="192" text-anchor="end" fill="#8792a4" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11">Hidden from blind referees</text>
-  <text x="65" y="210" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Working intuition, errata reminders, and open questions</text>
+  <rect x="38" y="172" width="440" height="48" rx="2" class="unhashed-box"/>
+  <circle cx="54" cy="196" r="3" class="ok"/>
+  <text x="65" y="192" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Notes (unhashed)</text>
+  <text x="466" y="192" text-anchor="end" class="dim" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11">Hidden from blind referees</text>
+  <text x="65" y="210" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Working intuition, errata reminders, and open questions</text>
 
   <!-- Connector arrow -->
-  <path d="M 492 110 C 516 110, 520 110, 542 110" fill="none" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#arrow-live)"/>
-  <text x="518" y="99" text-anchor="middle" fill="#939eab" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">SHA-256</text>
+  <path d="M 492 110 C 516 110, 520 110, 542 110" class="edge-live" marker-end="url(#arrow-live)"/>
+  <text x="518" y="99" text-anchor="middle" class="muted" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">SHA-256</text>
 
   <!-- Right panel: CLI-owned evidence -->
-  <rect x="550" y="22" width="266" height="212" rx="2" fill="#181b21" stroke="#394252"/>
-  <rect x="550" y="22" width="266" height="2.5" fill="#4ade80"/>
-  <text x="564" y="45" fill="#e7ebf0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">.evidence/main/cheeger.json</text>
-  <text x="564" y="64" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Written by CLI commands only</text>
-  <line x1="564" y1="75" x2="802" y2="75" stroke="#262b35"/>
+  <rect x="550" y="22" width="266" height="212" rx="2" class="card"/>
+  <rect x="550" y="22" width="266" height="2.5" class="ok"/>
+  <text x="564" y="45" class="fg" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">.evidence/main/cheeger.json</text>
+  <text x="564" y="64" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Written by CLI commands only</text>
+  <line x1="564" y1="75" x2="802" y2="75" class="rule"/>
 
-  <circle cx="571" cy="96" r="2.5" fill="#4ade80"/>
-  <text x="582" y="100" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Script &amp; Lean 4 check runs</text>
+  <circle cx="571" cy="96" r="2.5" class="ok"/>
+  <text x="582" y="100" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Script &amp; Lean 4 check runs</text>
 
-  <circle cx="571" cy="122" r="2.5" fill="#4ade80"/>
-  <text x="582" y="126" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Blind referee passes &amp; history</text>
+  <circle cx="571" cy="122" r="2.5" class="ok"/>
+  <text x="582" y="126" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Blind referee passes &amp; history</text>
 
-  <circle cx="571" cy="148" r="2.5" fill="#60a5fa"/>
-  <text x="582" y="152" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Statement &amp; Lean type locks</text>
+  <circle cx="571" cy="148" r="2.5" class="accent"/>
+  <text x="582" y="152" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Statement &amp; Lean type locks</text>
 
-  <circle cx="571" cy="174" r="2.5" fill="#fbbf24"/>
-  <text x="582" y="178" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Human sign-off &amp; GAP waivers</text>
+  <circle cx="571" cy="174" r="2.5" class="warn"/>
+  <text x="582" y="178" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Human sign-off &amp; GAP waivers</text>
 
-  <line x1="564" y1="196" x2="802" y2="196" stroke="#262b35"/>
-  <text x="564" y="216" fill="#8792a4" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Receipts expire when the hash changes.</text>
+  <line x1="564" y1="196" x2="802" y2="196" class="rule"/>
+  <text x="564" y="216" class="dim" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5">Receipts expire when the hash changes.</text>
 </svg>

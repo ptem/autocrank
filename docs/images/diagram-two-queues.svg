@@ -1,39 +1,92 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 236" width="840" height="236" role="img" aria-label="Two independent queues separating Agent Frontier work from Human Sign-off">
+  <style>
+    :root {
+      --bg: #111317;
+      --surface: #15181e;
+      --card: #181b21;
+      --border: #262b35;
+      --border-strong: #394252;
+      --fg: #e7ebf0;
+      --fg-soft: #cfd6e0;
+      --muted: #939eab;
+      --dim: #8792a4;
+      --accent: #60a5fa;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --err-bg: rgba(248, 113, 113, 0.08);
+      --err-border: rgba(248, 113, 113, 0.45);
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f7f8fa;
+        --card: #ffffff;
+        --border: #dbe0e6;
+        --border-strong: #c5cdd8;
+        --fg: #15191f;
+        --fg-soft: #28303c;
+        --muted: #56606e;
+        --dim: #64748b;
+        --accent: #1d4ed8;
+        --ok: #15803d;
+        --warn: #b45309;
+        --err: #dc2626;
+        --err-bg: rgba(220, 38, 38, 0.07);
+        --err-border: rgba(220, 38, 38, 0.36);
+      }
+    }
+    .bg-frame { fill: var(--bg); stroke: var(--border); }
+    .card { fill: var(--card); stroke: var(--border-strong); }
+    .panel { fill: var(--surface); stroke: var(--border-strong); }
+    .callout { fill: var(--surface); stroke: var(--border); }
+    .callout-err { fill: var(--err-bg); stroke: var(--err-border); }
+    .rule { stroke: var(--border); }
+    .accent { fill: var(--accent); }
+    .ok { fill: var(--ok); }
+    .warn { fill: var(--warn); }
+    .err { fill: var(--err); }
+    .fg { fill: var(--fg); }
+    .fg-soft { fill: var(--fg-soft); }
+    .muted { fill: var(--muted); }
+    .dim { fill: var(--dim); }
+  </style>
+
   <!-- Outer frame -->
-  <rect x="0.5" y="0.5" width="839" height="235" rx="3" fill="#111317" stroke="#262b35"/>
+  <rect x="0.5" y="0.5" width="839" height="235" rx="3" class="bg-frame"/>
 
   <!-- Left lane: Agent Frontier -->
-  <rect x="24" y="22" width="384" height="192" rx="2" fill="#181b21" stroke="#394252"/>
-  <rect x="24" y="22" width="384" height="2.5" fill="#60a5fa"/>
-  <text x="38" y="47" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Agent frontier</text>
-  <text x="394" y="47" text-anchor="end" fill="#8792a4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">next / Cook</text>
-  <line x1="38" y1="58" x2="394" y2="58" stroke="#262b35"/>
+  <rect x="24" y="22" width="384" height="192" rx="2" class="card"/>
+  <rect x="24" y="22" width="384" height="2.5" class="accent"/>
+  <text x="38" y="47" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Agent frontier</text>
+  <text x="394" y="47" text-anchor="end" class="dim" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">next / Cook</text>
+  <line x1="38" y1="58" x2="394" y2="58" class="rule"/>
 
-  <text x="38" y="80" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Drafts proofs, runs scripts and Lean 4, runs blind referees.</text>
-  <text x="38" y="101" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Adds draft excerpts and flags suspect results.</text>
+  <text x="38" y="80" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Drafts proofs, runs scripts and Lean 4, runs blind referees.</text>
+  <text x="38" y="101" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Adds draft excerpts and flags suspect results.</text>
 
   <!-- Quiet status callouts -->
-  <rect x="38" y="118" width="356" height="36" rx="2" fill="#15181e" stroke="#262b35"/>
-  <rect x="38" y="118" width="2.5" height="36" fill="#4ade80"/>
-  <text x="50" y="140" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12">Continues past unverified PDF excerpts (SRC?)</text>
+  <rect x="38" y="118" width="356" height="36" rx="2" class="callout"/>
+  <rect x="38" y="118" width="2.5" height="36" class="ok"/>
+  <text x="50" y="140" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12">Continues past unverified PDF excerpts (SRC?)</text>
 
-  <rect x="38" y="164" width="356" height="36" rx="2" fill="rgba(248, 113, 113, 0.08)" stroke="rgba(248, 113, 113, 0.45)"/>
-  <rect x="38" y="164" width="2.5" height="36" fill="#f87171"/>
-  <text x="50" y="186" fill="#f87171" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Stops on FAIL, GAP, broken lock, or suspect source</text>
+  <rect x="38" y="164" width="356" height="36" rx="2" class="callout-err"/>
+  <rect x="38" y="164" width="2.5" height="36" class="err"/>
+  <text x="50" y="186" class="err" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">Stops on FAIL, GAP, broken lock, or suspect source</text>
 
   <!-- Right lane: Human Sign-off (recessed left-bar accent echoing Library SRC) -->
-  <rect x="432" y="22" width="384" height="192" rx="2" fill="#15181e" stroke="#394252"/>
-  <rect x="432" y="22" width="3" height="192" fill="#fbbf24"/>
-  <text x="448" y="47" fill="#e7ebf0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Human sign-off</text>
-  <text x="802" y="47" text-anchor="end" fill="#8792a4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">TTY or browser only</text>
-  <line x1="448" y1="58" x2="802" y2="58" stroke="#262b35"/>
+  <rect x="432" y="22" width="384" height="192" rx="2" class="panel"/>
+  <rect x="432" y="22" width="3" height="192" class="warn"/>
+  <text x="448" y="47" class="fg" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Human sign-off</text>
+  <text x="802" y="47" text-anchor="end" class="dim" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">TTY or browser only</text>
+  <line x1="448" y1="58" x2="802" y2="58" class="rule"/>
 
-  <text x="448" y="80" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Checks transcribed PDF excerpts against source pages.</text>
-  <text x="448" y="101" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Clears suspect flags and import scan warnings.</text>
-  <text x="448" y="122" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Unlocks statements, downgrades claims, reopens threads.</text>
-  <text x="448" y="143" fill="#cfd6e0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Records final human verification and GAP waivers.</text>
+  <text x="448" y="80" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Checks transcribed PDF excerpts against source pages.</text>
+  <text x="448" y="101" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Clears suspect flags and import scan warnings.</text>
+  <text x="448" y="122" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Unlocks statements, downgrades claims, reopens threads.</text>
+  <text x="448" y="143" class="fg-soft" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12.5">Records final human verification and GAP waivers.</text>
 
-  <line x1="448" y1="162" x2="802" y2="162" stroke="#262b35"/>
-  <text x="448" y="184" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12">Verifying an unchanged excerpt clears SRC? across</text>
-  <text x="448" y="201" fill="#939eab" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12">dependent cards without re-running blind referees.</text>
+  <line x1="448" y1="162" x2="802" y2="162" class="rule"/>
+  <text x="448" y="184" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12">Verifying an unchanged excerpt clears SRC? across</text>
+  <text x="448" y="201" class="muted" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12">dependent cards without re-running blind referees.</text>
 </svg>

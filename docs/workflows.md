@@ -54,7 +54,17 @@ Once a statement is settled, lock it with `autocrank lock-statement <thread> <ca
 
 ## Bound checks
 
-Runnable scripts bind in card frontmatter (`[[checks]]`, see [CLI reference](./cli-reference.md)) and run via `autocrank run-check <thread> <card>`. Three check scopes keep test roles clear:
+Runnable scripts bind in card frontmatter via `[[checks]]` tables and run with `autocrank run-check <thread> <card>`. New cards start with `checks = []`; remove that empty-array line when you add your first `[[checks]]` entry, because TOML rejects defining `checks` twice:
+
+```toml
+[[checks]]
+id = "small-primes"
+kind = "falsification"
+path = "checks/test_small_primes.py"
+description = "Check bound for primes up to 31"
+```
+
+Three check scopes keep test roles clear:
 
 - `falsification` scripts try to break a claim on small, boundary, or non-abelian cases. A non-zero exit marks a `CLAIM` `FAIL`, or confirms a `DEAD` card as a `COUNTEREXAMPLE`.
 - `sanity` scripts run auxiliary calculations or worked examples, verifying `EX` cards without claiming to prove a `CLAIM`.

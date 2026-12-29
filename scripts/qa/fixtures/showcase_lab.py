@@ -78,18 +78,16 @@ def _seed_spectral_gap_lab(target: Path, ac_bin: Path) -> None:
             hunch = "Measure where the naive girth bound separates from Bourgain-Gamburd flattening across p = 3..13."
             +++
 
-            # Lubotzky generator sweep & girth threshold
-
             Using [[cayley-laplacian-def]] on $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ with $S = \\{A^{\\pm 1}, B^{\\pm 1}\\}$, we compare measured spectral gaps $\\lambda_1(\\mathcal{L}_{G_p})$ against the Ramanujan ceiling $1 - \\frac{\\sqrt{3}}{2} \\approx 0.1340$ and the pruned trace estimate in [[dead-naive-girth-trace]].
 
             ![Interactive SL_2(F_p) eigenvalue explorer](figures/sl2_spectrum_explorer.html)
 
+            - [?] Does the lazy-walk factor $\\alpha = 1/2$ change the explicit constant needed in [[small-prime-constant]] when linking [[flattening-lemma]]?
+            - [?] Can we replace the suspect small-prime citation SRC:draft-note-2025#prop-3 with a direct BFS girth certificate matching SRC:bourgain-gamburd-2008#lem-3-1-girth?
+
             ## Quantitative scaling across primes
 
             ![Spectral gap vs prime p across generator families](figures/gap_scaling.svg)
-
-            - [?] Does the lazy-walk factor $\\alpha = 1/2$ change the explicit constant needed in [[small-prime-constant]] when linking [[flattening-lemma]]?
-            - [?] Can we replace the suspect small-prime citation SRC:draft-note-2025#prop-3 with a direct BFS girth certificate matching SRC:bourgain-gamburd-2008#lem-3-1-girth?
 
             ## Candidate girth lower bound
 
@@ -212,18 +210,25 @@ def _seed_spectral_gap_lab(target: Path, ac_bin: Path) -> None:
     (scripts_dir / "girth_lower_bound.py").write_text(
         textwrap.dedent("""\
             #!/usr/bin/env python3
-            \"\"\"Exact BFS girth verification for Lubotzky generators in SL_2(F_p).\"\"\"
+            \"\"\"BFS girth check for Lubotzky SL_2(F_p).\"\"\"
             import math
             from collections import deque
 
             def mul(a, b, p):
                 return (
-                    (a[0]*b[0] + a[1]*b[2]) % p, (a[0]*b[1] + a[1]*b[3]) % p,
-                    (a[2]*b[0] + a[3]*b[2]) % p, (a[2]*b[1] + a[3]*b[3]) % p,
+                    (a[0]*b[0] + a[1]*b[2]) % p,
+                    (a[0]*b[1] + a[1]*b[3]) % p,
+                    (a[2]*b[0] + a[3]*b[2]) % p,
+                    (a[2]*b[1] + a[3]*b[3]) % p,
                 )
 
             def measure_girth(p):
-                gens = [(1, 2 % p, 0, 1), (1, (-2) % p, 0, 1), (1, 0, 2 % p, 1), (1, 0, (-2) % p, 1)]
+                gens = [
+                    (1, 2 % p, 0, 1),
+                    (1, (-2) % p, 0, 1),
+                    (1, 0, 2 % p, 1),
+                    (1, 0, (-2) % p, 1),
+                ]
                 ident = (1, 0, 0, 1)
                 dist = {ident: 0}
                 parent = {ident: None}
@@ -247,9 +252,9 @@ def _seed_spectral_gap_lab(target: Path, ac_bin: Path) -> None:
             if __name__ == "__main__":
                 for p in (5, 7, 11):
                     g = measure_girth(p)
-                    lb = int(math.floor(math.log(p) / math.log(3))) + 1
-                    print(f"p={p}: girth={g} >= floor(log_3 p)+1={lb}")
-                    assert g >= lb, f"girth bound failed at p={p}: {g} < {lb}"
+                    lb = int(math.floor(math.log(p, 3))) + 1
+                    print(f"p={p}: girth={g} >= {lb}")
+                    assert g >= lb
         """),
         encoding="utf-8",
     )
@@ -290,7 +295,7 @@ def _seed_spectral_gap_lab(target: Path, ac_bin: Path) -> None:
                 "deps": ["cayley-laplacian-def"],
                 "sources": ["bourgain-gamburd-2008#lem-3-1-girth"],
                 "conventions": [],
-                "line_end": 26,
+                "line_end": 23,
             },
             {
                 "action": "attach_check",

@@ -207,6 +207,12 @@
       margin: 16px 0;
     }
     .doc-main img[src$=".svg"] { border: 0; width: 100%; }
+    .doc-table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+      margin: 18px 0;
+      -webkit-overflow-scrolling: touch;
+    }
     .doc-main table {
       border-collapse: collapse;
       width: 100%;
@@ -214,6 +220,7 @@
       font-size: 15px;
       font-variant-numeric: tabular-nums;
     }
+    .doc-table-wrap table { margin: 0; }
     .doc-main th, .doc-main td {
       border: 1px solid var(--border);
       padding: 7px 10px;
@@ -405,7 +412,16 @@
 
   <script>
     (function () {
-      // 1. Copy buttons on code blocks
+      // 1a. Horizontal scroll wrappers on Markdown tables for narrow viewports
+      document.querySelectorAll('.doc-main table').forEach(function (tbl) {
+        if (tbl.parentElement && tbl.parentElement.classList.contains('doc-table-wrap')) return;
+        var wrap = document.createElement('div');
+        wrap.className = 'doc-table-wrap';
+        tbl.parentNode.insertBefore(wrap, tbl);
+        wrap.appendChild(tbl);
+      });
+
+      // 1b. Copy buttons on code blocks
       document.querySelectorAll('.doc-main pre').forEach(function (pre) {
         if (pre.parentElement && pre.parentElement.classList.contains('doc-code-wrap')) return;
         var wrap = document.createElement('div');
@@ -466,6 +482,29 @@
         return (s || '').replace(/\s+/g, ' ').trim();
       }
 
+      var SPACE_TAGS = {
+        TD: 1, TH: 1, TR: 1, LI: 1, DT: 1, DD: 1,
+        P: 1, DIV: 1, BR: 1, PRE: 1, BLOCKQUOTE: 1
+      };
+
+      function extractBlockText(node) {
+        var chunks = [];
+        function walk(n) {
+          if (!n) return;
+          if (n.nodeType === 3) {
+            chunks.push(n.nodeValue || '');
+            return;
+          }
+          if (n.nodeType !== 1) return;
+          var sep = !!SPACE_TAGS[n.tagName];
+          if (sep) chunks.push(' ');
+          for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
+          if (sep) chunks.push(' ');
+        }
+        walk(node);
+        return normalize(chunks.join(''));
+      }
+
       function buildIndex(pages) {
         var parser = new DOMParser();
         var out = [];
@@ -498,7 +537,8 @@
                 parts: []
               };
             } else {
-              current.parts.push(el.textContent || '');
+              var txt = extractBlockText(el);
+              if (txt) current.parts.push(txt);
             }
           });
           out.push({
@@ -539,22 +579,66 @@
         });
       }
 
-      function highlight(text, terms) {
-        if (!terms.length) return escapeHtml(text);
-        var sorted = terms.slice().sort(function (a, b) { return b.length - a.length; });
-        var pat = sorted
-          .map(function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); })
-          .join('|');
-        var re = new RegExp(pat, 'gi');
-        var out = '';
-        var last = 0;
-        var m;
-        while ((m = re.exec(text)) !== null) {
-          if (!m[0]) break;
-          out += escapeHtml(text.slice(last, m.index)) + '<mark>' + escapeHtml(m[0]) + '</mark>';
-          last = m.index + m[0].length;
+      function isWordChar(ch) {
+        return !!ch && /[a-z0-9]/i.test(ch);
+      }
+
+      // Word-start boundary match when the token begins with an alphanumeric char
+      // (so "lean" matches "lean", "lean4", "--lean-file", and ".lean", never "clean").
+      // Punctuation-leading tokens (e.g. "--strict", "#label", "@spool") match anywhere.
+      function findTermIndex(lowerText, term, fromIdx) {
+        if (!term) return -1;
+        var needStart = isWordChar(term.charAt(0));
+        var idx = fromIdx || 0;
+        while (idx <= lowerText.length - term.length) {
+          var pos = lowerText.indexOf(term, idx);
+          if (pos === -1) return -1;
+          if (!needStart || pos === 0 || !isWordChar(lowerText.charAt(pos - 1))) {
+            return pos;
+          }
+          idx = pos + 1;
         }
-        return out + escapeHtml(text.slice(last));
+        return -1;
+      }
+
+      function hasExactWord(lowerText, term) {
+        if (!term) return false;
+        var needEnd = isWordChar(term.charAt(term.length - 1));
+        var idx = 0;
+        while (true) {
+          var pos = findTermIndex(lowerText, term, idx);
+          if (pos === -1) return false;
+          var end = pos + term.length;
+          if (!needEnd || end >= lowerText.length || !isWordChar(lowerText.charAt(end))) {
+            return true;
+          }
+          idx = pos + 1;
+        }
+      }
+
+      function highlight(text, terms) {
+        if (!terms.length || !text) return escapeHtml(text || '');
+        var lower = text.toLowerCase();
+        var sorted = terms.slice().sort(function (a, b) { return b.length - a.length; });
+        var out = '';
+        var cursor = 0;
+        while (cursor < text.length) {
+          var bestPos = -1;
+          var bestLen = 0;
+          for (var i = 0; i < sorted.length; i++) {
+            var t = sorted[i];
+            if (!t) continue;
+            var pos = findTermIndex(lower, t, cursor);
+            if (pos !== -1 && (bestPos === -1 || pos < bestPos || (pos === bestPos && t.length > bestLen))) {
+              bestPos = pos;
+              bestLen = t.length;
+            }
+          }
+          if (bestPos === -1) break;
+          out += escapeHtml(text.slice(cursor, bestPos)) + '<mark>' + escapeHtml(text.slice(bestPos, bestPos + bestLen)) + '</mark>';
+          cursor = bestPos + bestLen;
+        }
+        return out + escapeHtml(text.slice(cursor));
       }
 
       function makeSnippet(body, terms) {
@@ -562,7 +646,7 @@
         var low = body.toLowerCase();
         var pos = -1;
         for (var i = 0; i < terms.length; i++) {
-          var p = low.indexOf(terms[i]);
+          var p = findTermIndex(low, terms[i], 0);
           if (p !== -1 && (pos === -1 || p < pos)) pos = p;
         }
         var start = pos > 50 ? pos - 40 : 0;
@@ -581,18 +665,18 @@
         var p = sec.pageTitle.toLowerCase();
         var b = sec.body.toLowerCase();
         var score = 0;
-        if (h.indexOf(query) !== -1) score += 40;
-        if (p.indexOf(query) !== -1) score += 20;
-        if (b.indexOf(query) !== -1) score += 10;
+        if (findTermIndex(h, query, 0) !== -1) score += 40;
+        if (findTermIndex(p, query, 0) !== -1) score += 20;
+        if (findTermIndex(b, query, 0) !== -1) score += 10;
         for (var i = 0; i < terms.length; i++) {
           var t = terms[i];
-          var inH = h.indexOf(t) !== -1;
-          var inP = p.indexOf(t) !== -1;
-          var inB = b.indexOf(t) !== -1;
+          var inH = findTermIndex(h, t, 0) !== -1;
+          var inP = findTermIndex(p, t, 0) !== -1;
+          var inB = findTermIndex(b, t, 0) !== -1;
           if (!inH && !inP && !inB) return 0;
-          if (inH) score += 12;
-          if (inP) score += 6;
-          if (inB) score += 3;
+          if (inH) score += hasExactWord(h, t) ? 16 : 12;
+          if (inP) score += hasExactWord(p, t) ? 8 : 6;
+          if (inB) score += hasExactWord(b, t) ? 5 : 3;
         }
         return score;
       }
