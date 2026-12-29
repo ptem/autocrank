@@ -391,6 +391,9 @@ function applyRailState(side, hidden, persist) {
   if (persist) {
     try { localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); } catch (_) {}
   }
+  try {
+    document.dispatchEvent(new CustomEvent("autocrank:rail-changed", { detail: { side: side, hidden: !!hidden } }));
+  } catch (_) {}
 }
 
 function setRailWidth(side, px, persist) {

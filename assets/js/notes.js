@@ -49,6 +49,9 @@
     stagedPreview: null,
     statusEtag: null,
     pollTimer: null,
+    pollSeq: 0,
+    pollAbort: null,
+    saveInFlight: 0,
     acIndex: null,
     acPromise: null,
     inlineSec: null,
@@ -102,7 +105,7 @@
   var previewSeq = 0;
 
   function runPreviewFetch() {
-    if (!editor) return;
+    if (!editor || state.inlineSec) return;
     var url = editor.getAttribute("data-preview-url");
     var pv = document.getElementById("note-preview-body");
     if (!url || !pv) return;
@@ -110,7 +113,10 @@
     state.mathPending = true;
     dom.postForm(url, { raw_text: editor.value })
       .then(function (res) {
-        if (seq !== previewSeq || !pv.isConnected) return;
+        if (seq !== previewSeq || !pv.isConnected || state.inlineSec) {
+          if (seq === previewSeq) state.mathPending = false;
+          return;
+        }
         if (!res.ok) {
           state.mathPending = false;
           var box = document.createElement("span");
@@ -214,6 +220,20 @@
     setRightBenchHidden(true);
   }
 
+  document.addEventListener("autocrank:rail-changed", function (ev) {
+    var d = ev && ev.detail;
+    if (!d || d.side !== "right") return;
+    if (d.hidden) {
+      applyLeftRailTempCollapse(false);
+    } else {
+      var ws = document.getElementById("split-ws");
+      if (ws && ws.getAttribute("data-view-mode") === "split") {
+        applyLeftRailTempCollapse(true);
+      }
+    }
+    syncBenchButtons();
+  });
+
   // ---------- View mode & Calm Lab Read-first defaults ----------
   window.Autocrank.manualMode = false;
 
@@ -221,6 +241,11 @@
     var el = document.getElementById("split-ws");
     if (!el) return;
     if (state.inlineSec && mode !== "preview") {
+      if (state.inlineSec.ta && state.inlineSec.ta.value !== state.inlineSec.origText && editor) {
+        editor.value = buildInlineMergedRaw();
+        if (editor.__acHlSync) editor.__acHlSync();
+        window.Autocrank.dirtyScope("notes", true);
+      }
       closeInlineSectionEditor(false);
     }
     el.setAttribute("data-view-mode", mode);
@@ -453,7 +478,12 @@
     var nameEl = document.getElementById("lab-fig-name");
     if (nameEl) nameEl.textContent = "notes/figures/" + rel;
     var rawLink = document.getElementById("lab-fig-open-raw");
-    if (rawLink) rawLink.setAttribute("href", url);
+    if (rawLink) {
+      var openUrl = (!isStatic && e === "html")
+        ? (url + (url.indexOf("?") >= 0 ? "&view=1" : "?view=1"))
+        : url;
+      rawLink.setAttribute("href", openUrl);
+    }
     var revBtn = document.getElementById("lab-fig-revert-btn");
     if (revBtn) {
       revBtn.setAttribute("data-lab-revert-fig", rel);
@@ -1065,20 +1095,51 @@
   }
 
   // ---------- Save helper (used by form submit, inline section edit, quick-jot, steer, upload) ----------
+  function buildInlineMergedRaw() {
+    var sec = state.inlineSec;
+    if (!sec || !editor) return editor ? editor.value : "";
+    var lines = editor.value.replace(/\r\n/g, "\n").split("\n");
+    var sIdx = Math.max(0, Math.min(sec.startLine - 1, lines.length));
+    var eIdx = Math.max(sIdx, Math.min(sec.endLine, lines.length));
+    var editedLines = sec.ta.value.replace(/\r\n/g, "\n").split("\n");
+    var merged = lines.slice(0, sIdx).concat(editedLines, lines.slice(eIdx));
+    var nextRaw = merged.join("\n");
+    if (editor.value.endsWith("\n") && !nextRaw.endsWith("\n")) nextRaw += "\n";
+    return nextRaw;
+  }
+
   function activeLocalRaw() {
     if (typeof state.pendingLocalRaw === "string") return state.pendingLocalRaw;
+    if (state.inlineSec && state.inlineSec.ta && state.inlineSec.ta.value !== state.inlineSec.origText) {
+      return buildInlineMergedRaw();
+    }
     return editor ? editor.value : "";
   }
 
   function saveNoteBufferAsync(nextRaw, overrideExpectedSha) {
     var expectedSha = typeof overrideExpectedSha === "string" ? overrideExpectedSha : state.noteSha;
     var isProbe = overrideExpectedSha === "__probe_diff__";
+    var editorValAtStart = editor ? editor.value : null;
+    var inlineSecAtStart = state.inlineSec;
+    var inlineTaAtStart = (inlineSecAtStart && inlineSecAtStart.ta) ? inlineSecAtStart.ta.value : null;
+    if (!isProbe) {
+      state.saveInFlight += 1;
+      state.pollSeq += 1;
+      if (state.pollAbort) {
+        try { state.pollAbort.abort(); } catch (_) {}
+        state.pollAbort = null;
+      }
+    }
+    var finishSave = function () {
+      if (!isProbe) state.saveInFlight = Math.max(0, state.saveInFlight - 1);
+    };
     return dom.postForm("/t/" + encThread + "/notes/save", {
       csrf: dom.csrf(),
       file: activeFile,
       expected_sha256: expectedSha,
       raw_text: nextRaw,
     }, { headers: { Accept: "application/json" } }).then(function (res) {
+      finishSave();
       if (res.status === 409) {
         var d = res.data || {};
         if (!isProbe && typeof nextRaw === "string") state.pendingLocalRaw = nextRaw;
@@ -1087,23 +1148,39 @@
       }
       if (res.ok && res.data && res.data.sha256) {
         state.noteSha = res.data.sha256;
+        state.statusEtag = null;
         state.diskSha = null;
         state.diskRaw = null;
         state.pendingLocalRaw = null;
         if (shaInput) shaInput.value = res.data.sha256;
         if (conflictBar) conflictBar.hidden = true;
         if (conflictDiffBody) conflictDiffBody.hidden = true;
-        if (editor) {
-          editor.value = nextRaw;
-          if (editor.__acHlSync) editor.__acHlSync();
+        var editorTyped = !!(editor && editorValAtStart !== null && editor.value !== editorValAtStart);
+        var inlineTyped = !!(
+          state.inlineSec &&
+          state.inlineSec.ta &&
+          (state.inlineSec !== inlineSecAtStart ||
+            (inlineTaAtStart !== null && state.inlineSec.ta.value !== inlineTaAtStart))
+        );
+        var typedDuringSave = editorTyped || inlineTyped;
+        if (!typedDuringSave) {
+          if (editor) {
+            editor.value = nextRaw;
+            if (editor.__acHlSync) editor.__acHlSync();
+          }
+          if (state.inlineSec) closeInlineSectionEditor(false);
+          window.Autocrank.dirtyScope("notes", false);
+        } else {
+          window.Autocrank.dirtyScope("notes", true);
         }
-        if (state.inlineSec) closeInlineSectionEditor(false);
-        window.Autocrank.dirtyScope("notes", false);
         ackVersion();
         triggerPreviewRefresh();
-        return { ok: true, sha256: res.data.sha256 };
+        return { ok: true, sha256: res.data.sha256, typedDuringSave: typedDuringSave };
       }
       return { ok: false, error: res.error || ("HTTP " + res.status) };
+    }, function (err) {
+      finishSave();
+      throw err;
     });
   }
 
@@ -1139,8 +1216,19 @@
     var el = opts.controlEl;
     if (el) el.disabled = true;
     var payload = Object.assign({ file: activeFile, expected_sha256: state.noteSha }, extraFields || {});
-    if (editor && window.Autocrank.dirty) payload.raw_trail_buffer = editor.value;
+    if (editor && window.Autocrank.dirty) payload.raw_trail_buffer = activeLocalRaw();
+    var editorValAtStart = editor ? editor.value : null;
+    var inlineSecAtStart = state.inlineSec;
+    var inlineTaAtStart = (inlineSecAtStart && inlineSecAtStart.ta) ? inlineSecAtStart.ta.value : null;
+    state.saveInFlight += 1;
+    state.pollSeq += 1;
+    if (state.pollAbort) {
+      try { state.pollAbort.abort(); } catch (_) {}
+      state.pollAbort = null;
+    }
+    var finishStatus = function () { state.saveInFlight = Math.max(0, state.saveInFlight - 1); };
     dom.postJson("/t/" + encThread + "/notes/status", payload).then(function (res) {
+      finishStatus();
       if (el) el.disabled = false;
       if (res.status === 409) {
         var b = res.body || {};
@@ -1152,18 +1240,33 @@
       }
       if (!res.ok || !res.body) return;
       opts.onSuccess(res.body);
-      if (editor && typeof res.body.raw_text === "string") {
+      var editorTyped = !!(editor && editorValAtStart !== null && editor.value !== editorValAtStart);
+      var inlineTyped = !!(
+        state.inlineSec &&
+        state.inlineSec.ta &&
+        (state.inlineSec !== inlineSecAtStart ||
+          (inlineTaAtStart !== null && state.inlineSec.ta.value !== inlineTaAtStart))
+      );
+      var typedDuringSave = editorTyped || inlineTyped;
+      if (!typedDuringSave && editor && typeof res.body.raw_text === "string") {
         editor.value = res.body.raw_text;
         if (editor.__acHlSync) editor.__acHlSync();
+        if (state.inlineSec) closeInlineSectionEditor(false);
         window.Autocrank.dirtyScope("notes", false);
+      } else if (typedDuringSave) {
+        window.Autocrank.dirtyScope("notes", true);
       }
       if (res.body.sha256) {
         state.noteSha = res.body.sha256;
+        state.statusEtag = null;
         if (shaInput) shaInput.value = res.body.sha256;
       }
       ackVersion();
       if (opts.refreshPreview) triggerPreviewRefresh();
-    }).catch(function () { if (el) el.disabled = false; });
+    }).catch(function () {
+      finishStatus();
+      if (el) el.disabled = false;
+    });
   }
 
   // ---------- Editable Trail Goal (hunch) ----------
@@ -1207,7 +1310,7 @@
       if (!txt) return;
       jotInp.disabled = true;
       if (jotBtn) jotBtn.disabled = true;
-      var cur = editor.value.replace(/\s+$/, "");
+      var cur = activeLocalRaw().replace(/\s+$/, "");
       var line = (txt.indexOf("- ") === 0 || txt.indexOf("* ") === 0) ? txt : ("- " + txt);
       var nextRaw = (cur ? (cur + "\n\n") : "") + line + "\n";
       saveNoteBufferAsync(nextRaw).then(function (r) {
@@ -1233,7 +1336,7 @@
       if (!txt) return;
       steerInp.disabled = true;
       if (steerBtn) steerBtn.disabled = true;
-      var cur = editor.value.replace(/\r\n/g, "\n");
+      var cur = activeLocalRaw().replace(/\r\n/g, "\n");
       var lines = cur.split("\n");
       var qHeadingIdx = -1;
       for (var i = 0; i < lines.length; i++) {
@@ -1520,13 +1623,7 @@
   function saveInlineSectionEditor() {
     var sec = state.inlineSec;
     if (!sec || !editor || sec.saving) return;
-    var lines = editor.value.replace(/\r\n/g, "\n").split("\n");
-    var sIdx = Math.max(0, Math.min(sec.startLine - 1, lines.length));
-    var eIdx = Math.max(sIdx, Math.min(sec.endLine, lines.length));
-    var editedLines = sec.ta.value.replace(/\r\n/g, "\n").split("\n");
-    var merged = lines.slice(0, sIdx).concat(editedLines, lines.slice(eIdx));
-    var nextRaw = merged.join("\n");
-    if (editor.value.endsWith("\n") && !nextRaw.endsWith("\n")) nextRaw += "\n";
+    var nextRaw = buildInlineMergedRaw();
 
     sec.saving = true;
     if (sec.saveBtn) { sec.saveBtn.disabled = true; sec.saveBtn.textContent = "Saving..."; }
@@ -1535,6 +1632,10 @@
       if (!state.inlineSec || state.inlineSec !== sec) return;
       sec.saving = false;
       if (res.ok) {
+        if (res.typedDuringSave) {
+          if (sec.saveBtn) { sec.saveBtn.disabled = false; sec.saveBtn.textContent = "Save section"; }
+          return;
+        }
         closeInlineSectionEditor(false);
         return;
       }
@@ -1659,6 +1760,7 @@
   // Capture-phase Cmd/Ctrl+S intercept for inline section editor (runs before core.js form submit!)
   document.addEventListener("keydown", function (ev) {
     if (!state.inlineSec) return;
+    if (document.querySelector("dialog[open]")) return;
     if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key || "").toLowerCase() === "s") {
       ev.preventDefault();
       ev.stopImmediatePropagation();
@@ -2820,19 +2922,28 @@
 
   // ---------- Lightweight ETag lab-status poll & softRefreshLab ----------
   function pollLabStatus() {
-    if (isStatic || document.visibilityState === "hidden") return;
+    if (isStatic || document.visibilityState === "hidden" || state.saveInFlight > 0) return;
+    var pSeq = ++state.pollSeq;
+    var preSha = state.noteSha;
+    if (state.pollAbort) {
+      try { state.pollAbort.abort(); } catch (_) {}
+      state.pollAbort = null;
+    }
+    var ac = typeof AbortController === "function" ? new AbortController() : null;
+    state.pollAbort = ac;
     var hdrs = {};
     if (state.statusEtag) hdrs["If-None-Match"] = state.statusEtag;
     var url = "/t/" + encThread + "/notes/lab-status?file=" + encodeURIComponent(activeFile);
-    fetch(url, { headers: hdrs, cache: "no-store" })
+    fetch(url, { headers: hdrs, cache: "no-store", signal: ac ? ac.signal : undefined })
       .then(function (r) {
+        if (pSeq !== state.pollSeq || state.saveInFlight > 0 || state.noteSha !== preSha) return null;
         if (r.status === 304) return null;
         var et = r.headers.get("ETag");
         if (et) state.statusEtag = et;
         return r.ok ? r.json() : null;
       })
       .then(function (data) {
-        if (!data) return;
+        if (!data || pSeq !== state.pollSeq || state.saveInFlight > 0 || state.noteSha !== preSha) return;
         // 1. Staged plan banner (independent of #lab-suspect-slot)
         var banner = document.getElementById("lab-staged-banner");
         var cntEl = document.getElementById("lab-staged-count");

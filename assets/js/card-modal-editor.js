@@ -738,6 +738,7 @@
           + '<div class="cm-foot-acts"><button type="button" class="btn xs ghost" data-cm-act="cancel-edit">Cancel</button>'
           + '<button type="button" class="btn xs primary" data-cm-act="save-edit" disabled>Save note</button></div></div></div>';
         mountEditorScope(dlg);
+        setAuditControlsDisabled(dlg, true);
         autoGrowAll();
         var ta = dlg.querySelector("#cm-note-ta");
         if (ta) ta.focus();
@@ -804,10 +805,15 @@
     executeSave(dlg, shouldRun);
   }
 
+  var saveSeq = 0;
+
   function executeSave(dlg, runFailingAfter) {
     var st = cm().getState && cm().getState();
     if (!st || !draft || saving) return;
     saving = true;
+    var seq = ++saveSeq;
+    var saveThread = st.thread;
+    var saveCard = st.card;
     updateFootSlots(dlg);
 
     var payload = { expected_sha256: st.rawSha256 };
@@ -832,9 +838,19 @@
       payload.conventions = draft.conventions;
     }
 
-    var url = "/t/" + encodeURIComponent(st.thread) + "/c/" + encodeURIComponent(st.card) + "/edit";
+    var url = "/t/" + encodeURIComponent(saveThread) + "/c/" + encodeURIComponent(saveCard) + "/edit";
     var failingCheckId = runFailingAfter ? st.firstFailingCheck : null;
+    var isStillTargetCard = function () {
+      var cur = cm().getState && cm().getState();
+      return seq === saveSeq && !!cur && cur.thread === saveThread && cur.card === saveCard;
+    };
     cm().domApi().postJson(url, payload).then(function (res) {
+      if (!isStillTargetCard()) {
+        if (res.ok && res.body && res.body.ok) {
+          cm().markMutated(saveThread, saveCard);
+        }
+        return;
+      }
       saving = false;
       if (res.ok && res.body && res.body.ok) {
         var msg = res.body.hash_changed ? "Saved changes (revision hash updated)" : "Saved (revision hash unchanged)";
@@ -849,7 +865,7 @@
         conflictDiffMode = false;
         closePicker(true);
         syncGlobalDirty(null);
-        cm().markMutated();
+        cm().markMutated(saveThread, saveCard);
         cm().showToast(msg);
         cm().refreshCurrentCard({ preserveTab: false }).then(function (ok) {
           if (ok && failingCheckId && cm().handleRunCheck) {
@@ -867,6 +883,7 @@
         cm().showToast((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), true);
       }
     }).catch(function () {
+      if (!isStillTargetCard()) return;
       saving = false;
       saveConfirmPending = null;
       updateFootSlots(dlg);
@@ -1069,6 +1086,10 @@
     closePicker: closePicker,
     autoGrowAll: autoGrowAll,
     isFullEdit: function () { return editMode === "sections" || editMode === "raw"; },
+    isDirty: function () {
+      var st = cm().getState && cm().getState();
+      return !!(editMode && draft && st && analyzeChanges(st).dirty);
+    },
     isShowingConflictDiff: function () { return !!(conflictDiskRaw && conflictDiffMode); },
     onStatementLockChanged: function (isLockedNow) {
       var dlg = cm().getDialog && cm().getDialog();
@@ -1110,6 +1131,7 @@
     reset: function () {
       clearTimeout(previewTimer);
       previewSeq += 1;
+      saveSeq += 1;
       destroyEditorScope();
       closePicker(true);
       editMode = null;

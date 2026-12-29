@@ -259,6 +259,11 @@
       onDone: function (_line, cancelled) {
         activeES = null;
         markMutated();
+        var ed = editorApi();
+        if (ed && ed.isDirty && ed.isDirty()) {
+          showToast((cancelled ? "Job cancelled" : "Job finished") + " \u00B7 save or cancel draft to refresh");
+          return;
+        }
         showToast(cancelled ? "Job cancelled" : "Job finished");
         refreshCurrentCard({ preserveTab: true });
       },
@@ -279,13 +284,15 @@
     startInlineJobStream(dlg, url, cancelUrl);
   }
 
-  function markMutated() {
+  function markMutated(overrideThread, overrideCard) {
     modalMutated = true;
     diffLoadedFor = null;
     window.Autocrank.dom.ackVersion();
-    if (currentCard) {
+    var t = overrideThread || (currentCard && currentCard.thread);
+    var c = overrideCard || (currentCard && currentCard.card);
+    if (t && c) {
       document.dispatchEvent(new CustomEvent("autocrank:card-mutated", {
-        detail: { thread: currentCard.thread, card: currentCard.card }
+        detail: { thread: t, card: c }
       }));
     }
   }
@@ -556,9 +563,7 @@
     if (!dlg || dlg.dataset.cmBound === "1") return;
     dlg.dataset.cmBound = "1";
 
-    // Intercept native <dialog> Escape cancel so layered Escape & dirty guards never drop drafts.
-    dlg.addEventListener("cancel", function (ev) {
-      ev.preventDefault();
+    function handleDialogEscape() {
       if (typeof window.Autocrank.dismissSymPop === "function" && window.Autocrank.dismissSymPop()) {
         return;
       }
@@ -572,6 +577,28 @@
       }
       if (ed && ed.handleEscapeAfterUnlock && ed.handleEscapeAfterUnlock(dlg)) return;
       if (dlg.open) dlg.close();
+    }
+
+    // Intercept Escape on document (plus closedby="none") so Chromium CloseWatcher never forces
+    // an uncancelable close on repeated Escapes when the user clicks Cancel, and Escape still
+    // works if focus falls back to document.body after a re-render.
+    document.addEventListener("keydown", function (ev) {
+      if (!dlg.open || ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
+      var targetDlg = ev.target && ev.target.closest && ev.target.closest("dialog[open]");
+      if (targetDlg && targetDlg !== dlg) return;
+      if (!targetDlg) {
+        var openDlgs = document.querySelectorAll("dialog[open]");
+        if (openDlgs.length > 1 && openDlgs[openDlgs.length - 1] !== dlg) return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleDialogEscape();
+    });
+
+    // Fallback cancel guard for browsers without closedby="none".
+    dlg.addEventListener("cancel", function (ev) {
+      ev.preventDefault();
+      handleDialogEscape();
     });
     dlg.addEventListener("close", function () {
       if (typeof window.Autocrank.dismissSymPop === "function") window.Autocrank.dismissSymPop();

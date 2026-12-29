@@ -42,9 +42,11 @@
   window.Autocrank.insertTextareaText = insertTextareaText;
 
   // ---- 2. Single-pass math / code / frontmatter context scanner ----
-  function scanTextareaContext(val, pos) {
+  function scanTextareaContext(val, pos, mode) {
     var text = String(val || "");
     var limit = Math.max(0, Math.min(pos, text.length));
+    var isTypst = mode === "typst";
+    var isTex = mode === "tex";
     var inFrontmatter = false;
     var inFence = false;
     var inInlineCode = false;
@@ -76,10 +78,12 @@
     }
 
     var atLineStart = (i === 0 || text[i - 1] === "\n");
+    var onlyWsSinceLineStart = atLineStart;
     while (i < limit) {
       var ch = text[i];
       if (ch === "\n") {
         atLineStart = true;
+        onlyWsSinceLineStart = true;
         inInlineCode = false;
         i++;
         continue;
@@ -89,16 +93,50 @@
         var eol = text.indexOf("\n", i);
         i = eol >= 0 ? eol + 1 : limit;
         atLineStart = true;
+        onlyWsSinceLineStart = true;
         continue;
       }
       atLineStart = false;
       if (inFence) { i++; continue; }
       if (!mathKind && ch === "`") {
         inInlineCode = !inInlineCode;
+        onlyWsSinceLineStart = false;
         i++;
         continue;
       }
       if (inInlineCode) { i++; continue; }
+
+      // Comment skipping: Typst `//` / `/* ... */` or TeX `%` line comments (so `% cost $5` never flips math).
+      if (isTypst) {
+        if (ch === "/" && i + 1 < limit && text[i + 1] === "/") {
+          var tEol = text.indexOf("\n", i);
+          i = tEol >= 0 ? tEol + 1 : limit;
+          atLineStart = true;
+          onlyWsSinceLineStart = true;
+          continue;
+        }
+        if (ch === "/" && i + 1 < limit && text[i + 1] === "*") {
+          var depth = 1;
+          i += 2;
+          while (i < limit && depth > 0) {
+            if (text[i] === "/" && i + 1 < limit && text[i + 1] === "*") { depth++; i += 2; }
+            else if (text[i] === "*" && i + 1 < limit && text[i + 1] === "/") { depth--; i += 2; }
+            else { i++; }
+          }
+          continue;
+        }
+      } else if (ch === "%" && (isTex || onlyWsSinceLineStart || mathKind)) {
+        var bs = 0;
+        for (var k = i - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+        if (bs % 2 === 0) {
+          var cEol = text.indexOf("\n", i);
+          i = cEol >= 0 ? cEol + 1 : limit;
+          atLineStart = true;
+          onlyWsSinceLineStart = true;
+          continue;
+        }
+      }
+      if (ch !== " " && ch !== "\t") onlyWsSinceLineStart = false;
 
       if (mathKind) {
         if (ch === "\\" && i + 1 < limit) {
@@ -131,6 +169,7 @@
       }
 
       if (ch === "$" && i + 1 < limit && text[i + 1] === "$") {
+        if (isTypst) { i += 2; continue; }
         mathKind = "$$"; i += 2; continue;
       }
       if (ch === "$") {
@@ -979,7 +1018,7 @@
       if (!matchesTa(ta) || ta.readOnly || ta.disabled) { close(); return; }
       var pos = ta.selectionStart;
       if (pos == null || pos !== ta.selectionEnd) { close(); return; }
-      var ctx = scanTextareaContext(ta.value, pos);
+      var ctx = scanTextareaContext(ta.value, pos, detectEditorMode(ta));
       var res = opts.match(ta, ctx);
       if (!res || !res.items || !res.items.length) {
         var trig = matchAtTrigger(ta, ctx);
@@ -1010,6 +1049,13 @@
 
     function onKeydown(ev) {
       if (pop.hidden || !state.ta || ev.target !== state.ta) return;
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault(); ev.stopPropagation();
+        close();
+        return;
+      }
+      if (!state.items.length) return;
       if (ev.key === "ArrowDown") {
         ev.preventDefault(); ev.stopPropagation();
         state.idx = (state.idx + 1) % state.items.length;
@@ -1021,9 +1067,6 @@
       } else if (ev.key === "Tab" || (ev.key === "Enter" && state.enterAccepts)) {
         ev.preventDefault(); ev.stopPropagation();
         accept(state.idx, !!ev.shiftKey);
-      } else if (ev.key === "Escape") {
-        ev.preventDefault(); ev.stopPropagation();
-        close();
       }
     }
 
@@ -1040,9 +1083,9 @@
     }
 
     function onPopMousedown(ev) {
+      ev.preventDefault();
       var row = ev.target && ev.target.closest ? ev.target.closest("[" + rowAttr + "]") : null;
       if (!row) return;
-      ev.preventDefault();
       accept(parseInt(row.getAttribute(rowAttr) || "0", 10), !!ev.shiftKey);
     }
 

@@ -853,6 +853,18 @@
         finishClose();
       }
     }
+    document.addEventListener("keydown", function (ev) {
+      if (!dlg.open || ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
+      var targetDlg = ev.target && ev.target.closest && ev.target.closest("dialog[open]");
+      if (targetDlg && targetDlg !== dlg) return;
+      if (!targetDlg) {
+        var openDlgs = document.querySelectorAll("dialog[open]");
+        if (openDlgs.length > 1 && openDlgs[openDlgs.length - 1] !== dlg) return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      requestClose();
+    });
     dlg.addEventListener("cancel", function (ev) { ev.preventDefault(); requestClose(); });
     dlg.addEventListener("pointerdown", function (ev) { backdropDown = (ev.target === dlg); });
     dlg.addEventListener("click", function (ev) { var ok = backdropDown && ev.target === dlg; backdropDown = false; if (ok) requestClose(); });

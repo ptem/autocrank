@@ -666,14 +666,25 @@
       if (dlg && typeof dlg.showModal === "function") dlg.showModal();
     }
 
+    var rawSaving = false;
+
     function saveRawSource(acknowledgeCardEdits) {
       var rawTa = document.getElementById("ms-raw-source-ta");
-      if (!rawTa) return;
+      if (!rawTa || rawSaving) return;
+      rawSaving = true;
+      var saveBtn = document.getElementById("ms-raw-save-btn");
+      if (saveBtn) saveBtn.disabled = true;
+      var done = function () {
+        rawSaving = false;
+        var sb = document.getElementById("ms-raw-save-btn");
+        if (sb) sb.disabled = false;
+      };
       ctx.postJson("/manuscript/" + encodeURIComponent(ctx.getSlug()) + "/source/save", {
         raw_text: rawTa.value,
         expected_source_sha256: ctx.getSourceSha(),
         acknowledge_card_edits: !!acknowledgeCardEdits
       }).then(function (res) {
+        done();
         if (res.body && res.body.needs_confirmation && Array.isArray(res.body.modified_cards)) {
           openRawCardWarning(res.body.modified_cards);
           return;
@@ -684,6 +695,7 @@
           ctx.showToast((res.body && res.body.error) || "Save failed", true);
         }
       }).catch(function (e) {
+        done();
         ctx.showToast("Save error: " + (e.message || String(e)), true);
       });
     }

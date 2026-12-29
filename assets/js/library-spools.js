@@ -1006,6 +1006,14 @@
   }
 
   function loadPeekIntoBox(st, box, refStr, hist) {
+    if (box._peekAbort) {
+      try { box._peekAbort.abort(); } catch (_) {}
+      box._peekAbort = null;
+    }
+    var seq = (box._peekSeq || 0) + 1;
+    box._peekSeq = seq;
+    var ac = typeof AbortController === "function" ? new AbortController() : null;
+    box._peekAbort = ac;
     box.setAttribute("data-peek-ref", refStr);
     box._peekHistory = hist;
     var backHtml = hist.length
@@ -1013,9 +1021,10 @@
       : "";
     box.innerHTML = '<div class="lib-spool-peek-head">' + backHtml + '<span class="mono small muted">Loading ' + esc(refStr) + '…</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
     var params = new URLSearchParams({ ref: refStr, t: st.activeThread || "", peek: "1" });
-    fetch("/api/spools/item?" + params.toString())
+    fetch("/api/spools/item?" + params.toString(), { signal: ac ? ac.signal : undefined })
       .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error((d && d.error) || "Failed"); return d; }); })
       .then(function (d) {
+        if (box._peekSeq !== seq || !box.isConnected || box.getAttribute("data-peek-ref") !== refStr) return;
         var isWiki = /^(entry|wiki|article|concept|page)$/i.test(String(d.kind || ""));
         box.classList.toggle("is-wiki", isWiki);
         box.innerHTML = '<div class="lib-spool-peek-head">'
@@ -1033,6 +1042,8 @@
         }
       })
       .catch(function (err) {
+        if (err && err.name === "AbortError") return;
+        if (box._peekSeq !== seq || !box.isConnected || box.getAttribute("data-peek-ref") !== refStr) return;
         box.innerHTML = '<div class="lib-spool-peek-head">' + backHtml + '<span class="small t-err">' + esc((err && err.message) || "Could not load peek") + '</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
       });
   }

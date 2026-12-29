@@ -6,7 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
-from qa.fixtures.common import git_commit, run_cmd, write_human_signoff
+from qa.fixtures.common import git_commit, run_cmd, write_human_signoff, write_referee_pass
 
 
 def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
@@ -126,21 +126,7 @@ def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
                 "ABSTAIN": "Pending verification of small-prime generator table.",
             }[verdict]
             if verdict == "PASS":
-                run_cmd(
-                    [
-                        str(ac_bin), "--root", str(target), "referee", "record", th, cid,
-                        "--reviewer", "claude-code", "--stdin",
-                    ],
-                    input_text=(
-                        "```autocrank-verdict\n"
-                        "VERDICT: PASS\n"
-                        "PROOF_AUDIT: PASS\n"
-                        "CHECK_AUDIT: N/A\n"
-                        "EXCERPT_COVERAGE: N/A\n"
-                        f"SUMMARY: {notes}\n"
-                        "```\n"
-                    ),
-                )
+                write_referee_pass(ac_bin, target, th, cid, notes)
             else:
                 run_cmd([
                     str(ac_bin), "--root", str(target), "referee", "record", th, cid,
@@ -192,10 +178,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
             encoding="utf-8",
         )
         for cid in ("cheeger-inequality", "flattening-lemma"):
-            run_cmd(
-                [str(ac_bin), "--root", str(alex), "referee", "record", "spectral-gap", cid, "--reviewer", "claude-code", "--stdin"],
-                input_text="```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Verified.\n```\n",
-            )
+            write_referee_pass(ac_bin, alex, "spectral-gap", cid, "Verified.")
             write_human_signoff(alex, "spectral-gap", cid, "Verified clean.")
 
         run_cmd(["git", "-C", str(alex), "init", "-b", "main"])
@@ -219,10 +202,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
     )
     ch_path = sasha_cl / "threads" / "spectral-gap" / "cards" / "cheeger-inequality.md"
     ch_path.write_text(ch_path.read_text(encoding="utf-8") + "\nAdded explicit Fiedler truncation sign convention.\n", encoding="utf-8")
-    run_cmd(
-        [str(ac_bin), "--root", str(sasha_cl), "referee", "record", "spectral-gap", "mixing-time-corollary", "--reviewer", "claude-code", "--stdin"],
-        input_text="```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Verified L^2-to-TV bound.\n```\n",
-    )
+    write_referee_pass(ac_bin, sasha_cl, "spectral-gap", "mixing-time-corollary", "Verified L^2-to-TV bound.")
     (sasha_cl / "conventions.toml").write_text(
         '[symbols.spectral_gap]\nsymbol = "$\\\\lambda_1(\\\\mathcal{L}_G)$"\ndefinition = "First nontrivial eigenvalue of the normalized graph Laplacian."\n',
         encoding="utf-8",

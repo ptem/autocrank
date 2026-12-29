@@ -290,6 +290,7 @@
     }
 
     target.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0) return;
       var handle = resolveHandle(ev);
       if (!handle) return;
       if (typeof opts.canStart === "function" && !opts.canStart(ev, handle)) return;
@@ -301,6 +302,7 @@
     });
     moveTarget.addEventListener("pointermove", function (ev) {
       if (!activeHandle) return;
+      if (ev.isTrusted && ev.pointerType === "mouse" && ev.buttons === 0) { finish(ev); return; }
       if (typeof opts.onMove === "function") opts.onMove(ev, activeHandle);
     });
     function finish(ev) {
@@ -313,6 +315,8 @@
     }
     moveTarget.addEventListener("pointerup", finish);
     moveTarget.addEventListener("pointercancel", finish);
+    target.addEventListener("lostpointercapture", finish);
+    window.addEventListener("blur", finish);
     if (typeof opts.onReset === "function") {
       target.addEventListener("dblclick", function (ev) {
         var handle = resolveHandle(ev);
@@ -474,16 +478,7 @@
       origTy = st.ty;
       if (opts.panClass) vp.classList.add(opts.panClass);
     });
-    window.addEventListener("mousemove", function (ev) {
-      if (!dragging) return;
-      var dx = ev.clientX - startX;
-      var dy = ev.clientY - startY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
-      var st = opts.getState();
-      opts.setState({ tx: origTx + dx, ty: origTy + dy, scale: st.scale });
-      apply();
-    });
-    window.addEventListener("mouseup", function () {
+    function endDrag() {
       if (!dragging) return;
       dragging = false;
       if (opts.panClass) vp.classList.remove(opts.panClass);
@@ -493,7 +488,21 @@
           resetTimer = 0;
         }, 0);
       }
+    }
+    window.addEventListener("mousemove", function (ev) {
+      if (!dragging) return;
+      if (ev.isTrusted && ev.buttons === 0) { endDrag(); return; }
+      var dx = ev.clientX - startX;
+      var dy = ev.clientY - startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+      var st = opts.getState();
+      opts.setState({ tx: origTx + dx, ty: origTy + dy, scale: st.scale });
+      apply();
     });
+    window.addEventListener("mouseup", endDrag);
+    window.addEventListener("blur", endDrag);
+    window.addEventListener("contextmenu", endDrag);
+    window.addEventListener("pointercancel", endDrag);
     vp.addEventListener(
       "wheel",
       function (ev) {

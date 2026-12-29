@@ -155,7 +155,7 @@ fn render_sync_bar(
             ""
         };
         format!(
-            r#"<div class="sync-actions"><form method="post" action="/sync/commit" class="sync-commit-form"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<input type="text" name="message" class="sync-commit-input" placeholder="Commit message (optional)" aria-label="Optional commit message"{dis} /><button type="submit" class="primary"{dis}>Commit local changes</button></form></div>"#
+            r#"<div class="sync-actions"><form method="post" action="/sync/commit" class="sync-commit-form" data-save-form="1"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<input type="text" name="message" class="sync-commit-input" placeholder="Commit message (optional)" aria-label="Optional commit message"{dis} /><button type="submit" class="primary"{dis}>Commit local changes</button></form></div>"#
         )
     } else {
         let check_lbl = if probe_failed {

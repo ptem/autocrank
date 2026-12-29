@@ -393,7 +393,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   });
 
-  window.addEventListener("popstate", function () {
+  window.addEventListener("popstate", function (ev) {
     if (isStaticOrFile()) return;
     var url;
     try { url = new URL(location.href); } catch (_) { return; }
@@ -402,18 +402,21 @@ document.addEventListener("DOMContentLoaded", function () {
       lastHref = location.href;
       return;
     }
+    // Let the mounted Library SPA own intra-library popstate so dirty confirm fires once and
+    // editing keys/drafts clear atomically on OK or restore cleanly on Cancel.
+    if (isMountedLibraryUrl(url)) {
+      return;
+    }
     if (window.Autocrank.dirty) {
       if (!window.confirm("You have unsaved edits. Discard them and switch views?")) {
         try { history.pushState(null, "", lastHref); } catch (_) {}
+        if (ev && typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
         return;
       }
       window.Autocrank.clearAllDirtyScopes();
     }
     lastPathSearch = nextPathSearch;
     lastHref = location.href;
-    if (isMountedLibraryUrl(url)) {
-      return;
-    }
     if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
     location.reload();
   });

@@ -886,38 +886,48 @@
     });
   };
 
+  var detailSeqBySid = new Map();
   L.ensureSourceDetail = function (sid, opts) {
     var st = L.state;
     if (!sid || !st || st.staticExport) return Promise.resolve(L.detailCache.get(sid) || null);
     var force = !!(opts && opts.force);
     if (!force && L.detailCache.has(sid)) return Promise.resolve(L.detailCache.get(sid));
     if (!force && L.detailPending.has(sid)) return L.detailPending.get(sid);
+    var seq = (detailSeqBySid.get(sid) || 0) + 1;
+    detailSeqBySid.set(sid, seq);
     var url = "/library/" + encodeURIComponent(sid) + "/detail" + (st.activeThread ? ("?t=" + encodeURIComponent(st.activeThread)) : "");
     var p = fetch(url, { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (det) {
-        L.detailPending.delete(sid);
+        if (detailSeqBySid.get(sid) === seq) L.detailPending.delete(sid);
+        if (detailSeqBySid.get(sid) !== seq) return L.detailCache.get(sid) || null;
         if (det && det.source_id) {
           L.detailCache.set(sid, det);
           if (typeof L.onDetailLoaded === "function") L.onDetailLoaded(sid, det);
         }
         return det;
       })
-      .catch(function () { L.detailPending.delete(sid); return null; });
+      .catch(function () {
+        if (detailSeqBySid.get(sid) === seq) L.detailPending.delete(sid);
+        return null;
+      });
     L.detailPending.set(sid, p);
     return p;
   };
 
+  var snapshotSeq = 0;
   L.fetchSnapshotState = function (opts) {
     var st = L.state;
     if (!st || st.staticExport) return Promise.resolve(false);
     var o = opts || {};
+    var seq = ++snapshotSeq;
     var url = "/api/library/state" + (st.activeThread ? ("?t=" + encodeURIComponent(st.activeThread)) : "");
     var hdrs = { "Accept": "application/json" };
     if (!o.force && st.etag) hdrs["If-None-Match"] = "\"" + st.etag + "\"";
     return fetch(url, { headers: hdrs, cache: "no-store" })
       .then(function (r) { return (r.status === 304 || !r.ok) ? null : r.json(); })
       .then(function (nextSnap) {
+        if (seq !== snapshotSeq) return false;
         if (!nextSnap || !Array.isArray(nextSnap.sources)) return false;
         var prevSnap = st.snap;
         var prevByKey = new Map();
@@ -1410,9 +1420,10 @@
   var hePreviewDebounce = null;
 
   L.confirmDiscardDirty = function () {
-    if (!window.Autocrank.dirty) return true;
-    if (!window.confirm("You have unsaved excerpt edits. Discard them?")) return false;
-    window.Autocrank.dirtyScope("library", false);
+    if (window.Autocrank.dirty) {
+      if (!window.confirm("You have unsaved excerpt edits. Discard them?")) return false;
+      window.Autocrank.dirtyScope("library", false);
+    }
     if (L.state) { L.state.editingFullKey = null; L.state.editingNoteKey = null; L.state.activeDraft = null; }
     return true;
   };
@@ -1609,7 +1620,11 @@
     }
     var pi = L.byId("lib-reader-pg-inp");
     if (pi) pi.onchange = function (ev) {
-      var pg = parseInt(ev.target.value, 10) || 1;
+      var det = st.activePaperId ? L.detailCache.get(st.activePaperId) : null;
+      var maxPg = (det && det.pdf_page_count) || parseInt(ev.target.max, 10) || 5000;
+      var parsed = parseInt(ev.target.value, 10);
+      var pg = Math.max(1, Math.min(maxPg, isNaN(parsed) ? 1 : parsed));
+      ev.target.value = String(pg);
       st.activePage = pg;
       L.scrollReaderDocToPage(pg);
     };
@@ -1690,6 +1705,7 @@
       onMove: function (ev) {
         var sp = L.byId("lib-split-two"); if (!sp) return;
         var r = sp.getBoundingClientRect();
+        if (!r.width || r.width <= 0) return;
         L.state.splitPct = Math.round(Math.max(28, Math.min(72, ((ev.clientX - r.left) / r.width) * 100)) * 10) / 10;
         sp.style.setProperty("--lib-split-pct", L.state.splitPct + "%");
       },
@@ -1721,7 +1737,18 @@
       var st = L.state;
       var t = ev.target;
       if (!st || !t || !t.getAttribute) return;
-      if (t.matches("form.lib-note-ed textarea")) { window.Autocrank.dirtyScope("library", true); return; }
+      if (t.matches("form.lib-note-ed textarea")) {
+        var nek = t.getAttribute("data-draft-ex") || (t.closest("form.lib-note-ed") && t.closest("form.lib-note-ed").getAttribute("data-note-form"));
+        var nfound = nek ? L.findExcerptByKey(nek) : null;
+        if (nfound) {
+          if (!st.activeDraft || st.activeDraft.exKey !== nek) {
+            st.activeDraft = L.makeExcerptDraft(nek, nfound.ex);
+          }
+          st.activeDraft.notes = t.value;
+        }
+        window.Autocrank.dirtyScope("library", true);
+        return;
+      }
       var df = t.getAttribute("data-draft-field");
       if (!df) return;
       var ek = t.getAttribute("data-draft-ex"), found = L.findExcerptByKey(ek);
@@ -2152,22 +2179,26 @@
       var inInput = dom.isTypingInput(ev.target);
 
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-        var f1 = document.querySelector("form.lib-hash-editor");
-        if (f1) { ev.preventDefault(); L.saveHashEditor(f1, st.tab === "verify"); return; }
-        var f2 = document.querySelector("form.lib-note-ed");
-        if (f2) { ev.preventDefault(); L.saveQuickNote(f2); return; }
+        var anyOpen = L.isAnyDialogOpen();
+        if (!anyOpen) {
+          var f1 = document.querySelector("form.lib-hash-editor");
+          if (f1) { ev.preventDefault(); L.saveHashEditor(f1, st.tab === "verify"); return; }
+          var f2 = document.querySelector("form.lib-note-ed");
+          if (f2) { ev.preventDefault(); L.saveQuickNote(f2); return; }
+        }
         var pcBtn = L.byId("lib-pc-commit");
-        if (pcBtn && !pcBtn.disabled && L.isAnyDialogOpen()) { ev.preventDefault(); pcBtn.click(); return; }
-        if (st.tab === "verify" && L.getActiveStagedList().length && !L.isAnyDialogOpen()) { ev.preventDefault(); L.openPreCommitModal([]); return; }
+        if (pcBtn && !pcBtn.disabled && anyOpen) { ev.preventDefault(); pcBtn.click(); return; }
+        if (st.tab === "verify" && L.getActiveStagedList().length && !anyOpen) { ev.preventDefault(); L.openPreCommitModal([]); return; }
       }
 
       if (ev.key === "Escape") {
+        if (L.isAnyDialogOpen()) return;
         var menu = L.byId("lib-action-menu"); if (menu && !menu.hidden) { menu.hidden = true; return; }
         if (st.searchOpen) { st.searchOpen = false; L.renderSearchPopover(); return; }
         if (st.issuesOpen) { st.issuesOpen = false; L.renderIssuesPopover(); return; }
         if (st.filterPopOpen) { st.filterPopOpen = false; L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
         if (st.openDepPeeks.size) { st.openDepPeeks.clear(); L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
-        if ((st.editingFullKey || st.editingNoteKey) && !L.isAnyDialogOpen()) {
+        if (st.editingFullKey || st.editingNoteKey) {
           if (inInput) { ev.target.blur(); L.showToast("Press Esc again to cancel edit"); return; }
           if (!L.confirmDiscardDirty()) return;
           st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.Autocrank.dirtyScope("library", false);
@@ -2175,8 +2206,8 @@
           return;
         }
         if (!inInput && st.tab === "spools" && typeof L.handleSpoolsKeydown === "function" && L.handleSpoolsKeydown(ev)) return;
-        if (st.tab === "sources" && st.selectedSources.size && !L.isAnyDialogOpen()) { st.selectedSources.clear(); L.syncSelectionDomInPlace(); return; }
-        if (st.tab === "sources" && st.previewSourceId && !L.isAnyDialogOpen()) { st.previewSourceId = null; L.patchSourcesPreviewInPlace(); return; }
+        if (st.tab === "sources" && st.selectedSources.size) { st.selectedSources.clear(); L.syncSelectionDomInPlace(); return; }
+        if (st.tab === "sources" && st.previewSourceId) { st.previewSourceId = null; L.patchSourcesPreviewInPlace(); return; }
         return;
       }
 
@@ -2227,9 +2258,13 @@
           st.previewSourceId = vis[idx < 0 ? 0 : Math.max(0, idx - 1)];
           L.patchSourcesPreviewInPlace();
           var r2 = document.querySelector('[data-src-row="' + CSS.escape(st.previewSourceId) + '"]'); if (r2) r2.scrollIntoView({ block: "nearest" });
+        } else if ((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.closest && ev.target.closest('[data-act="toggle-shelf"]')) {
+          ev.preventDefault();
+          ev.target.closest('[data-act="toggle-shelf"]').click();
+          return;
         } else if (ev.key === "Enter" && st.previewSourceId) {
           var tag = (ev.target && ev.target.tagName || "").toLowerCase();
-          if (tag !== "button" && tag !== "a") {
+          if (tag !== "button" && tag !== "a" && !(ev.target && ev.target.getAttribute && ev.target.getAttribute("role") === "button")) {
             ev.preventDefault(); L.openInReader(st.previewSourceId, null, null, false);
           }
         }
@@ -2254,7 +2289,12 @@
     window.addEventListener("popstate", function () {
       var st = L.state;
       if (!st || st.staticExport || !/^\/library(\/|$)/.test(location.pathname)) return;
-      if (!L.confirmDiscardDirty()) { L.syncUrl({ replace: true }); return; }
+      if (!L.confirmDiscardDirty()) {
+        L.syncUrl({ replace: true });
+        if (typeof window.Autocrank.syncNavUrl === "function") window.Autocrank.syncNavUrl();
+        return;
+      }
+      if (typeof window.Autocrank.syncNavUrl === "function") window.Autocrank.syncNavUrl();
       var sp = new URLSearchParams(location.search || "");
       var tabQ = sp.get("tab");
       var spoolItemM = location.pathname.match(/^\/library\/(@[^/]+\/[^/]+)$/);

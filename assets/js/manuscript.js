@@ -877,15 +877,19 @@
           ta.dataset.msOrigText = savedText;
           if (res.body.source_sha256) ctx.setSourceSha(res.body.source_sha256);
           if (res.body.history) ctx.syncHistory(res.body.history);
-          window.Autocrank.dirtyScope("manuscript", !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])'));
+          var typedAfterSave = ta.value !== savedText;
+          window.Autocrank.dirtyScope(
+            "manuscript",
+            typedAfterSave || !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])')
+          );
           ctx.ackVersion();
-          if (stEl) stEl.textContent = "saved";
+          if (stEl) stEl.textContent = typedAfterSave ? "unsaved..." : "saved";
           var ren = blk.querySelector(".ms-prose-rendered");
           if (ren && typeof res.body.rendered_html === "string") {
             ren.innerHTML = res.body.rendered_html;
             if (typeof renderAutocrankMath === "function") renderAutocrankMath(ren);
           }
-          if (closeAfter) {
+          if (closeAfter && !typedAfterSave) {
             closeProseEditor(proseId, false, { restoreFocus: false, clearTimers: false });
           }
         } else {
@@ -953,6 +957,7 @@
           }
           if ((ev.metaKey || ev.ctrlKey) && (ev.key === "Enter" || ev.key.toLowerCase() === "s")) {
             ev.preventDefault();
+            ev.stopPropagation();
             closeProseEditor(pid, true);
           }
         });
@@ -1253,9 +1258,28 @@
       var texWrap = sec.querySelector(":scope > .ms-sec-tex-wrap");
       if (rib) rib.hidden = isOpen;
       if (head) head.hidden = !isOpen;
+      if (texWrap && !isOpen) {
+        if (texWrap.classList.contains("is-editing")) {
+          var hasUnsavedTex = Array.prototype.some.call(
+            texWrap.querySelectorAll("textarea"),
+            function (ta) { return ta.value !== ta.defaultValue; }
+          );
+          if (!hasUnsavedTex) {
+            texWrap.classList.remove("is-editing");
+            var hdrBtn = sec.querySelector(".ms-sec-head [data-ms-sec-unfurl]");
+            if (hdrBtn) {
+              hdrBtn.classList.remove("is-on");
+              hdrBtn.textContent = "Section " + msLang();
+            }
+          }
+        }
+        texWrap.hidden = true;
+      } else if (texWrap && isOpen && texWrap.classList.contains("is-editing")) {
+        texWrap.hidden = false;
+      }
       if (body) body.hidden = !isOpen || (texWrap && !texWrap.hidden);
-      if (texWrap && !isOpen) texWrap.hidden = true;
     });
+    window.Autocrank.dirtyScope("manuscript", !!(ui.rawEditing || shell.querySelector(".is-editing")));
   }
 
   function applyUiState() {
@@ -1436,8 +1460,26 @@
     }
   }
 
+  var partialSeq = 0;
+  var softRefreshAbort = null;
+  var historyBusy = false;
+
+  function confirmDiscardNonSlotEdits() {
+    var hasNonSlot = !!(
+      ui.rawEditing
+      || shell.querySelector(".ms-prose-block.is-editing, .ms-sec-tex-wrap.is-editing, #ms-paper-header.is-editing, #ms-raw-source-ta.is-editing")
+    );
+    if (!hasNonSlot) return true;
+    return window.confirm("You have unsaved manuscript edits (prose, section TeX, header, or raw source). Discard them and continue?");
+  }
+
   function applyPartial(partial, focusProseId, focusSecId) {
     if (!partial) return;
+    partialSeq += 1;
+    if (softRefreshAbort) {
+      try { softRefreshAbort.abort(); } catch (_) {}
+      softRefreshAbort = null;
+    }
     var centerEl = document.getElementById("ms-center");
     var rightEl = document.getElementById("ms-right");
     var prevScroll = document.getElementById("ms-paper-scroll") ? document.getElementById("ms-paper-scroll").scrollTop : 0;
@@ -1510,6 +1552,7 @@
 
   function sendStructure(payload) {
     if (msCfg.readOnly) return Promise.resolve();
+    if (!confirmDiscardNonSlotEdits()) return Promise.resolve();
     payload.expected_manifest_sha256 = msCfg.manifestSha;
     return postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/structure", payload).then(function (res) {
       if (res.ok && res.body && res.body.partial) {
@@ -1526,6 +1569,7 @@
 
   function sendCardSync(payload) {
     if (msCfg.readOnly) return Promise.resolve();
+    if (!confirmDiscardNonSlotEdits()) return Promise.resolve();
     return postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/cards/sync", payload).then(function (res) {
       if (res.ok && res.body && res.body.partial) {
         applyPartial(res.body.partial, null, null);
@@ -1539,9 +1583,20 @@
   }
 
   function performHistory(kind) {
-    if (msCfg.readOnly) return;
+    if (msCfg.readOnly || historyBusy) return;
+    if (!confirmDiscardNonSlotEdits()) return;
+    historyBusy = true;
+    var uBtn = document.getElementById("ms-undo-btn");
+    var rBtn = document.getElementById("ms-redo-btn");
+    if (uBtn) uBtn.disabled = true;
+    if (rBtn) rBtn.disabled = true;
+    var finishHist = function () {
+      historyBusy = false;
+      syncHistoryButtons(msCfg.history);
+    };
     postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/" + kind, {}).then(function (res) {
-      if (res.body && res.body.history) syncHistoryButtons(res.body.history);
+      if (res.body && res.body.history) msCfg.history = res.body.history;
+      finishHist();
       if (res.ok && res.body && res.body.partial) {
         applyPartial(res.body.partial, null, null);
         ackVersion();
@@ -1550,6 +1605,7 @@
         showToast((res.body && res.body.error) || ("Cannot " + kind), true);
       }
     }).catch(function (e) {
+      finishHist();
       showToast(kind + " failed: " + (e.message || String(e)), true);
     });
   }
@@ -2034,12 +2090,21 @@
       if (syncBanner) syncBanner.classList.add("visible");
       return true;
     }
+    var reqSeq = partialSeq;
+    if (softRefreshAbort) {
+      try { softRefreshAbort.abort(); } catch (_) {}
+      softRefreshAbort = null;
+    }
+    var ac = typeof AbortController === "function" ? new AbortController() : null;
+    softRefreshAbort = ac;
     fetch("/manuscript/" + encodeURIComponent(msCfg.slug) + "/partial", {
       headers: { "Accept": "application/json" },
-      cache: "no-store"
+      cache: "no-store",
+      signal: ac ? ac.signal : undefined
     })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (data) {
+        if (reqSeq !== partialSeq) return;
         if (isEditing()) {
           var sb = document.getElementById("sync-banner");
           if (sb) sb.classList.add("visible");

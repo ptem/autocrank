@@ -261,7 +261,7 @@
   var WRAP_PAIRS = { "$": "$", "{": "}", "(": ")" };
 
   function handleEditorKeydown(ev, ta, acCtrl) {
-    if (!ta || ta.readOnly || ta.disabled) return;
+    if (!ta || ta.readOnly || ta.disabled || ev.isComposing || ev.keyCode === 229) return;
     var singleLine = (ta.classList && ta.classList.contains("conv-singleline-ta")) || ta.getAttribute("rows") === "1";
     if (singleLine && ev.key === "Enter" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       ev.preventDefault();
@@ -282,6 +282,18 @@
         return;
       }
       var lineStart = s === 0 ? 0 : (val.lastIndexOf("\n", s - 1) + 1);
+      if (s === e && ev.shiftKey) {
+        var lineEnd = val.indexOf("\n", s);
+        if (lineEnd < 0) lineEnd = val.length;
+        var curLine = val.slice(lineStart, lineEnd);
+        var m = curLine.match(/^(?:  |\t)/);
+        if (!m) return;
+        var removed = m[0].length;
+        ins(ta, lineStart, lineStart + removed, "");
+        var nextCaret = Math.max(lineStart, s - removed);
+        try { ta.setSelectionRange(nextCaret, nextCaret); } catch (_) {}
+        return;
+      }
       var block = val.slice(lineStart, e);
       var lines = block.split("\n");
       var nextLines = lines.map(function (ln) {
@@ -289,6 +301,7 @@
         return "  " + ln;
       });
       var replaced = nextLines.join("\n");
+      if (replaced === block) return;
       ins(ta, lineStart, e, replaced);
       try {
         ta.setSelectionRange(lineStart, lineStart + replaced.length);

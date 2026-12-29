@@ -268,7 +268,7 @@ fn render_lab_left_rail(
         format!(
             r#"<form method="post" action="/t/{slug_esc}/notes/new" class="quick-add lab-quick-new" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="text" name="name" placeholder="New file (.md, .tex, .typ)..." required />
+  <input type="text" name="name" aria-label="New note file name" placeholder="New file (.md, .tex, .typ)..." required />
   <button type="submit" title="Create file">+</button>
 </form>"#,
             csrf = escape_html(csrf_token)
@@ -530,7 +530,7 @@ fn render_markdown_note_main(ctx: MarkdownMainCtx<'_>) -> (String, String) {
 
     let quick_jot = if is_scratch && !mode.is_read_only() {
         r#"<div id="lab-quick-jot" class="lab-jot-box">
-      <input type="text" id="lab-quick-jot-inp" class="lab-jot-inp" placeholder="Jot a quick thought, equation, or - [?] question (Enter to add)..." data-no-dirty="1" />
+      <input type="text" id="lab-quick-jot-inp" class="lab-jot-inp" aria-label="Quick jot thought or open question" placeholder="Jot a quick thought, equation, or - [?] question (Enter to add)..." data-no-dirty="1" />
       <button type="button" id="lab-quick-jot-btn" class="lab-mini-btn primary">Add note</button>
     </div>"#
     } else {

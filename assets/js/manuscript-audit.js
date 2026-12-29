@@ -836,6 +836,7 @@
         })
         .then(function (html) {
           host.dataset.msLoading = "";
+          if (!host.isConnected) return;
           host.innerHTML = html;
           openLoadedDrawer(host.querySelector(".ms-slab-editor"));
         })
@@ -1162,6 +1163,8 @@
           if (pfTa && typeof res.body.spliced_proof_tex === "string" && res.body.spliced_proof_tex.trim()) {
             var cur = (pfTa.value || "").trim();
             pfTa.value = cur ? (cur + "\n\n" + res.body.spliced_proof_tex) : res.body.spliced_proof_tex;
+            pfTa.dispatchEvent(new Event("input", { bubbles: true }));
+            if (pfTa.__acHlSync) pfTa.__acHlSync();
             autoGrow(pfTa);
             if (drawer) refreshEditorFeedback(drawer);
             redrawLoom();

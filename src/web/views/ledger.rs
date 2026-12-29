@@ -1378,7 +1378,7 @@ pub fn render_ledger_page(
     <div class="conv-toolbar">
       <div class="conv-toolbar-left">
         <div class="conv-search-wrap">
-          <input type="text" id="conv-search" class="ctrl-sm" placeholder="Search symbol, key, source, spool..." title="Focus search (/)" autocomplete="off" />
+          <input type="text" id="conv-search" class="ctrl-sm" aria-label="Search conventions" placeholder="Search symbol, key, source, spool..." title="Focus search (/)" autocomplete="off" />
           <button type="button" id="conv-search-clear" class="conv-search-clear" hidden aria-label="Clear search">&times;</button>
         </div>
         <div class="conv-slice-wrap" id="conv-slice-wrap">

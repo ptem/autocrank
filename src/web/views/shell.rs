@@ -643,11 +643,11 @@ pub fn page_shell(
         global_dialogs = match mode {
             AccessMode::StaticExport { .. } => "",
             AccessMode::ReadOnly => {
-                r#"<dialog id="card-modal" class="card-modal" data-no-dirty="1" aria-labelledby="card-modal-title"><div class="cm-mount"></div><div id="cm-toast" class="cm-toast" role="status" aria-live="polite"></div></dialog>"#
+                r#"<dialog id="card-modal" class="card-modal" closedby="none" data-no-dirty="1" aria-labelledby="card-modal-title"><div class="cm-mount"></div><div id="cm-toast" class="cm-toast" role="status" aria-live="polite"></div></dialog>"#
             }
             AccessMode::LocalEdit => {
-                r#"<dialog id="settings-dialog" class="settings-dialog" data-no-dirty="1" aria-label="Settings"></dialog>
-  <dialog id="card-modal" class="card-modal" data-no-dirty="1" aria-labelledby="card-modal-title"><div class="cm-mount"></div><div id="cm-chip-picker" class="cm-chip-picker" hidden><input type="text" id="cm-chip-picker-inp" class="cm-chip-picker-inp" placeholder="Filter or type slug..." /><div id="cm-chip-picker-list" class="cm-chip-picker-list"></div></div><div id="cm-toast" class="cm-toast" role="status" aria-live="polite"></div></dialog>"#
+                r#"<dialog id="settings-dialog" class="settings-dialog" closedby="none" data-no-dirty="1" aria-label="Settings"></dialog>
+  <dialog id="card-modal" class="card-modal" closedby="none" data-no-dirty="1" aria-labelledby="card-modal-title"><div class="cm-mount"></div><div id="cm-chip-picker" class="cm-chip-picker" hidden><input type="text" id="cm-chip-picker-inp" class="cm-chip-picker-inp" placeholder="Filter or type slug..." /><div id="cm-chip-picker-list" class="cm-chip-picker-list"></div></div><div id="cm-toast" class="cm-toast" role="status" aria-live="polite"></div></dialog>"#
             }
         },
     )

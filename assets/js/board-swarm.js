@@ -1011,12 +1011,15 @@
     if (swarmModal) {
       if (swarmModalClose) swarmModalClose.addEventListener("click", function () { swarmModal.close(); });
       if (swarmCancelModal) swarmCancelModal.addEventListener("click", function () { swarmModal.close(); });
-      swarmModal.addEventListener("click", function (ev) {
-        if (ev.target === swarmModal) swarmModal.close();
-      });
-      swarmModal.addEventListener("close", function () {
-        B.flushPendingBoardReload();
-      });
+      if (D && D.bindDialog) {
+        D.bindDialog(swarmModal, {
+          onClose: function () { B.flushPendingBoardReload(); }
+        });
+      } else {
+        swarmModal.addEventListener("close", function () {
+          B.flushPendingBoardReload();
+        });
+      }
       if (swarmRecheckBtn) {
         swarmRecheckBtn.addEventListener("click", function () { loadSwarmPreflight(true); });
       }
