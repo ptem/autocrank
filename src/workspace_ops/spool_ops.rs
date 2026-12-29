@@ -219,7 +219,7 @@ pub fn commit_prepared_spool_add(
     if !is_valid_spool_mount(&mount) {
         bail!("invalid spool mount name `{mount}`");
     }
-
+    let _locks = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
     let ws = Workspace::load(root)?;
     if let Some(ref err) = ws.spools.config_error {
         bail!("cannot modify `spools.toml` while it has an error: {err}");
@@ -642,7 +642,9 @@ pub async fn spool_update(
 
     if !dry_run {
         commit_staged_spool(staged_new, &new_sha256)?;
-        let mut cfg = ws.spools.config.clone();
+        let _locks = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
+        let ws_latest = Workspace::load(root)?;
+        let mut cfg = ws_latest.spools.config.clone();
         if let Some(entry) = cfg.spools.get_mut(mount) {
             let changed_blob = entry.file_sha256 != new_sha256;
             entry.version = new_mf.version.clone();
@@ -673,6 +675,13 @@ pub async fn spool_update(
 }
 
 pub fn spool_remove(root: &Path, mount: &str, force: bool) -> Result<usize> {
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+        ],
+    )?;
     let ws = Workspace::load(root)?;
     let is_quarantined = ws.spools.invalid_mounts.contains_key(mount);
     if ws.spools.get_mount(mount).is_none() && !is_quarantined {
@@ -712,6 +721,7 @@ pub fn spool_remove(root: &Path, mount: &str, force: bool) -> Result<usize> {
 }
 
 pub fn spool_set_trust(root: &Path, mount: &str, trust: SpoolTrust) -> Result<String> {
+    let _locks = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
     let ws = Workspace::load(root)?;
     if let Some(err) = &ws.spools.config_error {
         bail!("cannot modify spool trust while `spools.toml` has errors: {err}");
@@ -730,6 +740,7 @@ pub fn spool_set_trust(root: &Path, mount: &str, trust: SpoolTrust) -> Result<St
 /// Pin one `@<mount>/<item_id>` item into `.evidence/_spools/<mount>.json` from its hydrated blob.
 /// On miss, checks `retired` redirects and top-3 FTS hits for an actionable error message.
 pub fn pin_spool_item_for_link(root: &Path, mount: &str, item_id: &str) -> Result<SpoolPinEntry> {
+    let _locks = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
     let ws = Workspace::load(root)?;
     if let Some(err) = ws.spools.invalid_mounts.get(mount) {
         bail!("cannot pin item from invalid spool mount `{mount}`: {err}");
@@ -796,6 +807,7 @@ pub fn set_spool_item_suspect(
     if !crate::identifiers::is_valid_spool_mount(mount) {
         bail!("invalid spool mount `{mount}`");
     }
+    let _locks = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Evidence)?;
     let ws = Workspace::load(root)?;
     if let Some(err) = ws.spools.invalid_mounts.get(mount) {
         bail!("spool mount `{mount}` in `spools.toml` is invalid: {err}");
@@ -1341,6 +1353,14 @@ pub fn adopt_spool_item_into_thread(
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
+    let _locks = crate::fsutil::acquire_domain_locks(
+        root,
+        &[
+            crate::fsutil::LockDomain::Cards,
+            crate::fsutil::LockDomain::Evidence,
+            crate::fsutil::LockDomain::Conventions,
+        ],
+    )?;
     let ws = Workspace::load(root)?;
     let Some(td) = ws.threads.get(thread) else {
         bail!("unknown thread `{thread}`");
@@ -1535,6 +1555,7 @@ pub fn adopt_spool_symbol(
     stem: &str,
     alias: Option<&str>,
 ) -> Result<(String, String, String, String)> {
+    let _locks = crate::fsutil::acquire_domain_lock(root, crate::fsutil::LockDomain::Conventions)?;
     let ws = Workspace::load(root)?;
     if let Some(th) = scope_thread
         && let Some(td) = ws.threads.get(th)
@@ -1568,6 +1589,11 @@ pub fn adopt_spool_symbol(
         crate::spool::lint::validate_adoptable_spool_macro(&key, &tex_str, &exp_tex_str)
     {
         bail!("refusing to adopt unsafe spool macro `{key}`: {reason}");
+    }
+    if let Some(reason) =
+        crate::spool::lint::validate_adoptable_spool_typst_macro(&key, &typst_str, &exp_typst_str)
+    {
+        bail!("refusing to adopt unsafe spool Typst macro `{key}`: {reason}");
     }
     let conv_to_entry = |k: &str, cv: &crate::model::Convention| -> (String, String, String) {
         let (stem, tex) = match cv.effective_tex_macro(k) {

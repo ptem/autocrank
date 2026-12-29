@@ -669,6 +669,52 @@ fn unmask_protected_spans(text: &str, items: &[MaskItem], engine: ManuscriptEngi
     out
 }
 
+fn escape_tex_literal_arg(raw: &str, inside_brackets: bool) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '%' => out.push_str("\\%"),
+            '#' => out.push_str("\\#"),
+            '$' => out.push_str("\\$"),
+            '&' => out.push_str("\\&"),
+            '_' => out.push_str("\\_"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '[' if inside_brackets => out.push_str("{[}"),
+            ']' if inside_brackets => out.push_str("{]}"),
+            other if !other.is_control() => out.push(other),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn escape_typst_content_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '#' | '[' | ']' | '$' | '*' | '_' | '<' | '>' | '`' | '@' | '~' | '/' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other if !other.is_control() => out.push(other),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn sanitize_typst_cite_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        .collect()
+}
+
 fn resolve_wikilink_token(raw_inner: &str, scope: &mut WikilinkResolveScope<'_>) -> String {
     let trimmed = raw_inner.trim();
     if trimmed.is_empty() {
@@ -695,21 +741,24 @@ fn resolve_wikilink_token(raw_inner: &str, scope: &mut WikilinkResolveScope<'_>)
             .unwrap_or(item_id);
         return match scope.engine {
             ManuscriptEngine::Tex => {
-                let mut loc_esc = String::new();
-                escape_tex_plain_chunk(locator, &mut loc_esc, false, false);
+                let loc_esc = escape_tex_literal_arg(locator, true);
+                let key_esc = sanitize_typst_cite_key(&cite_key);
                 if let Some(lbl) = custom_lbl {
                     let mut esc = String::new();
-                    escape_tex_plain_chunk(lbl, &mut esc, false, false);
-                    format!("{esc}~\\cite[{loc_esc}]{{{cite_key}}}")
+                    escape_tex_plain_chunk(lbl, &mut esc, false, true);
+                    format!("{esc}~\\cite[{loc_esc}]{{{key_esc}}}")
                 } else {
-                    format!("\\cite[{loc_esc}]{{{cite_key}}}")
+                    format!("\\cite[{loc_esc}]{{{key_esc}}}")
                 }
             }
             ManuscriptEngine::Typst => {
+                let loc_esc = escape_typst_content_text(locator);
+                let key_esc = sanitize_typst_cite_key(&cite_key);
                 if let Some(lbl) = custom_lbl {
-                    format!("{lbl} #cite(<{cite_key}>, supplement: [{locator}])")
+                    let lbl_esc = escape_typst_content_text(lbl);
+                    format!("{lbl_esc} #cite(<{key_esc}>, supplement: [{loc_esc}])")
                 } else {
-                    format!("#cite(<{cite_key}>, supplement: [{locator}])")
+                    format!("#cite(<{key_esc}>, supplement: [{loc_esc}])")
                 }
             }
         };
@@ -1115,6 +1164,8 @@ pub fn make_proof_sketch(proof: &str) -> String {
     let mut best_sentence: Option<usize> = None;
     let mut best_space: Option<usize> = None;
     let mut first_block_end: Option<usize> = None;
+    let mut char_pos = 0usize;
+    let mut counted_up_to = 0usize;
 
     while i < bytes.len() {
         if let Some(next_i) = consume_math_span(first_para, i)
@@ -1128,7 +1179,8 @@ pub fn make_proof_sketch(proof: &str) -> String {
             continue;
         }
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            let next_len = first_para[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
             continue;
         }
         if bytes[i] == b'{' {
@@ -1144,7 +1196,10 @@ pub fn make_proof_sketch(proof: &str) -> String {
         let ch = first_para[i..].chars().next().unwrap_or(' ');
         let next_i = i + ch.len_utf8();
         if brace_depth == 0 {
-            let char_pos = first_para[..next_i].chars().count();
+            if next_i > counted_up_to {
+                char_pos += first_para[counted_up_to..next_i].chars().count();
+                counted_up_to = next_i;
+            }
             if char_pos <= 260 && matches!(ch, '.' | '!' | '?') {
                 let followed_by_space =
                     next_i == bytes.len() || first_para[next_i..].starts_with(char::is_whitespace);
@@ -1330,5 +1385,15 @@ mod tests {
         let sk = make_proof_sketch(&long_pf);
         assert_eq!(sk.matches('$').count() % 2, 0);
         assert!(sk.starts_with("First sentence establishes the setup cleanly."));
+
+        // Backslash followed by multi-byte UTF-8 (`\u{00a0}`, `\é`, `\α`) must never panic.
+        for bad in [
+            format!("Proof starts\\\u{00a0}cleanly {}", "word ".repeat(80)),
+            format!("Proof starts\\é cleanly {}", "word ".repeat(80)),
+            format!("Proof starts\\α cleanly {}", "word ".repeat(80)),
+        ] {
+            let out = make_proof_sketch(&bad);
+            assert!(!out.is_empty());
+        }
     }
 }

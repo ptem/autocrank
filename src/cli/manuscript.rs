@@ -18,11 +18,10 @@ use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
     ManuscriptVerdict, SeedTarget, VerifyManuscriptOptions, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    compile_manuscript_pdf_with_sandbox, create_manuscript_with_options, evaluate_all_slot_audits,
-    export_manuscript_bib, export_manuscript_to_gerby_with_backing, inspect_manuscript,
-    list_manuscripts, load_manuscript_receipt_strict, load_manuscript_slot_receipts,
-    load_paper_manifest, run_manuscript_prechecks_with_slot_evals, sync_manuscript_files,
-    verify_manuscript_with_options,
+    compile_manuscript_pdf_with_sandbox, create_manuscript_with_options, export_manuscript_bib,
+    export_manuscript_to_gerby_with_backing, inspect_manuscript, list_manuscripts,
+    load_manuscript_receipt_strict, load_paper_manifest, run_manuscript_prechecks_with_slot_evals,
+    sync_manuscript_files, verify_manuscript_with_options,
 };
 use crate::merkle::{evaluate_workspace, sha256_file};
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -193,22 +192,21 @@ fn run_manuscript_precheck_action(
     let ws = Workspace::load(&root)?;
     let res = resolve_manuscript_target(&ws, target, path)?;
     let raw = std::fs::read_to_string(&res.abs_path)?;
-    let (ms_insp, ms_slot_evals) = if res.thread.is_none() {
+    let ms_insp = if res.thread.is_none() {
         let ws_eval = evaluate_workspace(&ws);
         let insp = inspect_manuscript(&ws, &ws_eval, target)?;
-        let receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
-        let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
-        (Some(insp), Some(evals))
+        Some(insp)
     } else {
-        (None, None)
+        None
     };
+    // Pass `None` for `slot_evals` so precheck loads slot receipts strictly and blocks on corrupt files.
     let pre = run_manuscript_prechecks_with_slot_evals(
         &raw,
         &res.rel_path,
         Some(&ws),
         res.thread,
         ms_insp.as_ref(),
-        ms_slot_evals.as_ref(),
+        None,
     );
     for b in &pre.blockers {
         println!("[BLOCKER:{}] {}", b.code, b.message);

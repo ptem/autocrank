@@ -1,9 +1,15 @@
 mod cache;
-use crate::fsutil::{canonicalize_text, safe_join, sha256_bytes};
+use crate::fsutil::{
+    MAX_WORKSPACE_TEXT_FILE_BYTES, canonicalize_text, read_regular_file_bounded, safe_join,
+    sha256_bytes,
+};
 pub use cache::ProofFileCache;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::{fmt, fs};
+
+pub(crate) const MAX_PROOF_INCLUDE_DEPTH: usize = 32;
+pub(crate) const MAX_PROOF_INCLUDED_FILES: usize = 128;
 
 /// Parsed `proof_file` reference, separating physical thread-relative path from an optional `#label` fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,9 +82,35 @@ pub struct ResolvedProofFile {
     pub target_body: String,
     /// Optional paired or delayed proof block (e.g., `\begin{proof}...\end{proof}` or `#proof[...]`).
     pub proof_body: Option<String>,
-    /// Transitive TeX `\input`/`\include` files resolved while extracting preamble macros
-    /// (excluding `file_path` itself; empty for whole-file and Typst resolutions).
+    /// Transitive TeX `\input`/`\include` or Typst `#import`/`#include` files resolved while
+    /// extracting macros or proof bodies (excluding `file_path` itself).
     pub included_paths: Vec<PathBuf>,
+    /// Transitive included file bodies `(display_key, raw_content)` referenced directly inside the
+    /// resolved proof/target body (or from a whole-file `.tex`/`.typ` proof), sorted by key.
+    pub included_bodies: Vec<(String, String)>,
+}
+
+fn canonicalize_proof_fragment(text: &str, is_typst: bool) -> String {
+    let masked = if is_typst {
+        crate::tex_scan::mask_typst_comments_only(text)
+    } else {
+        crate::tex_scan::mask_tex_comments_only(text)
+    };
+    canonicalize_text(&masked)
+}
+
+pub(crate) fn format_include_display_key(inc_path: &Path, thread_dir: Option<&Path>) -> String {
+    if let Some(td) = thread_dir {
+        if let Ok(rel) = inc_path.strip_prefix(td) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+        if let Ok(td_c) = fs::canonicalize(td)
+            && let Ok(rel) = inc_path.strip_prefix(&td_c)
+        {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    inc_path.to_string_lossy().replace('\\', "/")
 }
 
 impl ResolvedProofFile {
@@ -91,22 +123,77 @@ impl ResolvedProofFile {
     }
 
     /// Deterministic Merkle token for this resolved proof_file:
-    /// - whole-file hashes the resolved in-memory `target_body` bytes directly (identical to
-    ///   `sha256_file` for on-disk UTF-8 files, and sound for in-memory git blobs).
-    /// - `#label` fragment hashes canonicalized transitive macros + target block + paired proof.
+    /// - standalone whole-file hashes the resolved in-memory `target_body` bytes directly (identical
+    ///   to `sha256_file` for on-disk UTF-8 files, and sound for in-memory git blobs).
+    /// - whole-file with transitive includes hashes `target_body` plus every sorted included file.
+    /// - `#label` fragment hashes comment-masked canonicalized transitive macros + target block +
+    ///   paired proof + any in-body included files so commenting out live text always changes the hash.
     pub fn merkle_hash_token(&self) -> String {
         if self.fragment.is_none() {
-            return sha256_bytes(self.target_body.as_bytes());
+            if self.included_bodies.is_empty() {
+                return sha256_bytes(self.target_body.as_bytes());
+            }
+            let mut payload = Vec::new();
+            payload.extend_from_slice(b"autocrank-proof-whole-includes-v1\0");
+            payload.extend_from_slice(&(self.target_body.len() as u64).to_be_bytes());
+            payload.extend_from_slice(self.target_body.as_bytes());
+            for (k, body) in &self.included_bodies {
+                payload.extend_from_slice(&(k.len() as u64).to_be_bytes());
+                payload.extend_from_slice(k.as_bytes());
+                payload.extend_from_slice(&(body.len() as u64).to_be_bytes());
+                payload.extend_from_slice(body.as_bytes());
+            }
+            return sha256_bytes(&payload);
         }
-        let mut payload = String::from("autocrank-proof-fragment-v1\nMACROS:\n");
-        payload.push_str(&canonicalize_text(&self.preamble_macros));
+        let is_typst = self.is_typst();
+        let mut payload = String::from("autocrank-proof-fragment-v2\nMACROS:\n");
+        payload.push_str(&canonicalize_proof_fragment(
+            &self.preamble_macros,
+            is_typst,
+        ));
         payload.push_str("\nTARGET:\n");
-        payload.push_str(&canonicalize_text(&self.target_body));
+        payload.push_str(&canonicalize_proof_fragment(&self.target_body, is_typst));
         payload.push_str("\nPROOF:\n");
         if let Some(ref pb) = self.proof_body {
-            payload.push_str(&canonicalize_text(pb));
+            payload.push_str(&canonicalize_proof_fragment(pb, is_typst));
+        }
+        if !self.included_bodies.is_empty() {
+            payload.push_str("\nINCLUDED:\n");
+            for (k, body) in &self.included_bodies {
+                payload.push_str(k);
+                payload.push_str(":\n");
+                payload.push_str(&canonicalize_proof_fragment(body, is_typst));
+                payload.push('\n');
+            }
         }
         sha256_bytes(payload.as_bytes())
+    }
+
+    fn append_masked_included_bodies(&self, mut base: String) -> String {
+        if self.included_bodies.is_empty() {
+            return base;
+        }
+        let is_typst = self.is_typst();
+        let is_tex = Path::new(&self.path_str)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
+        for (_, body) in &self.included_bodies {
+            let masked = if is_typst {
+                mask_typst_comments(body)
+            } else if is_tex {
+                mask_tex_comments(body)
+            } else {
+                body.clone()
+            };
+            if !masked.trim().is_empty() {
+                if !base.is_empty() {
+                    base.push('\n');
+                }
+                base.push_str(&masked);
+            }
+        }
+        base
     }
 
     /// Text inspected by deterministic `prechecks.rs` (length, vacuousness, TODO, handwave, conventions).
@@ -115,26 +202,29 @@ impl ResolvedProofFile {
     /// satisfy proof-length checks.
     pub fn target_text_for_prechecks(&self) -> String {
         if self.fragment.is_none() {
-            if self.is_typst() {
-                return mask_typst_comments(&self.target_body);
-            }
-            if Path::new(&self.path_str)
+            let base = if self.is_typst() {
+                mask_typst_comments(&self.target_body)
+            } else if Path::new(&self.path_str)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
             {
-                return mask_tex_comments(&self.target_body);
-            }
-            return self.target_body.clone();
+                mask_tex_comments(&self.target_body)
+            } else {
+                self.target_body.clone()
+            };
+            return self.append_masked_included_bodies(base);
         }
         if self.is_typst() {
             if let Some(ref pb) = self.proof_body {
-                return strip_typst_proof_wrapper(&mask_typst_comments(pb));
+                let base = strip_typst_proof_wrapper(&mask_typst_comments(pb));
+                return self.append_masked_included_bodies(base);
             }
             let masked = mask_typst_comments(&self.target_body);
             let trimmed = masked.trim_start();
             if trimmed.starts_with("#proof") {
-                return strip_typst_proof_wrapper(trimmed);
+                let base = strip_typst_proof_wrapper(trimmed);
+                return self.append_masked_included_bodies(base);
             }
             // A theorem/lemma/proposition call with no paired `#proof[...]` has no proof text
             if [
@@ -160,18 +250,20 @@ impl ResolvedProofFile {
             }) {
                 return String::new();
             }
-            return masked;
+            return self.append_masked_included_bodies(masked);
         }
 
         // TeX fragment
         if let Some(ref pb) = self.proof_body {
-            return strip_tex_proof_wrapper(&mask_tex_comments(pb));
+            let base = strip_tex_proof_wrapper(&mask_tex_comments(pb));
+            return self.append_masked_included_bodies(base);
         }
         let masked = mask_tex_comments(&self.target_body);
         let trimmed = masked.trim_start();
         if let Some(env_name) = leading_tex_begin_env(trimmed) {
             if env_name == "proof" || env_name == "proof*" {
-                return strip_tex_proof_wrapper(trimmed);
+                let base = strip_tex_proof_wrapper(trimmed);
+                return self.append_masked_included_bodies(base);
             }
             // A theorem-like environment with NO paired `\begin{proof}` carries no proof text
             if matches!(
@@ -202,15 +294,27 @@ impl ResolvedProofFile {
                 return String::new();
             }
         }
-        masked
+        self.append_masked_included_bodies(masked)
     }
 
     /// Human- and referee-readable representation inlined into prompts.
     pub fn format_for_prompt(&self) -> String {
-        if self.fragment.is_none() {
-            return self.target_body.trim().to_string();
-        }
         let comment = if self.is_typst() { "//" } else { "%" };
+        if self.fragment.is_none() {
+            if self.included_bodies.is_empty() {
+                return self.target_body.trim().to_string();
+            }
+            let mut parts = vec![self.target_body.trim().to_string()];
+            for (k, body) in &self.included_bodies {
+                if !body.trim().is_empty() {
+                    parts.push(format!(
+                        "{comment} --- Included file ({k}) ---\n{}",
+                        body.trim()
+                    ));
+                }
+            }
+            return parts.join("\n\n");
+        }
         let label = self.fragment.as_deref().unwrap_or("");
         let mut parts = Vec::new();
         if !self.preamble_macros.trim().is_empty() {
@@ -227,6 +331,14 @@ impl ResolvedProofFile {
             && !pb.trim().is_empty()
         {
             parts.push(pb.trim().to_string());
+        }
+        for (k, body) in &self.included_bodies {
+            if !body.trim().is_empty() {
+                parts.push(format!(
+                    "{comment} --- Included file ({k}) ---\n{}",
+                    body.trim()
+                ));
+            }
         }
         parts.join("\n\n")
     }
@@ -300,8 +412,10 @@ pub fn resolve_proof_file(
     if !file_path.is_file() {
         return Err(ProofFileError::MissingFile(parsed.path_str));
     }
-    let content = fs::read_to_string(&file_path)
+    let bytes = read_regular_file_bounded(&file_path, MAX_WORKSPACE_TEXT_FILE_BYTES)
         .map_err(|e| ProofFileError::InvalidPath(format!("cannot read proof_file `{raw}`: {e}")))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| ProofFileError::InvalidPath(format!("non-UTF-8 proof_file `{raw}`: {e}")))?;
     resolve_proof_file_from_text_with_includes(
         &parsed.path_str,
         file_path,
@@ -317,9 +431,9 @@ pub fn resolve_proof_file(
 pub type TexIncludeReader<'a> = dyn Fn(&str) -> Option<(PathBuf, String)> + 'a;
 
 /// Resolve a `proof_file` from in-memory text with an optional custom reader for TeX
-/// `\input`/`\include` files (receiving thread-relative normalized paths and returning
-/// `(resolved_path, text)`). When `include_reader` is `None` and `thread_dir` is `Some`,
-/// includes are resolved from disk via `safe_join`.
+/// `\input`/`\include` and Typst `#import`/`#include` files (receiving thread-relative normalized
+/// paths and returning `(resolved_path, text)`). When `include_reader` is `None` and `thread_dir`
+/// is `Some`, includes are resolved from disk via `safe_join`.
 pub fn resolve_proof_file_from_text_with_includes(
     path_str: &str,
     file_path: PathBuf,
@@ -328,23 +442,40 @@ pub fn resolve_proof_file_from_text_with_includes(
     thread_dir: Option<&Path>,
     include_reader: Option<&TexIncludeReader<'_>>,
 ) -> Result<ResolvedProofFile, ProofFileError> {
+    let ext = Path::new(path_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     let Some(frag) = fragment else {
+        let (included_paths, included_bodies) = if include_reader.is_some() || thread_dir.is_some()
+        {
+            match ext.as_deref() {
+                Some("tex") => ProofFileCache::default().collect_whole_tex_includes(
+                    &file_path,
+                    content,
+                    thread_dir,
+                    include_reader,
+                )?,
+                Some("typ") => {
+                    collect_whole_typst_includes(&file_path, content, thread_dir, include_reader)?
+                }
+                _ => (Vec::new(), Vec::new()),
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
         return Ok(ResolvedProofFile {
             path_str: path_str.to_string(),
             fragment: None,
             preamble_macros: String::new(),
             target_body: content.to_string(),
             proof_body: None,
-            included_paths: Vec::new(),
+            included_paths,
+            included_bodies,
         });
     };
 
-    match Path::new(path_str)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match ext.as_deref() {
         Some("tex") => ProofFileCache::default().resolve_tex_from_text(
             path_str,
             file_path,
@@ -663,7 +794,8 @@ fn read_first_thread_candidate(
         } else if let Some(td) = thread_dir
             && let Ok(p) = safe_join(td, &cand)
             && p.is_file()
-            && let Ok(text) = fs::read_to_string(&p)
+            && let Ok(bytes) = read_regular_file_bounded(&p, MAX_WORKSPACE_TEXT_FILE_BYTES)
+            && let Ok(text) = String::from_utf8(bytes)
         {
             return Some((p, text));
         }
@@ -1037,6 +1169,109 @@ fn load_typst_import(
     read_first_thread_candidate(thread_dir, include_reader, &raw_candidates)
 }
 
+fn scan_typst_include_paths(
+    src: &str,
+    masked: &str,
+    delim_mask: &[u8],
+    limit: usize,
+) -> Vec<String> {
+    let bytes = masked.as_bytes();
+    let end_limit = limit.min(bytes.len()).min(delim_mask.len()).min(src.len());
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < end_limit {
+        if delim_mask[i] == b'#' {
+            let keyword_len = if masked[i..end_limit].starts_with("#include")
+                && bytes
+                    .get(i + 8)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
+            {
+                Some(8)
+            } else if masked[i..end_limit].starts_with("#import")
+                && bytes
+                    .get(i + 7)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
+            {
+                Some(7)
+            } else {
+                None
+            };
+            if let Some(kw) = keyword_len {
+                let stmt_end = scan_typst_stmt_end(delim_mask, i + kw, end_limit);
+                if let Some(path) = extract_typst_import_path(&src[i + kw..stmt_end]) {
+                    out.push(path.to_string());
+                }
+                i = stmt_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(crate) type CollectedIncludes = (Vec<PathBuf>, Vec<(String, String)>);
+
+fn collect_typst_includes_bfs(
+    initial_paths: Vec<(PathBuf, String)>,
+    root_file: &Path,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+) -> Result<CollectedIncludes, ProofFileError> {
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    visited.insert(root_file.to_path_buf());
+    let mut bodies: BTreeMap<String, String> = BTreeMap::new();
+    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+    for (cur_file, raw_inc) in initial_paths {
+        queue.push_back((cur_file, raw_inc, 1));
+    }
+    while let Some((cur_file, raw_inc, depth)) = queue.pop_front() {
+        let Some((inc_path, inc_src)) =
+            load_typst_import(&cur_file, thread_dir, include_reader, &raw_inc)
+        else {
+            continue;
+        };
+        if !visited.insert(inc_path.clone()) {
+            continue;
+        }
+        if depth > MAX_PROOF_INCLUDE_DEPTH || visited.len() > MAX_PROOF_INCLUDED_FILES {
+            return Err(ProofFileError::InvalidPath(format!(
+                "Typst proof_file include depth/file limit exceeded while resolving `{raw_inc}`"
+            )));
+        }
+        let disp = format_include_display_key(&inc_path, thread_dir);
+        let inc_masked = mask_typst_comments(&inc_src);
+        let inc_delim = mask_typst_math_and_escapes(inc_masked.as_bytes());
+        for next_inc in
+            scan_typst_include_paths(&inc_src, &inc_masked, &inc_delim, inc_masked.len())
+        {
+            queue.push_back((inc_path.clone(), next_inc, depth + 1));
+        }
+        bodies.insert(disp, inc_src);
+    }
+    let paths = visited.into_iter().filter(|p| p != root_file).collect();
+    Ok((paths, bodies.into_iter().collect()))
+}
+
+fn collect_whole_typst_includes(
+    file_path: &Path,
+    src: &str,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+) -> Result<CollectedIncludes, ProofFileError> {
+    let masked = mask_typst_comments(src);
+    let delim_mask = mask_typst_math_and_escapes(masked.as_bytes());
+    let seeds: Vec<(PathBuf, String)> =
+        scan_typst_include_paths(src, &masked, &delim_mask, masked.len())
+            .into_iter()
+            .map(|inc| (file_path.to_path_buf(), inc))
+            .collect();
+    if seeds.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    collect_typst_includes_bfs(seeds, file_path, thread_dir, include_reader)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive Typst macro collector carries shared traversal state matching TeX collector"
@@ -1052,7 +1287,7 @@ fn collect_typst_defs_recursive(
     visited: &mut BTreeSet<PathBuf>,
     depth: usize,
     defs: &mut Vec<TypstDef>,
-) {
+) -> Result<(), ProofFileError> {
     let mut i = 0usize;
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -1074,21 +1309,38 @@ fn collect_typst_defs_recursive(
                         i = end;
                         continue;
                     }
-                } else if masked[i..limit].starts_with("#import")
+                } else if (masked[i..limit].starts_with("#import")
                     && masked
                         .as_bytes()
                         .get(i + 7)
-                        .is_some_and(|c| c.is_ascii_whitespace())
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'('))
+                    || (masked[i..limit].starts_with("#include")
+                        && masked
+                            .as_bytes()
+                            .get(i + 8)
+                            .is_some_and(|c| c.is_ascii_whitespace() || *c == b'('))
                 {
-                    let (mut import_defs, import_path, end) =
-                        parse_typst_import(src, masked, delim_mask, i, limit);
-                    if depth < 4
-                        && (include_reader.is_some() || thread_dir.is_some())
+                    let is_include = masked[i..limit].starts_with("#include");
+                    let (mut import_defs, import_path, end) = if is_include {
+                        let end = scan_typst_stmt_end(delim_mask, i + 8, limit);
+                        let p = extract_typst_import_path(&src[i + 8..end]);
+                        (Vec::new(), p, end)
+                    } else {
+                        parse_typst_import(src, masked, delim_mask, i, limit)
+                    };
+                    if (include_reader.is_some() || thread_dir.is_some())
                         && let Some(raw_inc) = import_path
                         && let Some((inc_path, inc_src)) =
                             load_typst_import(current_file, thread_dir, include_reader, raw_inc)
                         && visited.insert(inc_path.clone())
                     {
+                        if depth >= MAX_PROOF_INCLUDE_DEPTH
+                            || visited.len() > MAX_PROOF_INCLUDED_FILES
+                        {
+                            return Err(ProofFileError::InvalidPath(format!(
+                                "Typst proof_file include depth/file limit exceeded while resolving `{raw_inc}`"
+                            )));
+                        }
                         let inc_masked = mask_typst_comments(&inc_src);
                         let inc_delim = mask_typst_math_and_escapes(inc_masked.as_bytes());
                         collect_typst_defs_recursive(
@@ -1102,7 +1354,7 @@ fn collect_typst_defs_recursive(
                             visited,
                             depth + 1,
                             defs,
-                        );
+                        )?;
                     }
                     defs.append(&mut import_defs);
                     i = end;
@@ -1121,6 +1373,7 @@ fn collect_typst_defs_recursive(
         }
         i += 1;
     }
+    Ok(())
 }
 
 fn scan_typst_stmt_end(delim_mask: &[u8], start: usize, limit: usize) -> usize {
@@ -1284,6 +1537,7 @@ fn filter_transitive_typst_defs(
     defs: &[TypstDef],
     target_masked: &str,
     proof_masked: Option<&str>,
+    extra_masked: &[String],
 ) -> String {
     if defs.is_empty() {
         return String::new();
@@ -1306,6 +1560,11 @@ fn filter_transitive_typst_defs(
     }
     if let Some(pm) = proof_masked {
         for id in scan_typst_identifiers(pm) {
+            worklist.push_back(id);
+        }
+    }
+    for em in extra_masked {
+        for id in scan_typst_identifiers(em) {
             worklist.push_back(id);
         }
     }
@@ -1513,19 +1772,51 @@ fn extract_typst_fragment(
     let mut defs = Vec::new();
     let mut visited = BTreeSet::new();
     visited.insert(file_path.clone());
+    let macro_limit = proof_span.map_or(target_start, |(ps, _)| ps.max(target_start));
     collect_typst_defs_recursive(
         src,
         &masked,
         &delim_mask,
-        target_start,
+        macro_limit,
         &file_path,
         thread_dir,
         include_reader,
         &mut visited,
         0,
         &mut defs,
-    );
-    let preamble_macros = filter_transitive_typst_defs(&defs, target_masked, proof_masked);
+    )?;
+
+    let mut body_seeds: Vec<(PathBuf, String)> = Vec::new();
+    for inc in scan_typst_include_paths(
+        &src[target_start..target_end],
+        target_masked,
+        &delim_mask[target_start..target_end],
+        target_masked.len(),
+    ) {
+        body_seeds.push((file_path.clone(), inc));
+    }
+    if let Some((ps, pe)) = proof_span
+        && let Some(pm) = proof_masked
+    {
+        for inc in scan_typst_include_paths(&src[ps..pe], pm, &delim_mask[ps..pe], pm.len()) {
+            body_seeds.push((file_path.clone(), inc));
+        }
+    }
+    let (body_inc_paths, included_bodies) =
+        if !body_seeds.is_empty() && (include_reader.is_some() || thread_dir.is_some()) {
+            collect_typst_includes_bfs(body_seeds, &file_path, thread_dir, include_reader)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    let extra_masked: Vec<String> = included_bodies
+        .iter()
+        .map(|(_, b)| mask_typst_comments(b))
+        .collect();
+    let preamble_macros =
+        filter_transitive_typst_defs(&defs, target_masked, proof_masked, &extra_masked);
+    for p in body_inc_paths {
+        visited.insert(p);
+    }
     let included_paths: Vec<PathBuf> = visited.into_iter().filter(|p| p != &file_path).collect();
 
     Ok(ResolvedProofFile {
@@ -1535,6 +1826,7 @@ fn extract_typst_fragment(
         target_body,
         proof_body,
         included_paths,
+        included_bodies,
     })
 }
 
@@ -2175,5 +2467,128 @@ Compute over $\LateHelper$ directly.
         assert!(
             parse_single_tex_macro_def(src_bad, src_bad, 0, "\\def", 4, src_bad.len()).is_none()
         );
+    }
+
+    #[test]
+    fn merkle_hash_token_rejects_comment_newline_collapse_and_hashes_all_includes() {
+        let dir = tempdir().unwrap();
+        let td = dir.path();
+        fs::create_dir_all(td.join("notes")).unwrap();
+
+        // 1. Line-comment newline collapse in TeX proof & macro must change hash.
+        let tex_live = "\\newcommand{\\Bound}{%\n  2\n}\n\\begin{theorem}\\label{thm:c}\n$x \\le \\Bound$.\n\\end{theorem}\n\\begin{proof}\n% Step 1\nSince $n \\ge 1$, the bound follows.\n\\end{proof}\n";
+        let tex_commented_pf = tex_live.replace("% Step 1\nSince", "% Step 1 Since");
+        let tex_commented_mac = tex_live.replace("%\n  2\n}", "% 2\n}");
+        fs::write(td.join("notes/c.tex"), tex_live).unwrap();
+        let h_live = resolve_proof_file(td, "notes/c.tex#thm:c")
+            .unwrap()
+            .merkle_hash_token();
+        fs::write(td.join("notes/c.tex"), &tex_commented_pf).unwrap();
+        let h_pf = resolve_proof_file(td, "notes/c.tex#thm:c")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(
+            h_live, h_pf,
+            "commenting out TeX proof line must change hash"
+        );
+        fs::write(td.join("notes/c.tex"), &tex_commented_mac).unwrap();
+        let h_mac = resolve_proof_file(td, "notes/c.tex#thm:c")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(
+            h_live, h_mac,
+            "commenting out TeX macro body must change hash"
+        );
+
+        // 2. Typst `//` newline collapse must change hash.
+        let typ_live = "#theorem[Bound.] <thm:tc>\n#proof[\n// Step 1\nSince $n >= 1$, done.\n]\n";
+        let typ_dead = typ_live.replace("// Step 1\nSince", "// Step 1 Since");
+        fs::write(td.join("notes/c.typ"), typ_live).unwrap();
+        let th_live = resolve_proof_file(td, "notes/c.typ#thm:tc")
+            .unwrap()
+            .merkle_hash_token();
+        fs::write(td.join("notes/c.typ"), &typ_dead).unwrap();
+        let th_dead = resolve_proof_file(td, "notes/c.typ#thm:tc")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(
+            th_live, th_dead,
+            "commenting out Typst proof line must change hash"
+        );
+
+        // 3. Whole-file TeX/Typst includes, in-proof TeX `\input` / Typst `#include`, and depth-6 chain.
+        fs::write(td.join("notes/inc_whole.tex"), "\\newcommand{\\W}{1}\n").unwrap();
+        fs::write(
+            td.join("notes/whole.tex"),
+            "\\input{inc_whole}\nMain proof text.\n",
+        )
+        .unwrap();
+        let w1 = resolve_proof_file(td, "notes/whole.tex").unwrap();
+        let wh1 = w1.merkle_hash_token();
+        fs::write(td.join("notes/inc_whole.tex"), "\\newcommand{\\W}{2}\n").unwrap();
+        let wh2 = resolve_proof_file(td, "notes/whole.tex")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(wh1, wh2, "whole-file TeX include edit must change hash");
+
+        fs::write(td.join("notes/pf_body.tex"), "Detailed proof step A.\n").unwrap();
+        fs::write(
+            td.join("notes/frag_inc.tex"),
+            "\\begin{theorem}\\label{thm:fi}Claim.\\end{theorem}\n\\begin{proof}\n\\input{pf_body}\n\\end{proof}\n",
+        )
+        .unwrap();
+        let fi1 = resolve_proof_file(td, "notes/frag_inc.tex#thm:fi").unwrap();
+        assert!(fi1.format_for_prompt().contains("Detailed proof step A."));
+        assert!(
+            fi1.target_text_for_prechecks()
+                .contains("Detailed proof step A.")
+        );
+        let fih1 = fi1.merkle_hash_token();
+        fs::write(td.join("notes/pf_body.tex"), "Detailed proof step B.\n").unwrap();
+        let fih2 = resolve_proof_file(td, "notes/frag_inc.tex#thm:fi")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(fih1, fih2, "in-proof TeX \\input edit must change hash");
+
+        fs::write(td.join("notes/pf_body.typ"), "Typst body step A.\n").unwrap();
+        fs::write(
+            td.join("notes/frag_inc.typ"),
+            "#theorem[Claim.] <thm:tfi>\n#proof[\n#include \"pf_body.typ\"\n]\n",
+        )
+        .unwrap();
+        let tfi1 = resolve_proof_file(td, "notes/frag_inc.typ#thm:tfi").unwrap();
+        assert!(tfi1.format_for_prompt().contains("Typst body step A."));
+        let tfih1 = tfi1.merkle_hash_token();
+        fs::write(td.join("notes/pf_body.typ"), "Typst body step B.\n").unwrap();
+        let tfih2 = resolve_proof_file(td, "notes/frag_inc.typ#thm:tfi")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(
+            tfih1, tfih2,
+            "in-proof Typst #include edit must change hash"
+        );
+
+        // Depth-6 transitive TeX macro chain (`d0 -> d1 -> d2 -> d3 -> d4 -> d5 -> d6`).
+        for k in 0..6 {
+            fs::write(
+                td.join(format!("notes/d{k}.tex")),
+                format!("\\input{{d{}}}\n", k + 1),
+            )
+            .unwrap();
+        }
+        fs::write(td.join("notes/d6.tex"), "\\newcommand{\\DeepMac}{10}\n").unwrap();
+        fs::write(
+            td.join("notes/deep.tex"),
+            "\\input{d0}\n\\begin{theorem}\\label{thm:deep}$x=\\DeepMac$.\\end{theorem}\n\\begin{proof}By definition.\\end{proof}\n",
+        )
+        .unwrap();
+        let dh1 = resolve_proof_file(td, "notes/deep.tex#thm:deep")
+            .unwrap()
+            .merkle_hash_token();
+        fs::write(td.join("notes/d6.tex"), "\\newcommand{\\DeepMac}{99}\n").unwrap();
+        let dh2 = resolve_proof_file(td, "notes/deep.tex#thm:deep")
+            .unwrap()
+            .merkle_hash_token();
+        assert_ne!(dh1, dh2, "depth-6 transitive include edit must change hash");
     }
 }

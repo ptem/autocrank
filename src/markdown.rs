@@ -1383,13 +1383,27 @@ pub(crate) fn note_file_slug(note_slug: &str) -> String {
     note_slug.replace(['/', '\\'], "__")
 }
 
+fn percent_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
     if !raw_url.starts_with('/') || raw_url.starts_with("//") {
         return None;
     }
-    let (before_frag, frag) = match raw_url.split_once('#') {
+    let decoded_amps = raw_url.replace("&amp;", "&");
+    let (before_frag, frag) = match decoded_amps.split_once('#') {
         Some((a, b)) => (a, format!("#{b}")),
-        None => (raw_url, String::new()),
+        None => (decoded_amps.as_str(), String::new()),
     };
     let (path, query) = match before_frag.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -1421,7 +1435,7 @@ fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
         if let Some(q) = query {
             for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
                 if k == "file" && !v.is_empty() {
-                    let ns = note_file_slug(&v);
+                    let ns = percent_encode_path_segment(&note_file_slug(&v));
                     return Some(format!("{prefix}{}/{ns}/index.html{frag}", &path[1..]));
                 }
             }
@@ -1464,7 +1478,7 @@ pub fn rewrite_html_links(html: &str, depth: usize) -> String {
                 let raw_url = &step1[val_start..val_end];
                 out.push_str(attr);
                 if let Some(mapped) = map_static_url(raw_url, &prefix) {
-                    out.push_str(&mapped);
+                    out.push_str(&escape_html(&mapped));
                 } else {
                     out.push_str(raw_url);
                 }
@@ -1879,5 +1893,21 @@ mod tests {
         assert_eq!(math_slots2.len(), 2);
         assert_eq!(math_slots2[1].0, "$b$");
         assert!(extract_trail_refs("\\begin{align}\n$a$\n\\end{align}$[[T]]$").is_empty());
+    }
+
+    #[test]
+    fn rewrite_html_links_percent_encodes_note_slug_and_blocks_attr_breakout() {
+        let html =
+            r#"<p>See <a href="/t/main/notes?file=a%22%3E%3Cimg%20onerror=1">marker</a>.</p>"#;
+        let rewritten = rewrite_html_links(html, 2);
+        assert!(
+            !rewritten.contains("a\"><img"),
+            "percent-decoded quote must never break out of href attribute: {rewritten}"
+        );
+        assert!(
+            rewritten
+                .contains("href=\"../../t/main/notes/a%22%3E%3Cimg%20onerror%3D1/index.html\""),
+            "unexpected rewritten link: {rewritten}"
+        );
     }
 }

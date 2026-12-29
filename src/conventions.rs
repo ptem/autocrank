@@ -567,69 +567,149 @@ pub fn resolve_expanded_transitive_keys(
         .collect()
 }
 
-/// Detect cycles in the effective macro expansion graph (preferring `expanded_tex`, falling back
-/// to `tex`). Returns deterministic cycle paths like `["a", "b", "a"]`.
-pub fn detect_macro_cycles(effective: &BTreeMap<String, &Convention>) -> Vec<Vec<String>> {
-    let cmd_index = build_tex_cmd_index(effective.iter().map(|(k, v)| (k.as_str(), *v)));
-    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (key, cv) in effective {
-        let deps = direct_referenced_keys(cv, key, true, &cmd_index);
-        if !deps.is_empty() {
-            adj.insert(key.clone(), deps.into_iter().collect());
+fn collect_typst_ident_refs(
+    exp: &str,
+    self_name: &str,
+    known_names: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let stripped = crate::tex_scan::mask_typst_comments(exp);
+    let bytes = stripped.as_bytes();
+    let mut refs = BTreeSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let tok = &stripped[start..i];
+            if tok != self_name
+                && let Some(target) = known_names.get(tok)
+            {
+                refs.insert(target.clone());
+            }
+        } else {
+            i += 1;
         }
     }
-
-    let mut color: BTreeMap<String, u8> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut cycles: Vec<Vec<String>> = Vec::new();
-    let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
-
-    for start in adj.keys() {
-        if color.get(start).copied().unwrap_or(0) != 0 {
-            continue;
-        }
-        dfs_macro_cycles(
-            start,
-            &adj,
-            &mut color,
-            &mut stack,
-            &mut seen_cycles,
-            &mut cycles,
-        );
-    }
-    cycles
+    refs
 }
 
-fn dfs_macro_cycles(
-    node: &str,
+fn find_graph_cycles_iterative(
     adj: &BTreeMap<String, Vec<String>>,
-    color: &mut BTreeMap<String, u8>,
-    stack: &mut Vec<String>,
     seen_cycles: &mut BTreeSet<String>,
     cycles: &mut Vec<Vec<String>>,
 ) {
-    color.insert(node.to_string(), 1);
-    stack.push(node.to_string());
-    if let Some(neighbors) = adj.get(node) {
-        for next in neighbors {
-            match color.get(next).copied().unwrap_or(0) {
-                0 => dfs_macro_cycles(next, adj, color, stack, seen_cycles, cycles),
-                1 => {
-                    if let Some(pos) = stack.iter().position(|s| s == next) {
-                        let mut cyc: Vec<String> = stack[pos..].to_vec();
-                        cyc.push(next.clone());
-                        let sig = cyc.join("->");
-                        if seen_cycles.insert(sig) {
-                            cycles.push(cyc);
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut path_pos: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut frames: Vec<(&str, usize)> = Vec::new();
+
+    for start in adj.keys() {
+        if color.get(start.as_str()).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start.as_str(), 1);
+        path_pos.insert(start.as_str(), path.len());
+        path.push(start.as_str());
+        frames.push((start.as_str(), 0));
+
+        while let Some((node, next_idx)) = frames.last_mut() {
+            let node_s = *node;
+            let idx = *next_idx;
+            if let Some(neighbors) = adj.get(node_s)
+                && idx < neighbors.len()
+            {
+                *next_idx += 1;
+                let next = neighbors[idx].as_str();
+                match color.get(next).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(next, 1);
+                        path_pos.insert(next, path.len());
+                        path.push(next);
+                        frames.push((next, 0));
+                    }
+                    1 => {
+                        if let Some(&pos) = path_pos.get(next) {
+                            let mut cyc: Vec<String> =
+                                path[pos..].iter().map(|s| (*s).to_string()).collect();
+                            cyc.push(next.to_string());
+                            let sig = cyc.join("->");
+                            if seen_cycles.insert(sig) {
+                                cycles.push(cyc);
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                frames.pop();
+                path.pop();
+                path_pos.remove(node_s);
+                color.insert(node_s, 2);
             }
         }
     }
-    stack.pop();
-    color.insert(node.to_string(), 2);
+}
+
+/// Detect cycles across effective TeX (`tex` and `expanded_tex`) and Typst (`typst` and
+/// `expanded_typst`) macro expansion graphs. Returns deterministic cycle paths like `["a", "b", "a"]`.
+pub fn detect_macro_cycles(effective: &BTreeMap<String, &Convention>) -> Vec<Vec<String>> {
+    let cmd_index = build_tex_cmd_index(effective.iter().map(|(k, v)| (k.as_str(), *v)));
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
+
+    // Check both the raw `tex` expansion graph and the `expanded_tex`-preferred graph so a cycle
+    // in `tex` is never masked by a non-cyclic `expanded_tex` override.
+    for prefer_expanded in [true, false] {
+        let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, cv) in effective {
+            let deps = direct_referenced_keys(cv, key, prefer_expanded, &cmd_index);
+            if !deps.is_empty() {
+                adj.insert(key.clone(), deps.into_iter().collect());
+            }
+        }
+        find_graph_cycles_iterative(&adj, &mut seen_cycles, &mut cycles);
+    }
+
+    // Also check Typst macro cycles across `typst` and `expanded_typst` bindings.
+    let mut typst_name_to_key: BTreeMap<String, String> = BTreeMap::new();
+    for (key, cv) in effective {
+        if let Some((name, _)) = cv.effective_typst_macro(key) {
+            typst_name_to_key.insert(name, key.clone());
+        }
+    }
+    if !typst_name_to_key.is_empty() {
+        for prefer_expanded in [true, false] {
+            let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (key, cv) in effective {
+                let Some((name, base_exp)) = cv.effective_typst_macro(key) else {
+                    continue;
+                };
+                let body = if prefer_expanded {
+                    cv.expanded_typst
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(base_exp.as_str())
+                } else {
+                    base_exp.as_str()
+                };
+                // Typst `#let` bindings are early-binding/non-recursive (`#let R = $bb(R)$` and
+                // `#let Sht = op("Sht")` are valid), so exclude `self_name` while masking strings.
+                let deps = collect_typst_ident_refs(body, &name, &typst_name_to_key);
+                if !deps.is_empty() {
+                    adj.insert(key.clone(), deps.into_iter().collect());
+                }
+            }
+            find_graph_cycles_iterative(&adj, &mut seen_cycles, &mut cycles);
+        }
+    }
+
+    cycles
 }
 
 pub const LAB_MACROS_TEX_FILENAME: &str = "_autocrank_macros.tex";
@@ -646,64 +726,84 @@ pub fn is_generated_macros_sidecar(filename: &str) -> bool {
 pub fn order_typst_macros_topologically(
     macros: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let known: BTreeMap<String, String> = macros.keys().map(|k| (k.clone(), k.clone())).collect();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, exp) in macros {
-        let mut refs = BTreeSet::new();
-        let bytes = exp.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphabetic() {
-                let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-                {
-                    i += 1;
-                }
-                let tok = &exp[start..i];
-                if tok != name && macros.contains_key(tok) {
-                    refs.insert(tok.to_string());
-                }
-            } else {
-                i += 1;
-            }
+        let refs = collect_typst_ident_refs(exp, name, &known);
+        in_degree.insert(name.clone(), refs.len());
+        for dep in refs {
+            rev.entry(dep).or_default().push(name.clone());
         }
-        deps.insert(name.clone(), refs);
     }
-    let mut remaining: BTreeSet<String> = macros.keys().cloned().collect();
+    let mut ready: BTreeSet<String> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
     let mut ordered = Vec::with_capacity(macros.len());
-    while !remaining.is_empty() {
-        let ready: Vec<String> = remaining
-            .iter()
-            .filter(|k| {
-                deps.get(*k)
-                    .is_none_or(|d| d.iter().all(|dep| !remaining.contains(dep)))
-            })
-            .cloned()
-            .collect();
-        if ready.is_empty() {
-            for k in &remaining {
-                ordered.push((k.clone(), macros[k].clone()));
+    while let Some(k) = ready.pop_first() {
+        emitted.insert(k.clone());
+        ordered.push((k.clone(), macros[&k].clone()));
+        if let Some(dependents) = rev.get(&k) {
+            for dep in dependents {
+                if let Some(deg) = in_degree.get_mut(dep) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(dep.clone());
+                    }
+                }
             }
-            break;
         }
-        for k in ready {
-            remaining.remove(&k);
-            ordered.push((k.clone(), macros[&k].clone()));
+    }
+    if ordered.len() < macros.len() {
+        for (k, v) in macros {
+            if !emitted.contains(k) {
+                ordered.push((k.clone(), v.clone()));
+            }
         }
     }
     ordered
 }
 
-/// Append LaTeX `\providecommand` lines for each `(cmd, expansion)` entry in `macros`.
+/// Append sanitized LaTeX `\providecommand` lines for each `(cmd, expansion)` entry in `macros`,
+/// skipping malformed macro names, unbalanced braces, or disallowed TeX primitives and stripping
+/// `%` comments so trailing comments never swallow closing braces or inflate arity.
 pub(crate) fn push_tex_macro_defs(lines: &mut Vec<String>, macros: &BTreeMap<String, String>) {
     for (cmd, exp) in macros {
-        let arity = detect_tex_macro_arity(exp);
-        if arity > 0 {
-            lines.push(format!("\\providecommand{{{cmd}}}[{arity}]{{{exp}}}"));
-        } else {
-            lines.push(format!("\\providecommand{{{cmd}}}{{{exp}}}"));
+        let cmd_t = cmd.trim();
+        if !crate::tex_scan::is_valid_tex_macro_cmd(cmd_t) {
+            continue;
         }
+        let clean = crate::tex_scan::strip_tex_comments_for_macro_def(exp);
+        if clean.is_empty()
+            || crate::tex_scan::has_unbalanced_tex_braces(&clean)
+            || crate::tex_scan::find_unsafe_tex_macro_primitive(&clean).is_some()
+        {
+            continue;
+        }
+        let arity = detect_tex_macro_arity(&clean);
+        if arity > 0 {
+            lines.push(format!("\\providecommand{{{cmd_t}}}[{arity}]{{{clean}}}"));
+        } else {
+            lines.push(format!("\\providecommand{{{cmd_t}}}{{{clean}}}"));
+        }
+    }
+}
+
+/// Append sanitized Typst `#let` definitions in topological order, skipping reserved Typst
+/// keywords and expressions containing disallowed file/eval/directive-injection constructs.
+pub(crate) fn push_typst_macro_defs(lines: &mut Vec<String>, macros: &BTreeMap<String, String>) {
+    for (name, exp) in order_typst_macros_topologically(macros) {
+        let name_t = name.trim();
+        if name_t.is_empty()
+            || crate::tex_scan::is_reserved_typst_ident(name_t)
+            || crate::tex_scan::find_unsafe_typst_macro_expr(&exp).is_some()
+        {
+            continue;
+        }
+        lines.push(format!("#let {name_t} = {exp}"));
     }
 }
 
@@ -724,9 +824,7 @@ pub fn render_typst_macro_defs(macros: &BTreeMap<String, String>) -> String {
         "// Auto-generated by autocrank from conventions.toml ({} macro(s)). Do not edit directly.",
         macros.len()
     )];
-    for (name, exp) in order_typst_macros_topologically(macros) {
-        lines.push(format!("#let {name} = {exp}"));
-    }
+    push_typst_macro_defs(&mut lines, macros);
     lines.push(String::new());
     lines.join("\n")
 }
@@ -920,5 +1018,173 @@ mod tests {
         let pos_in = typ.find("#let inner =").unwrap();
         let pos_out = typ.find("#let outer =").unwrap();
         assert!(pos_in < pos_out);
+    }
+
+    #[test]
+    fn detect_macro_cycles_catches_tex_vs_expanded_at_macros_typst_and_deep_chains() {
+        // 1. Cycle in `tex` even when `expanded_tex` is non-cyclic.
+        let cyc_a = Convention {
+            tex: Some("\\cycB".into()),
+            expanded_tex: Some("\\mathrm{A}".into()),
+            ..Default::default()
+        };
+        let cyc_b = Convention {
+            tex: Some("\\cycA".into()),
+            ..Default::default()
+        };
+        let eff1 = BTreeMap::from([("cycA".to_string(), &cyc_a), ("cycB".to_string(), &cyc_b)]);
+        assert!(
+            !detect_macro_cycles(&eff1).is_empty(),
+            "must catch tex cycle"
+        );
+
+        // 2. `@` control sequence cycle (`\c@a <-> \c@b`) via `katex_macro`.
+        let at_a = Convention {
+            katex_macro: Some(("\\c@a".into(), "\\c@b".into())),
+            ..Default::default()
+        };
+        let at_b = Convention {
+            katex_macro: Some(("\\c@b".into(), "\\c@a".into())),
+            ..Default::default()
+        };
+        let eff2 = BTreeMap::from([("at_a".to_string(), &at_a), ("at_b".to_string(), &at_b)]);
+        assert!(
+            !detect_macro_cycles(&eff2).is_empty(),
+            "must catch @-macro cycle"
+        );
+
+        // 3. Typst macro cycle.
+        let typ_a = Convention {
+            typst: Some("typB + 1".into()),
+            ..Default::default()
+        };
+        let typ_b = Convention {
+            typst: Some("typA + 1".into()),
+            ..Default::default()
+        };
+        let eff3 = BTreeMap::from([("typA".to_string(), &typ_a), ("typB".to_string(), &typ_b)]);
+        assert!(
+            !detect_macro_cycles(&eff3).is_empty(),
+            "must catch Typst cycle"
+        );
+
+        // 3b. Standard Typst operators/math glyphs with string literals or self-glyphs must NOT flag cycles.
+        let typ_sht = Convention {
+            typst: Some("op(\"Sht\")".into()),
+            ..Default::default()
+        };
+        let typ_r = Convention {
+            typst: Some("$bb(R)$".into()),
+            ..Default::default()
+        };
+        let typ_str_a = Convention {
+            typst: Some("op(\"strB\")".into()),
+            ..Default::default()
+        };
+        let typ_str_b = Convention {
+            typst: Some("op(\"strA\")".into()),
+            ..Default::default()
+        };
+        let eff_ok = BTreeMap::from([
+            ("Sht".to_string(), &typ_sht),
+            ("R".to_string(), &typ_r),
+            ("strA".to_string(), &typ_str_a),
+            ("strB".to_string(), &typ_str_b),
+        ]);
+        assert!(
+            detect_macro_cycles(&eff_ok).is_empty(),
+            "valid Typst op/string/math conventions must not trigger false cycles"
+        );
+
+        // 4. Deep 4,000-macro chain on a small 2 MiB stack must not overflow.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut owned: Vec<(String, Convention)> = Vec::with_capacity(4000);
+                for i in 0..4000 {
+                    let key = format!("m{i}");
+                    let tex = if i + 1 < 4000 {
+                        Some(format!("\\m{}", i + 1))
+                    } else {
+                        Some("1".into())
+                    };
+                    owned.push((
+                        key,
+                        Convention {
+                            tex,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                let eff: BTreeMap<String, &Convention> =
+                    owned.iter().map(|(k, v)| (k.clone(), v)).collect();
+                assert!(detect_macro_cycles(&eff).is_empty());
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn macro_emission_sanitizes_comments_arity_invalid_names_and_typst_directives() {
+        let tex = render_tex_macro_defs(&BTreeMap::from([
+            ("\\aritycomment".into(), "x % see #2\n+ y".into()),
+            ("\\commentbreak".into(), "x % trailing comment".into()),
+            ("\\foo1".into(), "x".into()),
+            ("\\foo}\\newcommand{\\inj}{1}%".into(), "x".into()),
+            ("\\evil".into(), "\\input{/etc/passwd}".into()),
+            ("\\trailbs".into(), "x\\".into()),
+            ("\\usename".into(), "\\UseName{input}{/etc/passwd}".into()),
+            ("\\mkl".into(), "\\makeatletter\\@@input /etc/passwd".into()),
+            ("\\expl".into(), "\\ExplSyntaxOn\\file_input:n{x}".into()),
+            ("\\ok".into(), "\\mathbb{R}^{#1}".into()),
+        ]));
+        assert!(
+            tex.contains("\\providecommand{\\aritycomment}{x\n+ y}"),
+            "commented #2 must not inflate arity: {tex}"
+        );
+        assert!(
+            tex.contains("\\providecommand{\\commentbreak}{x}"),
+            "trailing comment must not swallow closing brace: {tex}"
+        );
+        assert!(tex.contains("\\providecommand{\\ok}[1]{\\mathbb{R}^{#1}}"));
+        assert!(!tex.contains("\\foo1"), "{tex}");
+        assert!(!tex.contains("\\inj"), "{tex}");
+        assert!(!tex.contains("\\input"), "{tex}");
+        assert!(!tex.contains("\\trailbs"), "{tex}");
+        assert!(!tex.contains("\\usename"), "{tex}");
+        assert!(!tex.contains("\\mkl"), "{tex}");
+        assert!(!tex.contains("\\expl"), "{tex}");
+
+        let typ = render_typst_macro_defs(&BTreeMap::from([
+            ("in".into(), "$in$".into()),
+            (
+                "leaked".into(),
+                "$x$\n#let pwn = read(\"/etc/hostname\")".into(),
+            ),
+            ("breakout".into(), "$x$\n[]#show: it => it".into()),
+            ("firstclass".into(), "(read)(\"/etc/passwd\")".into()),
+            ("withcall".into(), "read.with(\"/etc/passwd\")()".into()),
+            (
+                "blockcall".into(),
+                "{\nlet f = read\nf(\"/etc/passwd\")\n}".into(),
+            ),
+            ("dyninc".into(), "include str(\"secret.typ\")".into()),
+            ("matok".into(), "$mat(1, 0; 0, 1)$".into()),
+            (
+                "casesok".into(),
+                "$cases(1 \"if\" x > 0; 0 \"otherwise\")$".into(),
+            ),
+            ("good".into(), "$bb(R)$".into()),
+        ]));
+        assert!(typ.contains("#let good = $bb(R)$"), "{typ}");
+        assert!(typ.contains("#let matok = $mat(1, 0; 0, 1)$"), "{typ}");
+        assert!(typ.contains("#let casesok = $cases("), "{typ}");
+        assert!(!typ.contains("#let in "), "{typ}");
+        assert!(!typ.contains("read("), "{typ}");
+        assert!(!typ.contains("#let breakout"), "{typ}");
+        assert!(!typ.contains("#let firstclass"), "{typ}");
+        assert!(!typ.contains("#let withcall"), "{typ}");
+        assert!(!typ.contains("#let blockcall"), "{typ}");
+        assert!(!typ.contains("#let dyninc"), "{typ}");
     }
 }

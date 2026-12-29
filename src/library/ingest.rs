@@ -1677,6 +1677,23 @@ pub fn import_bibtex_str(
                 bib.cite_key
             )
         };
+        let normalized_raw = bib.raw_bibtex.replace("\r\n", "\n");
+        let standalone_clean = !crate::bibtex::bibtex_has_preamble_directive(&normalized_raw)
+            && crate::bibtex::parse_bibtex(&normalized_raw)
+                .ok()
+                .filter(|v| v.len() == 1)
+                .and_then(|v| v.into_iter().next())
+                .is_some_and(|e| {
+                    e.fields == bib.fields
+                        && e.fields
+                            .values()
+                            .all(|val| crate::bibtex::balance_bibtex_braces(val) == *val)
+                });
+        let stored_bibtex = if standalone_clean {
+            normalized_raw
+        } else {
+            crate::bibtex::format_bibtex_entry_safe(&bib.entry_type, &bib.cite_key, &bib.fields)
+        };
         let entry = LibrarySource {
             citation,
             provenance,
@@ -1686,7 +1703,7 @@ pub fn import_bibtex_str(
             url,
             pdf_url: None,
             identifier: bib.clean_isbn(),
-            bibtex: Some(bib.raw_bibtex.replace("\r\n", "\n")),
+            bibtex: Some(stored_bibtex),
             ref_note: note,
             pdf_blob: None,
             tex_dir: None,

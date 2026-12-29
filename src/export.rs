@@ -487,6 +487,7 @@ fn copy_thread_pdfs(
 }
 
 const EXPORTED_FIG_META_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">"#;
+const EXPORTED_PAGE_META_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-src 'self'; object-src 'self'; base-uri 'self'; form-action 'none'">"#;
 const MAX_EXPORT_FIGURE_WALK_DEPTH: usize = 32;
 
 fn is_regular_pdf_file(path: &Path) -> bool {
@@ -756,6 +757,31 @@ fn write_page(
     write_page_opts(out_dir, rel_dir, raw_html, false, stats)
 }
 
+fn inject_static_page_meta_csp(html: &str) -> String {
+    if html
+        .to_ascii_lowercase()
+        .contains("http-equiv=\"content-security-policy\"")
+    {
+        return html.to_string();
+    }
+    for marker in [
+        "<meta charset=\"UTF-8\" />",
+        "<meta charset=\"utf-8\" />",
+        "<head>",
+    ] {
+        if let Some(pos) = html.find(marker) {
+            let split = pos + marker.len();
+            let mut out = String::with_capacity(html.len() + EXPORTED_PAGE_META_CSP.len() + 4);
+            out.push_str(&html[..split]);
+            out.push_str("\n  ");
+            out.push_str(EXPORTED_PAGE_META_CSP);
+            out.push_str(&html[split..]);
+            return out;
+        }
+    }
+    format!("{EXPORTED_PAGE_META_CSP}\n{html}")
+}
+
 fn write_page_opts(
     out_dir: &Path,
     rel_dir: &str,
@@ -774,7 +800,7 @@ fn write_page_opts(
     } else {
         std::borrow::Cow::Borrowed(raw_html)
     };
-    let rewritten = rewrite_html_links(&prepared, depth);
+    let rewritten = inject_static_page_meta_csp(&rewrite_html_links(&prepared, depth));
     let target_dir = if clean_dir.is_empty() {
         out_dir.to_path_buf()
     } else {

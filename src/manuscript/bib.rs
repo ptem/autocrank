@@ -10,15 +10,47 @@ use std::path::PathBuf;
 
 fn escape_bib_text(raw: &str) -> String {
     let escaped = escape_tex_title_preserving_math(raw, false);
-    escaped.replace(['\n', '\r'], " ").trim().to_string()
+    crate::bibtex::balance_bibtex_braces(&escaped)
+        .trim()
+        .to_string()
 }
 
 fn escape_bib_raw(raw: &str) -> String {
-    raw.replace('{', "\\{")
-        .replace('}', "\\}")
-        .replace(['\n', '\r'], " ")
-        .trim()
-        .to_string()
+    // BibTeX counts literal `{` and `}` even when preceded by `\`, so percent-encode them
+    // inside URL/DOI/arXiv values instead of writing `\{` / `\}`.
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '{' => out.push_str("%7B"),
+            '}' => out.push_str("%7D"),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn sanitize_parsed_bib_entry(raw: &str, reject_unsafe_tex: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let entries = crate::bibtex::parse_bibtex(trimmed).ok()?;
+    let entry = entries.first()?;
+    if reject_unsafe_tex
+        && entry
+            .fields
+            .values()
+            .any(|v| crate::tex_scan::find_unsafe_tex_macro_primitive(v).is_some())
+    {
+        return None;
+    }
+    Some(crate::bibtex::format_bibtex_entry_safe(
+        &entry.entry_type,
+        &entry.cite_key,
+        &entry.fields,
+    ))
 }
 
 fn synthesize_bibtex_entry(sid: &str, src: &LibrarySource) -> String {
@@ -63,15 +95,16 @@ fn render_spool_bib_entry(ws: &Workspace, mount: &str) -> Option<String> {
     if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
         let mf = reader.manifest();
         if let Some(ref bib) = mf.bibtex
-            && !bib.trim().is_empty()
+            && let Some(safe) = sanitize_parsed_bib_entry(bib, true)
         {
-            return Some(bib.trim().to_string());
+            return Some(safe);
         }
         let key = mf.effective_cite_key();
         let title = mf
             .citation
             .as_deref()
             .filter(|s| !s.trim().is_empty())
+            .filter(|s| crate::tex_scan::find_unsafe_tex_macro_primitive(s).is_none())
             .map(escape_bib_text)
             .unwrap_or_else(|| escape_bib_text(&format!("{} ({})", m.pack_name, m.version)));
         let mut lines = vec![format!("@misc{{{key},"), format!("  title = {{{title}}},")];
@@ -107,7 +140,25 @@ pub(crate) fn render_bib_for_sources_and_spools(
         if let Some(ref bib) = src.bibtex
             && !bib.trim().is_empty()
         {
-            chunks.push(bib.trim().to_string());
+            let has_preamble = crate::bibtex::bibtex_has_preamble_directive(bib);
+            let parsed_ok = !has_preamble
+                && crate::tex_scan::find_unsafe_tex_macro_primitive(bib).is_none()
+                && crate::bibtex::parse_bibtex(bib)
+                    .ok()
+                    .filter(|v| v.len() == 1)
+                    .and_then(|v| v.into_iter().next())
+                    .is_some_and(|e| {
+                        e.fields
+                            .values()
+                            .all(|val| crate::bibtex::balance_bibtex_braces(val) == *val)
+                    });
+            if parsed_ok {
+                chunks.push(bib.trim().to_string());
+            } else if let Some(safe) = sanitize_parsed_bib_entry(bib, true) {
+                chunks.push(safe);
+            } else {
+                chunks.push(synthesize_bibtex_entry(sid, src));
+            }
         } else {
             chunks.push(synthesize_bibtex_entry(sid, src));
         }

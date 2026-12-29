@@ -138,7 +138,7 @@ pub(crate) fn parse_tex_delim_arg_at_brace_zero(
     None
 }
 
-fn try_mask_tex_verb(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
+fn try_mask_tex_verb(src: &str, i: usize, out: &mut [u8], blank_body: bool) -> Option<usize> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     if !bytes[i..].starts_with(b"\\verb") {
@@ -164,12 +164,19 @@ fn try_mask_tex_verb(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
             end_idx = abs;
             break;
         }
-        out[abs..abs + ch.len_utf8()].fill(b' ');
+        if blank_body {
+            out[abs..abs + ch.len_utf8()].fill(b' ');
+        }
     }
     Some(end_idx)
 }
 
-fn try_mask_tex_verbatim_env(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
+fn try_mask_tex_verbatim_env(
+    src: &str,
+    i: usize,
+    out: &mut [u8],
+    blank_verbatim: bool,
+) -> Option<usize> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     if !bytes[i..].starts_with(b"\\begin") {
@@ -188,7 +195,10 @@ fn try_mask_tex_verbatim_env(src: &str, i: usize, out: &mut [u8]) -> Option<usiz
     }
     let close_excl = find_balanced_delim_end(bytes, j, b'{', b'}')?;
     let env = src[j + 1..close_excl - 1].trim();
-    if !matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
+    if !matches!(
+        env,
+        "verbatim" | "verbatim*" | "Verbatim" | "Verbatim*" | "comment" | "lstlisting" | "minted"
+    ) {
         return None;
     }
     let end_pat = format!("\\end{{{env}}}");
@@ -197,17 +207,17 @@ fn try_mask_tex_verbatim_env(src: &str, i: usize, out: &mut [u8]) -> Option<usiz
         .find(&end_pat)
         .map(|rel| body_start + rel)
         .unwrap_or(len);
-    for b in &mut out[body_start..body_end] {
-        if *b != b'\n' {
-            *b = b' ';
+    if blank_verbatim || env == "comment" {
+        for b in &mut out[body_start..body_end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
         }
     }
     Some((body_end + end_pat.len()).min(len))
 }
 
-/// Mask TeX comments (`%...`), `\verb|...|`, and `verbatim`/`comment`/`lstlisting` bodies
-/// with ASCII spaces while preserving exact byte length and `\n` characters.
-pub(crate) fn mask_tex_comments(src: &str) -> String {
+fn mask_tex_comments_impl(src: &str, blank_verbatim: bool) -> String {
     let bytes = src.as_bytes();
     let mut out = bytes.to_vec();
     let len = bytes.len();
@@ -222,11 +232,11 @@ pub(crate) fn mask_tex_comments(src: &str) -> String {
             continue;
         }
         if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            if let Some(next_i) = try_mask_tex_verb(src, i, &mut out) {
+            if let Some(next_i) = try_mask_tex_verb(src, i, &mut out, blank_verbatim) {
                 i = next_i;
                 continue;
             }
-            if let Some(next_i) = try_mask_tex_verbatim_env(src, i, &mut out) {
+            if let Some(next_i) = try_mask_tex_verbatim_env(src, i, &mut out, blank_verbatim) {
                 i = next_i;
                 continue;
             }
@@ -239,6 +249,18 @@ pub(crate) fn mask_tex_comments(src: &str) -> String {
         reason = "only ASCII comment bytes are replaced with ASCII spaces"
     )]
     String::from_utf8(out).expect("mask_tex_comments preserves valid UTF-8")
+}
+
+/// Mask TeX comments (`%...`), `\verb|...|`, and `verbatim`/`comment`/`lstlisting`/`minted` bodies
+/// with ASCII spaces while preserving exact byte length and `\n` characters.
+pub(crate) fn mask_tex_comments(src: &str) -> String {
+    mask_tex_comments_impl(src, true)
+}
+
+/// Mask TeX comments (`%...` and `comment` envs) while preserving `\verb|...|` and verbatim
+/// environment bodies verbatim (for Merkle hashing).
+pub(crate) fn mask_tex_comments_only(src: &str) -> String {
+    mask_tex_comments_impl(src, false)
 }
 
 /// Parse a TeX control sequence starting at `masked[bs_pos] == '\\'`, returning `(cs, next_pos)`.
@@ -273,6 +295,19 @@ pub(crate) fn mask_typst_comments(src: &str) -> String {
             mask_raw_body: true,
             mask_raw_delims: false,
             mask_strings: true,
+        },
+    )
+}
+
+/// Mask Typst line comments (`//`) and nested block comments (`/* ... */`) while preserving
+/// `"..."` string literals and raw backtick blocks (for Merkle hashing).
+pub(crate) fn mask_typst_comments_only(src: &str) -> String {
+    mask_typst(
+        src,
+        TypstMaskOptions {
+            mask_raw_body: false,
+            mask_raw_delims: false,
+            mask_strings: false,
         },
     )
 }
@@ -524,33 +559,473 @@ pub(crate) fn mask_typst(src: &str, opts: TypstMaskOptions) -> String {
     String::from_utf8(out).expect("mask_typst preserves valid UTF-8")
 }
 
-/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body (ignoring `\#` and `##`).
+/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body
+/// (ignoring `\#`, `##`, and unescaped `%` comments).
 pub fn detect_tex_macro_arity(expansion: &str) -> u8 {
-    let bytes = expansion.as_bytes();
-    let mut i = 0usize;
     let mut max_arg = 0u8;
+    for raw_line in expansion.split_inclusive('\n') {
+        let code = strip_tex_comment_line(raw_line);
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
+                    let n = bytes[i + 1] - b'0';
+                    if n > max_arg {
+                        max_arg = n;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    max_arg
+}
+
+/// Disallowed TeX macro-definition, I/O, catcode, and code-execution primitives in adopted or
+/// generated macro definitions.
+pub(crate) const UNSAFE_TEX_MACRO_PRIMITIVES: &[&str] = &[
+    "def",
+    "gdef",
+    "edef",
+    "xdef",
+    "let",
+    "newcommand",
+    "renewcommand",
+    "providecommand",
+    "NewDocumentCommand",
+    "RenewDocumentCommand",
+    "ProvideDocumentCommand",
+    "DeclareDocumentCommand",
+    "DeclareRobustCommand",
+    "DeclareMathOperator",
+    "NewCommandCopy",
+    "RenewCommandCopy",
+    "DeclareCommandCopy",
+    "UseName",
+    "makeatletter",
+    "makeatother",
+    "ExplSyntaxOn",
+    "ExplSyntaxOff",
+    "global",
+    "futurelet",
+    "expandafter",
+    "csname",
+    "input",
+    "@@input",
+    "@input",
+    "@iinput",
+    "@input@",
+    "include",
+    "InputIfFileExists",
+    "IfFileExists",
+    "@iffileexists",
+    "openin",
+    "openout",
+    "newwrite",
+    "newread",
+    "read",
+    "write",
+    "immediate",
+    "directlua",
+    "latelua",
+    "luaexec",
+    "catcode",
+    "special",
+    "usepackage",
+    "RequirePackage",
+    "documentclass",
+    "LoadClass",
+    "AtBeginDocument",
+    "AtEndDocument",
+    "AddToHook",
+    "write18",
+    "ShellEscape",
+    "scantokens",
+    "everyeof",
+];
+
+fn is_tex_control_word_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'@'
+}
+
+/// True iff `expansion` invokes TeX control sequence `\cmd_bare` (honoring backslash parity and
+/// control-word boundaries, skipping `%` line comments).
+pub(crate) fn expansion_invokes_tex_command(cmd_bare: &str, expansion: &str) -> bool {
+    let bare = cmd_bare.trim().trim_start_matches('\\');
+    if bare.is_empty() || expansion.is_empty() {
+        return false;
+    }
+    let needle = format!("\\{bare}");
+    let is_word = bare.bytes().all(is_tex_control_word_byte);
+    for raw_line in expansion.split_inclusive('\n') {
+        let code = strip_tex_comment_line(raw_line);
+        let bytes = code.as_bytes();
+        let mut offset = 0usize;
+        while let Some(rel) = code[offset..].find(&needle) {
+            let start = offset + rel;
+            let mut prev_bs = 0usize;
+            let mut i = start;
+            while i > 0 && bytes[i - 1] == b'\\' {
+                prev_bs += 1;
+                i -= 1;
+            }
+            let end = start + needle.len();
+            let boundary_ok = if is_word {
+                bytes.get(end).is_none_or(|&b| !is_tex_control_word_byte(b))
+            } else {
+                true
+            };
+            if prev_bs.is_multiple_of(2) && boundary_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+    }
+    false
+}
+
+/// Return the first disallowed TeX primitive invoked inside `expansion`.
+pub(crate) fn find_unsafe_tex_macro_primitive(expansion: &str) -> Option<&'static str> {
+    if let Some(prim) = UNSAFE_TEX_MACRO_PRIMITIVES
+        .iter()
+        .copied()
+        .find(|prim| expansion_invokes_tex_command(prim, expansion))
+    {
+        return Some(prim);
+    }
+    // Also reject expl3 internal control sequences (`\foo_bar:n`) or kernel `@@` internals.
+    for raw_line in expansion.split_inclusive('\n') {
+        let code = strip_tex_comment_line(raw_line);
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                let mut bs = 0usize;
+                while i + bs < bytes.len() && bytes[i + bs] == b'\\' {
+                    bs += 1;
+                }
+                i += bs;
+                if bs % 2 == 1
+                    && i < bytes.len()
+                    && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'@')
+                {
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphabetic()
+                            || bytes[i] == b'@'
+                            || bytes[i] == b'_'
+                            || bytes[i] == b':')
+                    {
+                        i += 1;
+                    }
+                    let tok = &code[start..i];
+                    if tok.contains("@@") {
+                        return Some("@@kernel");
+                    }
+                    if tok.contains(':') && tok.contains('_') {
+                        return Some("expl3");
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// True iff `cmd` is a syntactically safe LaTeX/KaTeX control-word command name (`\foo` or `\c@a`,
+/// ASCII letters and `@` only, length >= 2, no digits, braces, or whitespace).
+pub(crate) fn is_valid_tex_macro_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    let Some(rest) = trimmed.strip_prefix('\\') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(is_tex_control_word_byte)
+}
+
+/// Strip unescaped `%` comments per line so a trailing comment inside a macro body cannot swallow
+/// the closing `}` of `\providecommand{\cmd}{...}`.
+pub(crate) fn strip_tex_comments_for_macro_def(exp: &str) -> String {
+    let normalized = exp.replace("\r\n", "\n");
+    let mut kept = Vec::new();
+    for line in normalized.lines() {
+        let code = strip_tex_comment_line(line).trim_end();
+        if !code.is_empty() {
+            kept.push(code);
+        }
+    }
+    kept.join("\n")
+}
+
+/// True iff `s` has unbalanced unescaped `{` / `}` braces or a dangling trailing odd backslash
+/// (which would escape the closing `}` of `\providecommand{\cmd}{...}`), after stripping `%` comments.
+pub(crate) fn has_unbalanced_tex_braces(s: &str) -> bool {
+    let stripped = strip_tex_comments(s);
+    let trimmed = stripped.trim_end();
+    let mut trailing_bs = 0usize;
+    for &b in trimmed.as_bytes().iter().rev() {
+        if b == b'\\' {
+            trailing_bs += 1;
+        } else {
+            break;
+        }
+    }
+    if trailing_bs % 2 == 1 {
+        return true;
+    }
+    let bytes = stripped.as_bytes();
+    let mut depth = 0i64;
+    let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 2;
             continue;
         }
-        if bytes[i] == b'#' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'#' {
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
-                let n = bytes[i + 1] - b'0';
-                if n > max_arg {
-                    max_arg = n;
-                }
-                i += 2;
-                continue;
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth < 0 {
+                return true;
             }
         }
         i += 1;
     }
-    max_arg
+    depth != 0
+}
+
+/// True iff `name` is a reserved Typst keyword that cannot be used as `#let <name> = ...`.
+pub(crate) fn is_reserved_typst_ident(name: &str) -> bool {
+    matches!(
+        name.trim(),
+        "let"
+            | "set"
+            | "show"
+            | "import"
+            | "include"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "break"
+            | "continue"
+            | "return"
+            | "in"
+            | "not"
+            | "and"
+            | "or"
+            | "as"
+            | "none"
+            | "auto"
+            | "true"
+            | "false"
+            | "context"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypstMacroZone {
+    Code {
+        paren_depth: usize,
+        from_hash_paren: bool,
+    },
+    Math,
+    Content,
+}
+
+const UNSAFE_TYPST_MACRO_IDENTS: &[&str] = &[
+    "read",
+    "eval",
+    "csv",
+    "json",
+    "toml",
+    "yaml",
+    "xml",
+    "image",
+    "cbor",
+    "plugin",
+    "include",
+    "import",
+    "sys",
+    "bibliography",
+    "wasm",
+];
+const UNSAFE_TYPST_DIRECTIVE_IDENTS: &[&str] = &["let", "set", "show"];
+
+fn check_typst_ident_unsafe(ident: &str) -> Option<&'static str> {
+    if let Some(&bad) = UNSAFE_TYPST_MACRO_IDENTS.iter().find(|&&u| u == ident) {
+        return Some(bad);
+    }
+    if UNSAFE_TYPST_DIRECTIVE_IDENTS.contains(&ident) {
+        return Some("markup directive");
+    }
+    None
+}
+
+fn scan_typst_ident_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+    {
+        end += 1;
+    }
+    end
+}
+
+/// Inspect a `#...` escape encountered inside Typst math or content mode, returning `Err(reason)`
+/// if unsafe or `Ok(next_index)` (pushing a `Code` zone on `#(`).
+fn scan_typst_hash_escape(
+    masked: &str,
+    hash_pos: usize,
+    stack: &mut Vec<TypstMacroZone>,
+) -> Result<usize, &'static str> {
+    let bytes = masked.as_bytes();
+    let mut k = hash_pos + 1;
+    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    match bytes.get(k).copied() {
+        Some(b'{') => Err("code block"),
+        Some(b'(') => {
+            stack.push(TypstMacroZone::Code {
+                paren_depth: 1,
+                from_hash_paren: true,
+            });
+            Ok(k + 1)
+        }
+        Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
+            let end = scan_typst_ident_end(bytes, k);
+            if let Some(bad) = check_typst_ident_unsafe(&masked[k..end]) {
+                return Err(bad);
+            }
+            Ok(end)
+        }
+        _ => Ok(hash_pos + 1),
+    }
+}
+
+/// Return a human-readable reason if a Typst macro RHS `exp` attempts top-level directive
+/// injection (e.g. newline breakout, code blocks, semicolons outside `$ ... $` math) or references
+/// file/eval/code primitives (`read`, `eval`, `include`, `import`, `plugin`, `sys`, `csv`, `json`,
+/// `toml`, `yaml`, `xml`, `image`, `cbor`, `bibliography`, `wasm`) in code mode or via `#...`.
+/// Valid Typst math matrices/cases (`$mat(1, 0; 0, 1)$`, `$cases(a; b)$`) and string-literal
+/// operator names (`op("Sht")`) are permitted.
+pub(crate) fn find_unsafe_typst_macro_expr(exp: &str) -> Option<&'static str> {
+    let masked = mask_typst_comments(exp);
+    let bytes = masked.as_bytes();
+    let mut stack = vec![TypstMacroZone::Code {
+        paren_depth: 0,
+        from_hash_paren: false,
+    }];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let top = *stack.last().unwrap_or(&TypstMacroZone::Code {
+            paren_depth: 0,
+            from_hash_paren: false,
+        });
+        match top {
+            TypstMacroZone::Code {
+                paren_depth,
+                from_hash_paren,
+            } => {
+                if b == b';' {
+                    return Some("semicolon statement separator");
+                }
+                if b == b'{' {
+                    return Some("code block");
+                }
+                if b == b'#' {
+                    return Some("directive injection");
+                }
+                if b == b'\n'
+                    && stack.len() == 1
+                    && paren_depth == 0
+                    && bytes[i + 1..].iter().any(|c| !c.is_ascii_whitespace())
+                {
+                    return Some("multiline top-level breakout");
+                }
+                if b == b'$' {
+                    stack.push(TypstMacroZone::Math);
+                    i += 1;
+                } else if b == b'[' {
+                    stack.push(TypstMacroZone::Content);
+                    i += 1;
+                } else if b == b'(' {
+                    if let Some(TypstMacroZone::Code { paren_depth: d, .. }) = stack.last_mut() {
+                        *d += 1;
+                    }
+                    i += 1;
+                } else if b == b')' {
+                    if from_hash_paren && paren_depth == 1 {
+                        stack.pop();
+                    } else if let Some(TypstMacroZone::Code { paren_depth: d, .. }) =
+                        stack.last_mut()
+                    {
+                        *d = d.saturating_sub(1);
+                    }
+                    i += 1;
+                } else if b.is_ascii_alphabetic() || b == b'_' {
+                    let end = scan_typst_ident_end(bytes, i);
+                    if let Some(bad) = check_typst_ident_unsafe(&masked[i..end]) {
+                        return Some(bad);
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            TypstMacroZone::Math => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if b == b'$' {
+                    stack.pop();
+                    i += 1;
+                } else if b == b'#' {
+                    match scan_typst_hash_escape(&masked, i, &mut stack) {
+                        Ok(next_i) => i = next_i,
+                        Err(reason) => return Some(reason),
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            TypstMacroZone::Content => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if b == b'[' {
+                    stack.push(TypstMacroZone::Content);
+                    i += 1;
+                } else if b == b']' {
+                    stack.pop();
+                    i += 1;
+                } else if b == b'$' {
+                    stack.push(TypstMacroZone::Math);
+                    i += 1;
+                } else if b == b'#' {
+                    match scan_typst_hash_escape(&masked, i, &mut stack) {
+                        Ok(next_i) => i = next_i,
+                        Err(reason) => return Some(reason),
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Consume a TeX math span starting at byte offset `start` (`$$...$$`, `$...$`, `\(...\)`, or
@@ -619,8 +1094,8 @@ pub fn collect_tex_control_sequences(text: &str, out: &mut std::collections::BTr
             if bytes[i] == b'\\' {
                 let start = i;
                 i += 1;
-                if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'@') {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'@') {
                         i += 1;
                     }
                     out.insert(code[start..i].to_string());

@@ -529,11 +529,14 @@ struct ScriptFrame {
     last_forbidden_atom: Option<&'static str>,
 }
 
+const MAX_KATEX_LINT_DEPTH: usize = 64;
+
 struct MathLintState<'a> {
     expr: &'a str,
     bytes: &'a [u8],
     display_mode: bool,
     base_line: usize,
+    depth: usize,
     warnings: &'a mut Vec<KatexLintWarning>,
     brace_depth: usize,
     frames: Vec<ScriptFrame>,
@@ -547,6 +550,7 @@ impl<'a> MathLintState<'a> {
         expr: &'a str,
         display_mode: bool,
         base_line: usize,
+        depth: usize,
         warnings: &'a mut Vec<KatexLintWarning>,
     ) -> Self {
         Self {
@@ -554,6 +558,7 @@ impl<'a> MathLintState<'a> {
             bytes: expr.as_bytes(),
             display_mode,
             base_line,
+            depth,
             warnings,
             brace_depth: 0,
             frames: vec![ScriptFrame::default()],
@@ -701,10 +706,11 @@ impl<'a> MathLintState<'a> {
         if self.bytes[j] == b'{' {
             if let Some(end_g) = find_balanced_braces_in_math(self.expr, j) {
                 let sub_line = self.line_at(j);
-                lint_math_slice(
+                lint_math_slice_depth(
                     &self.expr[j + 1..end_g - 1],
                     self.display_mode,
                     sub_line,
+                    self.depth + 1,
                     self.warnings,
                 );
                 return end_g;
@@ -736,10 +742,11 @@ impl<'a> MathLintState<'a> {
                 {
                     if !is_text_mode_command(arg_cs) {
                         let sub_line = self.line_at(k);
-                        lint_math_slice(
+                        lint_math_slice_depth(
                             &self.expr[k + 1..ge - 1],
                             self.display_mode,
                             sub_line,
+                            self.depth + 1,
                             self.warnings,
                         );
                     }
@@ -760,16 +767,18 @@ impl<'a> MathLintState<'a> {
                     {
                         let sub_line = self.line_at(k2);
                         if arg_cs == "\\textcolor" {
-                            lint_math_slice(
+                            lint_math_slice_depth(
                                 &self.expr[k2 + 1..ge2 - 1],
                                 self.display_mode,
                                 sub_line,
+                                self.depth + 1,
                                 self.warnings,
                             );
                         } else {
-                            lint_nested_math_in_text(
+                            lint_nested_math_in_text_depth(
                                 &self.expr[k2 + 1..ge2 - 1],
                                 sub_line,
+                                self.depth + 1,
                                 self.warnings,
                             );
                         }
@@ -784,10 +793,11 @@ impl<'a> MathLintState<'a> {
                         && let Some(ge) = find_balanced_braces_in_math(self.expr, k)
                     {
                         let sub_line = self.line_at(k);
-                        lint_math_slice(
+                        lint_math_slice_depth(
                             &self.expr[k + 1..ge - 1],
                             self.display_mode,
                             sub_line,
+                            self.depth + 1,
                             self.warnings,
                         );
                         after_arg_cs = ge;
@@ -987,7 +997,12 @@ impl<'a> MathLintState<'a> {
             {
                 if !matches!(cs, "\\url" | "\\label" | "\\ref" | "\\eqref") {
                     let sub_line = self.line_at(t);
-                    lint_nested_math_in_text(&self.expr[t + 1..te - 1], sub_line, self.warnings);
+                    lint_nested_math_in_text_depth(
+                        &self.expr[t + 1..te - 1],
+                        sub_line,
+                        self.depth + 1,
+                        self.warnings,
+                    );
                 }
                 self.reset_top_frame();
                 return te;
@@ -1015,14 +1030,20 @@ impl<'a> MathLintState<'a> {
             {
                 let sub_line = self.line_at(t);
                 if cs == "\\textcolor" {
-                    lint_math_slice(
+                    lint_math_slice_depth(
                         &self.expr[t + 1..te - 1],
                         self.display_mode,
                         sub_line,
+                        self.depth + 1,
                         self.warnings,
                     );
                 } else {
-                    lint_nested_math_in_text(&self.expr[t + 1..te - 1], sub_line, self.warnings);
+                    lint_nested_math_in_text_depth(
+                        &self.expr[t + 1..te - 1],
+                        sub_line,
+                        self.depth + 1,
+                        self.warnings,
+                    );
                 }
                 cur = te;
             }
@@ -1031,7 +1052,7 @@ impl<'a> MathLintState<'a> {
         cur
     }
 
-    fn finish(self) {
+    fn finish(mut self) {
         if self.brace_depth > 0 {
             self.warnings.push(KatexLintWarning {
                 line: self.base_line,
@@ -1042,24 +1063,18 @@ impl<'a> MathLintState<'a> {
                 ),
             });
         }
-        for (_, l_pos) in self.left_stack {
-            let line = self.base_line
-                + self.bytes[..l_pos.min(self.bytes.len())]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count();
+        let lefts = std::mem::take(&mut self.left_stack);
+        for (_, l_pos) in lefts {
+            let line = self.line_at(l_pos);
             self.warnings.push(KatexLintWarning {
                 line,
                 code: "unmatched_left_right",
                 message: "Unclosed `\\left` without matching `\\right`".into(),
             });
         }
-        for (env_name, e_pos) in self.env_stack {
-            let line = self.base_line
-                + self.bytes[..e_pos.min(self.bytes.len())]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count();
+        let envs = std::mem::take(&mut self.env_stack);
+        for (env_name, e_pos) in envs {
+            let line = self.line_at(e_pos);
             self.warnings.push(KatexLintWarning {
                 line,
                 code: "mismatched_env",
@@ -1079,17 +1094,28 @@ pub fn lint_katex_math_expr(
     base_line: usize,
 ) -> Vec<KatexLintWarning> {
     let mut warnings = Vec::new();
-    lint_math_slice(expr, display_mode, base_line, &mut warnings);
+    lint_math_slice_depth(expr, display_mode, base_line, 0, &mut warnings);
     warnings
 }
 
-fn lint_math_slice(
+fn lint_math_slice_depth(
     expr: &str,
     display_mode: bool,
     base_line: usize,
+    depth: usize,
     warnings: &mut Vec<KatexLintWarning>,
 ) {
-    let mut state = MathLintState::new(expr, display_mode, base_line, warnings);
+    if depth >= MAX_KATEX_LINT_DEPTH {
+        warnings.push(KatexLintWarning {
+            line: base_line,
+            code: "excessive_nesting",
+            message: format!(
+                "Math expression nesting exceeds maximum lint depth ({MAX_KATEX_LINT_DEPTH})"
+            ),
+        });
+        return;
+    }
+    let mut state = MathLintState::new(expr, display_mode, base_line, depth, warnings);
     let n = state.bytes.len();
     let mut i = 0usize;
 
@@ -1138,17 +1164,34 @@ fn lint_math_slice(
     state.finish();
 }
 
-fn lint_nested_math_in_text(text: &str, base_line: usize, warnings: &mut Vec<KatexLintWarning>) {
+fn lint_nested_math_in_text_depth(
+    text: &str,
+    base_line: usize,
+    depth: usize,
+    warnings: &mut Vec<KatexLintWarning>,
+) {
+    if depth >= MAX_KATEX_LINT_DEPTH {
+        warnings.push(KatexLintWarning {
+            line: base_line,
+            code: "excessive_nesting",
+            message: format!(
+                "Math expression nesting exceeds maximum lint depth ({MAX_KATEX_LINT_DEPTH})"
+            ),
+        });
+        return;
+    }
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
+    let mut line_cursor = 0usize;
+    let mut cur_line = base_line;
     while i < n {
         if bytes[i] == b'$'
             && !is_escaped_backslash_parity(bytes, i)
             && let Some(close) = find_auto_render_close(text, i + 1, "$", false)
         {
-            let inner_line = base_line + bytes[..i].iter().filter(|&&b| b == b'\n').count();
-            lint_math_slice(&text[i + 1..close], false, inner_line, warnings);
+            let inner_line = advance_line_cursor(bytes, &mut line_cursor, &mut cur_line, i);
+            lint_math_slice_depth(&text[i + 1..close], false, inner_line, depth + 1, warnings);
             i = close + 1;
             continue;
         }
@@ -1235,9 +1278,19 @@ pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<Strin
         }
         if let Some((ref cmd, ref exp)) = cv.katex_macro {
             let cmd_t = cmd.trim();
-            if !cmd_t.starts_with('\\') || cmd_t.len() < 2 {
+            if !crate::tex_scan::is_valid_tex_macro_cmd(cmd_t) {
                 out.push(format!(
-                    "convention `{key}` katex_macro `{cmd}` must start with `\\` followed by a macro name"
+                    "convention `{key}` katex_macro `{cmd}` must start with `\\` followed by ASCII letters"
+                ));
+            }
+            if let Some(prim) = crate::tex_scan::find_unsafe_tex_macro_primitive(exp) {
+                out.push(format!(
+                    "convention `{key}` katex_macro `{cmd}` invokes disallowed TeX primitive `\\{prim}`"
+                ));
+            }
+            if crate::tex_scan::has_unbalanced_tex_braces(exp) {
+                out.push(format!(
+                    "convention `{key}` katex_macro `{cmd}` has unbalanced braces"
                 ));
             }
             for w in lint_katex_math_expr(exp, false, 1) {
@@ -1247,17 +1300,54 @@ pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<Strin
                 ));
             }
         } else if let Some(ref exp) = cv.tex {
+            if let Some(prim) = crate::tex_scan::find_unsafe_tex_macro_primitive(exp) {
+                out.push(format!(
+                    "convention `{key}` tex invokes disallowed TeX primitive `\\{prim}`"
+                ));
+            }
+            if crate::tex_scan::has_unbalanced_tex_braces(exp) {
+                out.push(format!("convention `{key}` tex has unbalanced braces"));
+            }
             for w in lint_katex_math_expr(exp, false, 1) {
                 out.push(format!("convention `{key}` tex expansion: {}", w.message));
             }
         }
         if let Some(exp) = cv.normalized_expanded_tex() {
+            if let Some(prim) = crate::tex_scan::find_unsafe_tex_macro_primitive(exp) {
+                out.push(format!(
+                    "convention `{key}` expanded_tex invokes disallowed TeX primitive `\\{prim}`"
+                ));
+            }
+            if crate::tex_scan::has_unbalanced_tex_braces(exp) {
+                out.push(format!(
+                    "convention `{key}` expanded_tex has unbalanced braces"
+                ));
+            }
             for w in lint_katex_math_expr(exp, false, 1) {
                 out.push(format!(
                     "convention `{key}` expanded_tex expansion: {}",
                     w.message
                 ));
             }
+        }
+        if let Some((name, exp)) = cv.effective_typst_macro(key) {
+            if crate::tex_scan::is_reserved_typst_ident(&name) {
+                out.push(format!(
+                    "convention `{key}` typst binding `{name}` is a reserved Typst keyword"
+                ));
+            }
+            if let Some(reason) = crate::tex_scan::find_unsafe_typst_macro_expr(&exp) {
+                out.push(format!(
+                    "convention `{key}` typst binding `{name}` contains disallowed construct ({reason})"
+                ));
+            }
+        }
+        if let Some((name, exp)) = cv.effective_expanded_typst_macro(key)
+            && let Some(reason) = crate::tex_scan::find_unsafe_typst_macro_expr(&exp)
+        {
+            out.push(format!(
+                "convention `{key}` expanded_typst binding `{name}` contains disallowed construct ({reason})"
+            ));
         }
     }
     out
@@ -1486,5 +1576,13 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
                 "expected unclosed_math_delimiter for `{unclosed}`, got {ws:?}"
             );
         }
+
+        // Deeply nested `\text{$...$}` must emit `excessive_nesting` without stack overflow.
+        let deep = format!("{}x{}", "\\text{$".repeat(400), "$}".repeat(400));
+        let deep_ws = lint_katex_math_expr(&deep, false, 1);
+        assert!(
+            deep_ws.iter().any(|w| w.code == "excessive_nesting"),
+            "expected excessive_nesting warning, got {deep_ws:?}"
+        );
     }
 }

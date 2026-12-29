@@ -76,11 +76,13 @@ pub use seed::create_manuscript;
 pub use seed::{
     CreateManuscriptOptions, SeedTarget, create_manuscript_with_options, seed_manuscript,
 };
+#[cfg(test)]
+pub use slot_audit::load_manuscript_slot_receipts;
 pub use slot_audit::{
     ManuscriptSlotReceiptsFile, SlotAuditEval, SlotAuditEvidence, SlotAuditFingerprints,
     SlotFidelityRecord, SlotFidelityState, SlotFidelityVerdict, SlotProofAuditRecord,
     SlotProofState, SlotProofVerdict, compute_all_slot_fingerprints, evaluate_all_slot_audits,
-    load_manuscript_slot_receipts, manuscript_slug_from_slot_receipt_path,
+    load_manuscript_slot_receipts_strict, manuscript_slug_from_slot_receipt_path,
     rekey_slot_receipts_file_in_tx, resolve_slot_evidence_for_card, resolve_slot_id,
 };
 pub use slot_audit_run::{

@@ -515,11 +515,7 @@ fn render_typst_preamble(
             "// Shared macros from conventions.toml ({} symbol(s))",
             macros.typst_macros.len()
         ));
-        for (name, exp) in
-            crate::conventions::order_typst_macros_topologically(&macros.typst_macros)
-        {
-            lines.push(format!("#let {name} = {exp}"));
-        }
+        crate::conventions::push_typst_macro_defs(&mut lines, &macros.typst_macros);
     }
     if !fmt.extra_preamble.trim().is_empty() {
         for raw_line in fmt.extra_preamble.lines() {

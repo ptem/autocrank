@@ -3,8 +3,8 @@ use crate::drivers::load_drivers;
 use crate::manuscript::{
     ManualSlotRecordInput, SlotAuditExecOptions, SlotFidelityRunResult, SlotFidelityState,
     SlotProofRunResult, SlotProofState, evaluate_all_slot_audits, inspect_manuscript,
-    load_manuscript_slot_receipts, record_slot_fidelity, record_slot_proof_audit, resolve_slot_id,
-    run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver,
+    load_manuscript_slot_receipts_strict, record_slot_fidelity, record_slot_proof_audit,
+    resolve_slot_id, run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver,
 };
 use crate::merkle::evaluate_workspace;
 use crate::workspace::Workspace;
@@ -99,7 +99,7 @@ async fn run_manuscript_slot_audit_command(
     )?;
 
     let targets: Vec<String> = if args.all_modified {
-        let receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
+        let receipts = load_manuscript_slot_receipts_strict(&ws.root, &insp.slug)?;
         let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
         evals
             .into_iter()

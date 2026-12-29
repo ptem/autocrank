@@ -385,6 +385,7 @@ pub fn slot_receipts_path(root: &Path, slug: &str) -> Result<PathBuf> {
         .join(format!("{slug}.json")))
 }
 
+#[cfg(test)]
 pub fn load_manuscript_slot_receipts(root: &Path, slug: &str) -> ManuscriptSlotReceiptsFile {
     let Ok(path) = slot_receipts_path(root, slug) else {
         return ManuscriptSlotReceiptsFile::new(slug);
@@ -400,12 +401,32 @@ pub fn load_manuscript_slot_receipts_strict(
     root: &Path,
     slug: &str,
 ) -> Result<ManuscriptSlotReceiptsFile> {
-    let path = slot_receipts_path(root, slug)?;
-    if !path.is_file() {
-        return Ok(ManuscriptSlotReceiptsFile::new(slug));
+    validate_manuscript_slug(slug)?;
+    let dir = crate::fsutil::verify_anchored_dir_chain(root, ".evidence/_manuscripts/_slots")?;
+    let path = dir.join(format!("{slug}.json"));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ManuscriptSlotReceiptsFile::new(slug));
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed stating slot audit receipts {}", path.display()));
+        }
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+            bail!(
+                "refusing symlink or non-regular slot audit receipts {}",
+                path.display()
+            );
+        }
+        Ok(_) => {}
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed reading slot audit receipts {}", path.display()))?;
+    let bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .with_context(|| format!("failed reading slot audit receipts {}", path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("failed decoding slot audit receipts {}", path.display()))?;
     serde_json::from_str::<ManuscriptSlotReceiptsFile>(&raw)
         .with_context(|| format!("failed parsing slot audit receipts {}", path.display()))
 }
@@ -415,7 +436,15 @@ pub fn save_manuscript_slot_receipts(
     slug: &str,
     file: &ManuscriptSlotReceiptsFile,
 ) -> Result<PathBuf> {
-    let path = slot_receipts_path(root, slug)?;
+    validate_manuscript_slug(slug)?;
+    let dir = crate::fsutil::verify_anchored_dir_chain(root, ".evidence/_manuscripts/_slots")?;
+    let path = dir.join(format!("{slug}.json"));
+    if fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_symlink() || !md.is_file()) {
+        bail!(
+            "refusing symlink or non-regular slot audit receipts {}",
+            path.display()
+        );
+    }
     let data = serde_json::to_string_pretty(file)? + "\n";
     crate::workspace::atomic_write_bytes(&path, data.as_bytes())?;
     Ok(path)

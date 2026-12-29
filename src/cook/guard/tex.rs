@@ -24,11 +24,11 @@ fn resolve_sibling_blob(
     sib_rel_in_thread: &str,
     is_tex_fragment: bool,
     blob: Option<&str>,
-    tex_blobs: Option<&BTreeMap<String, String>>,
+    source_blobs: Option<&BTreeMap<String, String>>,
 ) -> Option<Result<crate::proof_file::ResolvedProofFile, crate::proof_file::ProofFileError>> {
     let text = blob?;
     let reader = |cand: &str| -> Option<(PathBuf, String)> {
-        tex_blobs
+        source_blobs
             .and_then(|m| m.get(cand))
             .map(|txt| (PathBuf::from(cand), txt.clone()))
     };
@@ -50,7 +50,7 @@ fn resolve_sibling_blob(
             text,
             sib_ref.fragment.as_deref(),
             None,
-            None,
+            source_blobs.is_some().then_some(reader_ref),
         ),
     )
 }
@@ -81,9 +81,9 @@ async fn list_thread_tex_rels(repo_dir: &Path, git_ref: &str, thread: &str) -> V
         o.split('\0')
             .filter(|r| {
                 !r.is_empty()
-                    && Path::new(r)
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+                    && Path::new(r).extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ")
+                    })
             })
             .map(str::to_string)
             .collect()
@@ -172,15 +172,18 @@ pub(in crate::cook) async fn check_shared_proof_file_sibling_drift(
             };
             let sib_rel_in_thread = sib_ref.path_str.trim_start_matches("./");
             let pf_repo_rel = format!("threads/{thread_s}/{sib_rel_in_thread}");
+            let is_include_aware = Path::new(&sib_ref.path_str)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ"));
             let is_tex_fragment = sib_ref.fragment.is_some()
                 && Path::new(&sib_ref.path_str)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
 
-            if !is_tex_fragment && !modified_in_thread.contains(&pf_repo_rel) {
+            if !is_include_aware && !modified_in_thread.contains(&pf_repo_rel) {
                 continue;
             }
-            if is_tex_fragment && base_tex_blobs.is_none() {
+            if is_include_aware && base_tex_blobs.is_none() {
                 base_tex_blobs = Some(load_thread_tex_blobs_batch(
                     &mut reader,
                     &tex_rels_base,
@@ -188,7 +191,7 @@ pub(in crate::cook) async fn check_shared_proof_file_sibling_drift(
                     &thread_s,
                 ));
             }
-            let old_blob = if is_tex_fragment {
+            let old_blob = if is_include_aware {
                 base_tex_blobs
                     .as_ref()
                     .and_then(|m| m.get(sib_rel_in_thread))
@@ -219,7 +222,7 @@ pub(in crate::cook) async fn check_shared_proof_file_sibling_drift(
             if !modified_in_thread.contains(&pf_repo_rel) && !base_includes_modified {
                 continue;
             }
-            if is_tex_fragment && target_tex_blobs.is_none() {
+            if is_include_aware && target_tex_blobs.is_none() {
                 target_tex_blobs = Some(load_thread_tex_blobs_batch(
                     &mut reader,
                     &tex_rels_target,
@@ -227,7 +230,7 @@ pub(in crate::cook) async fn check_shared_proof_file_sibling_drift(
                     &thread_s,
                 ));
             }
-            let now_blob = if is_tex_fragment {
+            let now_blob = if is_include_aware {
                 target_tex_blobs
                     .as_ref()
                     .and_then(|m| m.get(sib_rel_in_thread))

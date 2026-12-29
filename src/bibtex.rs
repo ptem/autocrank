@@ -482,6 +482,38 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// True iff `input` contains any top-level BibTeX `@preamble` directive (including whitespace or
+/// `%` comments between `@` and `preamble`, such as `@ preamble{...}` or `@%\npreamble(...)`).
+pub fn bibtex_has_preamble_directive(input: &str) -> bool {
+    let norm = input
+        .strip_prefix('\u{feff}')
+        .unwrap_or(input)
+        .replace("\r\n", "\n");
+    let mut parser = Parser::new(&norm);
+    while let Some(entry_start) = parser.skip_top_level_to_at() {
+        parser.pos = entry_start + 1;
+        parser.skip_ws();
+        let raw_type = parser.read_ident();
+        if raw_type.is_empty() {
+            continue;
+        }
+        let entry_type = raw_type.to_ascii_lowercase();
+        parser.skip_ws();
+        let Some(open_delim) = parser.peek().filter(|&b| b == b'{' || b == b'(') else {
+            continue;
+        };
+        if entry_type == "preamble" {
+            return true;
+        }
+        parser.pos += 1;
+        if parser.skip_balanced_block(open_delim).is_err() {
+            // Malformed entry block after `@`: fail conservative if any `@` + `preamble` exists.
+            break;
+        }
+    }
+    false
+}
+
 /// Quick syntactic check for whether a pasted snippet starts with a BibTeX `@type{` / `@type(` entry.
 pub fn looks_like_bibtex(raw: &str) -> bool {
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -994,6 +1026,99 @@ pub fn clean_tex_text(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Ensure every `{` and `}` inside a BibTeX `{...}` field value is strictly balanced (remembering
+/// that BibTeX counts literal `{` and `}` even when preceded by `\`). Any unmatched `{` or `}` is
+/// replaced with `\textbraceleft ` or `\textbraceright ` so re-parsing and BibTeX compilation
+/// never see a premature brace breakout.
+pub fn balance_bibtex_braces(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut replace_idx: Vec<bool> = vec![false; chars.len()];
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '{' {
+            open_stack.push(i);
+        } else if c == '}' && open_stack.pop().is_none() {
+            replace_idx[i] = true;
+        }
+    }
+    for unmatched_open in open_stack {
+        replace_idx[unmatched_open] = true;
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\r' || c == '\n' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if c == '\\'
+            && i + 1 < chars.len()
+            && replace_idx[i + 1]
+            && matches!(chars[i + 1], '{' | '}')
+        {
+            // Drop the escaping backslash right before an unmatched brace we are replacing.
+            i += 1;
+            continue;
+        }
+        if replace_idx[i] {
+            if c == '{' {
+                out.push_str("\\textbraceleft ");
+            } else {
+                out.push_str("\\textbraceright ");
+            }
+        } else if !c.is_control() {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Format a parsed BibTeX entry with safe, macro-expanded, brace-balanced `{...}` fields so
+/// exported `.bib` files always round-trip cleanly through `parse_bibtex` and BibTeX/Biber.
+pub fn format_bibtex_entry_safe(
+    entry_type: &str,
+    cite_key: &str,
+    fields: &BTreeMap<String, String>,
+) -> String {
+    let clean_type: String = entry_type
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    let etype = if clean_type.is_empty() {
+        "misc"
+    } else {
+        clean_type.as_str()
+    };
+    let clean_key: String = cite_key
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace() && !c.is_control() && !matches!(c, ',' | '{' | '}' | '(' | ')' | '%')
+        })
+        .collect();
+    let key = if clean_key.is_empty() {
+        "entry"
+    } else {
+        clean_key.as_str()
+    };
+    let mut out = format!("@{etype}{{{key},\n");
+    for (k, v) in fields {
+        let clean_field: String = k
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        if clean_field.is_empty() {
+            continue;
+        }
+        let safe_val = balance_bibtex_braces(v);
+        out.push_str(&format!("  {clean_field} = {{{safe_val}}},\n"));
+    }
+    out.push('}');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,5 +1323,39 @@ mod tests {
             too_many_entries.push_str(&format!("@misc{{k{i}, title = {{t}}}}\n"));
         }
         assert!(parse_bibtex(&too_many_entries).is_err());
+    }
+
+    #[test]
+    fn format_bibtex_entry_safe_balances_unmatched_braces_and_roundtrips() {
+        let bib = r#"
+@string{fullj = "Annals of Mathematics"}
+@article{UnbalQuote2025,
+  title = "Half-open interval [0, 1} in BibTeX quoted value",
+  journal = fullj,
+  year = 2025
+}
+"#;
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 1);
+        let formatted = format_bibtex_entry_safe(
+            &entries[0].entry_type,
+            &entries[0].cite_key,
+            &entries[0].fields,
+        );
+        assert!(formatted.contains("Annals of Mathematics"), "{formatted}");
+        let reparsed = parse_bibtex(&formatted)
+            .expect("safe-formatted BibTeX with unmatched quote brace must re-parse cleanly");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].field("journal"), Some("Annals of Mathematics"));
+
+        assert!(bibtex_has_preamble_directive(
+            "@ preamble{\"\\\\def\\\\x{1}\"}\n@article{k1, title = {Clean}}"
+        ));
+        assert!(bibtex_has_preamble_directive(
+            "@% sneak\npreamble(\"\\\\def\\\\x{1}\")\n@article{k1, title = {Clean}}"
+        ));
+        assert!(!bibtex_has_preamble_directive(
+            "@article{k1, title = {About @preamble in prose}}"
+        ));
     }
 }

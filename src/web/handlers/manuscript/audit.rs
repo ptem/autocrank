@@ -2,7 +2,7 @@ use crate::drivers::load_drivers;
 use crate::manuscript::{
     ManuscriptVerdict, SlotAuditExecOptions, SlotFidelityRunResult, SlotProofRunResult,
     VerifyManuscriptOptions, WORKSPACE_MANUSCRIPT_NAMESPACE, compute_all_slot_fingerprints,
-    inspect_manuscript, load_manuscript_receipt, load_manuscript_slot_receipts,
+    inspect_manuscript, load_manuscript_receipt, load_manuscript_slot_receipts_strict,
     load_paper_manifest, resolve_slot_evidence_for_card, resolve_slot_id,
     run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver, validate_manuscript_slug,
     verify_manuscript_with_options,
@@ -614,7 +614,15 @@ fn build_slot_audit_report_response(
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let receipts = load_manuscript_slot_receipts(&ws.root, slug);
+    let receipts = match load_manuscript_slot_receipts_strict(&ws.root, slug) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Corrupt slot audit receipts: {e}"),
+            );
+        }
+    };
     let fps = compute_all_slot_fingerprints(ws, ws_eval, insp);
     let fp = fps.get(&slot_id);
     let card_ref = insp

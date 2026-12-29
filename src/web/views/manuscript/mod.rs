@@ -11,7 +11,7 @@ use crate::manuscript::{
     CardSlotInspection, DiffHunk, ManuscriptHistorySummary, ManuscriptInspection,
     ManuscriptSummary, ProseStashFile, WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits,
     inspect_manuscript, list_manuscripts, load_global_manuscript_format, load_manuscript_receipt,
-    load_manuscript_slot_receipts, load_prose_stash, resolve_manuscript_format,
+    load_manuscript_slot_receipts_strict, load_prose_stash, resolve_manuscript_format,
     run_manuscript_prechecks_with_slot_evals,
 };
 use crate::markdown::escape_html;
@@ -125,16 +125,32 @@ fn assemble_manuscript_view(inp: &ManuscriptRenderInputs<'_>) -> AssembledManusc
     let ws = inp.ws;
     let insp = inp.insp;
     let rel_path = insp.manifest.rel_source_path(&insp.slug);
-    let slot_receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
-    let slot_evals = evaluate_all_slot_audits(ws, inp.ws_eval, insp, &slot_receipts);
-    let pre = run_manuscript_prechecks_with_slot_evals(
-        &insp.source_raw,
-        &rel_path,
-        Some(ws),
-        None,
-        Some(insp),
-        Some(&slot_evals),
-    );
+    let (slot_evals, pre) = match load_manuscript_slot_receipts_strict(&ws.root, &insp.slug) {
+        Ok(slot_receipts) => {
+            let evals = evaluate_all_slot_audits(ws, inp.ws_eval, insp, &slot_receipts);
+            let pre = run_manuscript_prechecks_with_slot_evals(
+                &insp.source_raw,
+                &rel_path,
+                Some(ws),
+                None,
+                Some(insp),
+                Some(&evals),
+            );
+            (evals, pre)
+        }
+        Err(_) => {
+            // Pass `None` so prechecks fail closed with `corrupt_slot_receipts` in the Gates drawer.
+            let pre = run_manuscript_prechecks_with_slot_evals(
+                &insp.source_raw,
+                &rel_path,
+                Some(ws),
+                None,
+                Some(insp),
+                None,
+            );
+            (std::collections::BTreeMap::new(), pre)
+        }
+    };
     let receipt = load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
     let eff = crate::settings::load_effective_settings(ws);
     let default_ref = eff

@@ -1,17 +1,19 @@
 use super::{
-    ProofFileError, ResolvedProofFile, TexEnvSpan, TexMacroDef, TexSectionHeading,
-    collect_tex_envs, collect_tex_sections, load_tex_include, parse_single_tex_macro_def,
-    resolve_proof_file, scan_tex_control_sequences, skip_ws, split_proof_file_ref_checked,
+    MAX_PROOF_INCLUDE_DEPTH, MAX_PROOF_INCLUDED_FILES, ProofFileError, ResolvedProofFile,
+    TexEnvSpan, TexMacroDef, TexSectionHeading, collect_tex_envs, collect_tex_sections,
+    format_include_display_key, load_tex_include, parse_single_tex_macro_def, resolve_proof_file,
+    scan_tex_control_sequences, skip_ws, split_proof_file_ref_checked,
     tex_between_has_only_labels_or_ws,
 };
-use crate::fsutil::safe_join;
+use crate::fsutil::{MAX_WORKSPACE_TEXT_FILE_BYTES, read_regular_file_bounded, safe_join};
 use crate::tex_scan::{
     find_balanced_delim_end, is_escaped_by_backslashes, mask_tex_comments, parse_tex_cs,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+type TexSpanIncludes = (Vec<PathBuf>, Vec<(String, String)>, Vec<String>);
 
 struct IndexedMacro {
     end: usize,
@@ -257,11 +259,13 @@ struct TexIncludeEnv<'a> {
 }
 
 impl ProofFileCache {
-    fn get_or_load_tex(&mut self, file_path: &Path) -> Result<Arc<TexFileIndex>, std::io::Error> {
+    fn get_or_load_tex(&mut self, file_path: &Path) -> Result<Arc<TexFileIndex>, String> {
         if let Some(idx) = self.tex_indices.get(file_path) {
             return Ok(Arc::clone(idx));
         }
-        let content = fs::read_to_string(file_path)?;
+        let bytes = read_regular_file_bounded(file_path, MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .map_err(|e| e.to_string())?;
+        let content = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let idx = Arc::new(TexFileIndex::build(content));
         self.tex_indices
             .insert(file_path.to_path_buf(), Arc::clone(&idx));
@@ -310,17 +314,24 @@ impl ProofFileCache {
         env: TexIncludeEnv<'_>,
         depth: usize,
         state: &mut (BTreeSet<PathBuf>, Vec<(Arc<TexFileIndex>, usize)>),
-    ) {
+    ) -> Result<(), ProofFileError> {
         for (item_i, item) in idx.top_items.iter().enumerate() {
             match item {
                 TexTopItem::Include { start, raw } => {
-                    if *start >= limit || depth >= 4 {
+                    if *start >= limit {
                         continue;
                     }
                     if let Some((inc_path, inc_idx)) =
                         self.resolve_include_index(current_file, env, raw)
                         && state.0.insert(inc_path.clone())
                     {
+                        if depth >= MAX_PROOF_INCLUDE_DEPTH
+                            || state.0.len() > MAX_PROOF_INCLUDED_FILES
+                        {
+                            return Err(ProofFileError::InvalidPath(format!(
+                                "TeX proof_file include depth/file limit exceeded while resolving `{raw}`"
+                            )));
+                        }
                         let inc_limit = inc_idx.masked.len();
                         self.collect_macros_cached(
                             &inc_idx,
@@ -329,7 +340,7 @@ impl ProofFileCache {
                             env,
                             depth + 1,
                             state,
-                        );
+                        )?;
                     }
                 }
                 TexTopItem::Macro(m) => {
@@ -339,6 +350,84 @@ impl ProofFileCache {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn collect_span_includes_bfs(
+        &mut self,
+        seeds: Vec<(PathBuf, String)>,
+        root_file: &Path,
+        env: TexIncludeEnv<'_>,
+    ) -> Result<TexSpanIncludes, ProofFileError> {
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        visited.insert(root_file.to_path_buf());
+        let mut bodies: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+        for (cur_file, raw) in seeds {
+            queue.push_back((cur_file, raw, 1));
+        }
+        while let Some((cur_file, raw, depth)) = queue.pop_front() {
+            let Some((inc_path, inc_idx)) = self.resolve_include_index(&cur_file, env, &raw) else {
+                continue;
+            };
+            if !visited.insert(inc_path.clone()) {
+                continue;
+            }
+            if depth > MAX_PROOF_INCLUDE_DEPTH || visited.len() > MAX_PROOF_INCLUDED_FILES {
+                return Err(ProofFileError::InvalidPath(format!(
+                    "TeX proof_file include depth/file limit exceeded while resolving `{raw}`"
+                )));
+            }
+            let disp = format_include_display_key(&inc_path, env.thread_dir);
+            for item in &inc_idx.top_items {
+                if let TexTopItem::Include { raw: next_raw, .. } = item {
+                    queue.push_back((inc_path.clone(), next_raw.clone(), depth + 1));
+                }
+            }
+            bodies.insert(disp, (inc_idx.src.clone(), inc_idx.masked.clone()));
+        }
+        let paths = visited.into_iter().filter(|p| p != root_file).collect();
+        let mut raw_bodies = Vec::with_capacity(bodies.len());
+        let mut masked_bodies = Vec::with_capacity(bodies.len());
+        for (k, (src, masked)) in bodies {
+            raw_bodies.push((k, src));
+            masked_bodies.push(masked);
+        }
+        Ok((paths, raw_bodies, masked_bodies))
+    }
+
+    pub(crate) fn collect_whole_tex_includes(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        thread_dir: Option<&Path>,
+        include_reader: Option<&super::TexIncludeReader<'_>>,
+    ) -> Result<super::CollectedIncludes, ProofFileError> {
+        let idx = Arc::clone(
+            self.tex_indices
+                .entry(file_path.to_path_buf())
+                .or_insert_with(|| Arc::new(TexFileIndex::build(content.to_string()))),
+        );
+        let seeds: Vec<(PathBuf, String)> = idx
+            .top_items
+            .iter()
+            .filter_map(|item| match item {
+                TexTopItem::Include { raw, .. } => Some((file_path.to_path_buf(), raw.clone())),
+                TexTopItem::Macro(_) => None,
+            })
+            .collect();
+        if seeds.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (paths, bodies, _) = self.collect_span_includes_bfs(
+            seeds,
+            file_path,
+            TexIncludeEnv {
+                thread_dir,
+                include_reader,
+            },
+        )?;
+        Ok((paths, bodies))
     }
 
     /// Resolve a `.tex#label` fragment from in-memory text (caching the parsed `TexFileIndex` by
@@ -507,10 +596,37 @@ impl ProofFileCache {
         let mut visited = BTreeSet::new();
         visited.insert(file_path.clone());
         let mut macro_state = (visited, Vec::new());
-        self.collect_macros_cached(idx, macro_limit, &file_path, env, 0, &mut macro_state);
-        let (visited, macro_refs) = macro_state;
-        let preamble_macros =
-            filter_transitive_indexed_macros(&macro_refs, target_masked, proof_masked);
+        self.collect_macros_cached(idx, macro_limit, &file_path, env, 0, &mut macro_state)?;
+        let (mut visited, macro_refs) = macro_state;
+
+        let mut body_seeds: Vec<(PathBuf, String)> = Vec::new();
+        for item in &idx.top_items {
+            if let TexTopItem::Include { start, raw } = item {
+                let in_target = *start >= target_start && *start < target_end;
+                let in_proof = proof_span_opt
+                    .as_ref()
+                    .is_some_and(|ps| *start >= ps.start && *start < ps.end);
+                if in_target || in_proof {
+                    body_seeds.push((file_path.clone(), raw.clone()));
+                }
+            }
+        }
+        let (body_inc_paths, included_bodies, body_masked) = if !body_seeds.is_empty()
+            && (env.include_reader.is_some() || env.thread_dir.is_some())
+        {
+            self.collect_span_includes_bfs(body_seeds, &file_path, env)?
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let preamble_macros = filter_transitive_indexed_macros(
+            &macro_refs,
+            target_masked,
+            proof_masked,
+            &body_masked,
+        );
+        for p in body_inc_paths {
+            visited.insert(p);
+        }
         let included_paths: Vec<PathBuf> =
             visited.into_iter().filter(|p| p != &file_path).collect();
 
@@ -521,6 +637,7 @@ impl ProofFileCache {
             target_body,
             proof_body,
             included_paths,
+            included_bodies,
         })
     }
 }
@@ -529,6 +646,7 @@ fn filter_transitive_indexed_macros(
     defs: &[(Arc<TexFileIndex>, usize)],
     target_masked: &str,
     proof_masked: Option<&str>,
+    extra_masked: &[String],
 ) -> String {
     if defs.is_empty() {
         return String::new();
@@ -556,6 +674,11 @@ fn filter_transitive_indexed_macros(
     }
     if let Some(pm) = proof_masked {
         for cs in scan_tex_control_sequences(pm) {
+            worklist.push_back(cs);
+        }
+    }
+    for em in extra_masked {
+        for cs in scan_tex_control_sequences(em) {
             worklist.push_back(cs);
         }
     }

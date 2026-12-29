@@ -403,22 +403,6 @@ fn check_text_hygiene(
     }
 }
 
-const UNSAFE_TEX_MACRO_PRIMITIVES: &[&str] = &[
-    "def",
-    "gdef",
-    "edef",
-    "xdef",
-    "let",
-    "newcommand",
-    "renewcommand",
-    "providecommand",
-    "DeclareMathOperator",
-    "global",
-    "futurelet",
-    "expandafter",
-    "csname",
-];
-
 const MAX_KATEX_MACRO_KEY_BYTES: usize = 64;
 const MAX_KATEX_MACRO_EXPANSION_BYTES: usize = 2048;
 
@@ -426,55 +410,17 @@ fn is_katex_control_word_byte(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'@'
 }
 
-fn expansion_invokes_command(cmd_bare: &str, expansion: &str) -> bool {
-    let bare = cmd_bare.trim().trim_start_matches('\\');
-    if bare.is_empty() || expansion.is_empty() {
-        return false;
-    }
-    let needle = format!("\\{bare}");
-    let is_word = bare.bytes().all(is_katex_control_word_byte);
-    let bytes = expansion.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = expansion[offset..].find(&needle) {
-        let start = offset + rel;
-        // Count immediately preceding backslashes; an odd count means this `\` is escaped (`\\`).
-        let mut prev_bs = 0usize;
-        let mut i = start;
-        while i > 0 && bytes[i - 1] == b'\\' {
-            prev_bs += 1;
-            i -= 1;
-        }
-        let end = start + needle.len();
-        let boundary_ok = if is_word {
-            expansion
-                .as_bytes()
-                .get(end)
-                .is_none_or(|&b| !is_katex_control_word_byte(b))
-        } else {
-            true
-        };
-        if prev_bs.is_multiple_of(2) && boundary_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
 /// Returns `true` when a KaTeX macro expansion (`tex` or `expanded_tex`) directly invokes
 /// its own macro name `\stem` (e.g. `varinjlim -> \varinjlim`), which causes KaTeX to abort
 /// with a macro-expansion depth error at render time.
 pub(crate) fn macro_expansion_invokes_self(stem: &str, expansion: &str) -> bool {
-    expansion_invokes_command(stem, expansion)
+    crate::tex_scan::expansion_invokes_tex_command(stem, expansion)
 }
 
-/// Returns the first disallowed TeX macro-definition or expansion primitive invoked inside
-/// `expansion` (e.g. `\def`, `\gdef`, `\let`, `\newcommand`, `\global`, `\expandafter`).
+/// Returns the first disallowed TeX macro-definition or file/execution primitive invoked inside
+/// `expansion` (e.g. `\def`, `\gdef`, `\let`, `\newcommand`, `\input`, `\write`, `\directlua`).
 pub(crate) fn find_unsafe_tex_macro_primitive(expansion: &str) -> Option<&'static str> {
-    UNSAFE_TEX_MACRO_PRIMITIVES
-        .iter()
-        .copied()
-        .find(|prim| expansion_invokes_command(prim, expansion))
+    crate::tex_scan::find_unsafe_tex_macro_primitive(expansion)
 }
 
 fn extract_invoked_commands(expansion: &str) -> BTreeSet<String> {
@@ -509,40 +455,65 @@ fn extract_invoked_commands(expansion: &str) -> BTreeSet<String> {
     out
 }
 
-fn dfs_scope_macro_cycles(
-    node: &str,
-    adj: &BTreeMap<String, BTreeSet<String>>,
-    color: &mut BTreeMap<String, u8>,
-    stack: &mut Vec<String>,
-    seen_cycles: &mut BTreeSet<String>,
+fn find_scope_macro_cycles_iterative(
+    adj: &BTreeMap<String, Vec<String>>,
     cycles: &mut Vec<Vec<String>>,
     in_cycle: &mut BTreeSet<String>,
 ) {
-    color.insert(node.to_string(), 1);
-    stack.push(node.to_string());
-    if let Some(neighbors) = adj.get(node) {
-        for next in neighbors {
-            match color.get(next).copied().unwrap_or(0) {
-                0 => dfs_scope_macro_cycles(next, adj, color, stack, seen_cycles, cycles, in_cycle),
-                1 => {
-                    if let Some(pos) = stack.iter().position(|s| s == next) {
-                        let mut cyc: Vec<String> = stack[pos..].to_vec();
-                        for member in &cyc {
-                            in_cycle.insert(member.clone());
-                        }
-                        cyc.push(next.clone());
-                        let sig = cyc.join("->");
-                        if seen_cycles.insert(sig) {
-                            cycles.push(cyc);
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut path_pos: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
+    let mut frames: Vec<(&str, usize)> = Vec::new();
+
+    for start in adj.keys() {
+        if color.get(start.as_str()).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start.as_str(), 1);
+        path_pos.insert(start.as_str(), path.len());
+        path.push(start.as_str());
+        frames.push((start.as_str(), 0));
+
+        while let Some((node, next_idx)) = frames.last_mut() {
+            let node_s = *node;
+            let idx = *next_idx;
+            if let Some(neighbors) = adj.get(node_s)
+                && idx < neighbors.len()
+            {
+                *next_idx += 1;
+                let next = neighbors[idx].as_str();
+                match color.get(next).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(next, 1);
+                        path_pos.insert(next, path.len());
+                        path.push(next);
+                        frames.push((next, 0));
+                    }
+                    1 => {
+                        if let Some(&pos) = path_pos.get(next) {
+                            let mut cyc: Vec<String> =
+                                path[pos..].iter().map(|s| (*s).to_string()).collect();
+                            for member in &cyc {
+                                in_cycle.insert(member.clone());
+                            }
+                            cyc.push(next.to_string());
+                            let sig = cyc.join("->");
+                            if seen_cycles.insert(sig) {
+                                cycles.push(cyc);
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                frames.pop();
+                path.pop();
+                path_pos.remove(node_s);
+                color.insert(node_s, 2);
             }
         }
     }
-    stack.pop();
-    color.insert(node.to_string(), 2);
 }
 
 /// Analyze one scope's `(stem, tex, expanded_tex)` entries for direct, mutual, and multi-hop
@@ -562,38 +533,26 @@ where
         normalized.push((bare.to_string(), tex, expanded_tex));
     }
 
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut adj_set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (bare, tex, expanded_tex) in &normalized {
         for field in [tex, expanded_tex] {
             for cmd in extract_invoked_commands(field) {
                 if known.contains(&cmd) {
-                    adj.entry(bare.clone()).or_default().insert(cmd.clone());
+                    adj_set.entry(bare.clone()).or_default().insert(cmd.clone());
                     rev.entry(cmd).or_default().push(bare.clone());
                 }
             }
         }
     }
+    let adj: BTreeMap<String, Vec<String>> = adj_set
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
 
-    let mut color: BTreeMap<String, u8> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
     let mut cycles: Vec<Vec<String>> = Vec::new();
     let mut tainted: BTreeSet<String> = BTreeSet::new();
-
-    for start in adj.keys() {
-        if color.get(start).copied().unwrap_or(0) == 0 {
-            dfs_scope_macro_cycles(
-                start,
-                &adj,
-                &mut color,
-                &mut stack,
-                &mut seen_cycles,
-                &mut cycles,
-                &mut tainted,
-            );
-        }
-    }
+    find_scope_macro_cycles_iterative(&adj, &mut cycles, &mut tainted);
 
     // Mark every macro that transitively expands into a cycle as unsafe for KaTeX.
     let mut queue: Vec<String> = tainted.iter().cloned().collect();
@@ -637,6 +596,8 @@ where
         }
         if find_unsafe_tex_macro_primitive(tex).is_some()
             || find_unsafe_tex_macro_primitive(expanded_tex).is_some()
+            || crate::tex_scan::has_unbalanced_tex_braces(tex)
+            || crate::tex_scan::has_unbalanced_tex_braces(expanded_tex)
         {
             continue;
         }
@@ -645,7 +606,7 @@ where
     out
 }
 
-/// Validate a single spool symbol before adopting it into workspace `conventions.toml`.
+/// Validate a single spool symbol's TeX definitions before adopting it into `conventions.toml`.
 pub fn validate_adoptable_spool_macro(key: &str, tex: &str, expanded_tex: &str) -> Option<String> {
     if macro_expansion_invokes_self(key, tex) || macro_expansion_invokes_self(key, expanded_tex) {
         return Some(format!(
@@ -657,6 +618,35 @@ pub fn validate_adoptable_spool_macro(key: &str, tex: &str, expanded_tex: &str) 
     {
         return Some(format!(
             "macro `\\{key}` invokes disallowed TeX primitive `\\{prim}`"
+        ));
+    }
+    if crate::tex_scan::has_unbalanced_tex_braces(tex)
+        || crate::tex_scan::has_unbalanced_tex_braces(expanded_tex)
+    {
+        return Some(format!("macro `\\{key}` has unbalanced TeX braces"));
+    }
+    None
+}
+
+/// Validate a single spool symbol's Typst bindings before adopting it into `conventions.toml`.
+pub fn validate_adoptable_spool_typst_macro(
+    key: &str,
+    typst: &str,
+    expanded_typst: &str,
+) -> Option<String> {
+    if typst.trim().is_empty() && expanded_typst.trim().is_empty() {
+        return None;
+    }
+    if crate::tex_scan::is_reserved_typst_ident(key) {
+        return Some(format!(
+            "Typst macro name `{key}` is a reserved Typst keyword"
+        ));
+    }
+    if let Some(reason) = crate::tex_scan::find_unsafe_typst_macro_expr(typst)
+        .or_else(|| crate::tex_scan::find_unsafe_typst_macro_expr(expanded_typst))
+    {
+        return Some(format!(
+            "Typst macro `{key}` contains disallowed construct ({reason})"
         ));
     }
     None

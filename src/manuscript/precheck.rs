@@ -519,3 +519,67 @@ fn append_slot_audit_findings_from_evals(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manuscript::slot_audit::load_manuscript_slot_receipts_strict;
+    use crate::manuscript::{
+        CreateManuscriptOptions, create_manuscript_with_options, inspect_manuscript,
+    };
+    use crate::merkle::evaluate_workspace;
+    use crate::model::VerificationMode;
+    use crate::workspace::{Workspace, init_workspace};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn corrupt_slot_receipts_fail_closed_in_strict_loader_and_precheck() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "corrupt-slot", "t1", VerificationMode::Informal).unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        let ws0_eval = evaluate_workspace(&ws0);
+        create_manuscript_with_options(
+            &ws0,
+            &ws0_eval,
+            CreateManuscriptOptions {
+                slug: "p1".into(),
+                title: "Paper 1".into(),
+                authors: Vec::new(),
+                engine: crate::manuscript::ManuscriptEngine::Tex,
+                preset: crate::manuscript::ManuscriptStartPreset::Notes,
+                abstract_text: None,
+                seed: None,
+            },
+        )
+        .unwrap();
+        let slots_dir = root.join(".evidence/_manuscripts/_slots");
+        fs::create_dir_all(&slots_dir).unwrap();
+        fs::write(slots_dir.join("p1.json"), "{corrupt json").unwrap();
+
+        assert!(
+            load_manuscript_slot_receipts_strict(root, "p1").is_err(),
+            "corrupt slot receipt must fail strict loader"
+        );
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = evaluate_workspace(&ws);
+        let insp = inspect_manuscript(&ws, &ws_eval, "p1").unwrap();
+        let rel = insp.manifest.rel_source_path("p1");
+        let pre = run_manuscript_prechecks_with_slot_evals(
+            &insp.source_raw,
+            &rel,
+            Some(&ws),
+            None,
+            Some(&insp),
+            None,
+        );
+        assert!(
+            pre.blockers
+                .iter()
+                .any(|b| b.code == "corrupt_slot_receipts"),
+            "expected corrupt_slot_receipts blocker, got {:?}",
+            pre.blockers
+        );
+    }
+}

@@ -2457,27 +2457,36 @@
       if (/^t\/[^/]+\/(pdf|notes\/asset)\//.test(rawPath)) {
         return attr + '="' + prefix + rawPath + frag + '"';
       }
+      function escAttrUrl(u) {
+        return String(u)
+          .replace(/&amp;/g, "&")
+          .replace(/&/g, "&amp;")
+          .replace(/"/g, "&quot;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/'/g, "&#39;");
+      }
       if (rawPath.indexOf("library/pdf/") === 0) {
-        return attr + '="' + prefix + rawPath + '.pdf' + frag + '"';
+        return attr + '="' + escAttrUrl(prefix + rawPath + '.pdf' + frag) + '"';
       }
       var msPdf = rawPath.match(/^manuscript\/([^/]+)\/pdf$/);
       if (msPdf) {
-        return attr + '="' + prefix + 'manuscript/' + msPdf[1] + '/paper.pdf' + frag + '"';
+        return attr + '="' + escAttrUrl(prefix + 'manuscript/' + msPdf[1] + '/paper.pdf' + frag) + '"';
       }
       if (/^t\/[^/]+\/notes$/.test(rawPath)) {
         if (query) {
           var params = new URLSearchParams(query.replace(/&amp;/g, "&"));
           var noteFile = params.get("file");
           if (noteFile) {
-            var noteSlug = noteFile.replace(/[/\\]/g, "__");
-            return attr + '="' + prefix + rawPath + '/' + noteSlug + '/index.html' + frag + '"';
+            var noteSlug = encodeURIComponent(noteFile.replace(/[/\\]/g, "__"));
+            return attr + '="' + escAttrUrl(prefix + rawPath + '/' + noteSlug + '/index.html' + frag) + '"';
           }
         }
-        return attr + '="' + prefix + rawPath + '/index.html' + frag + '"';
+        return attr + '="' + escAttrUrl(prefix + rawPath + '/index.html' + frag) + '"';
       }
       var path = rawPath.replace(/^\/+|\/+$/g, "");
-      if (!path) return attr + '="' + prefix + 'index.html' + frag + '"';
-      return attr + '="' + prefix + path + '/index.html' + frag + '"';
+      if (!path) return attr + '="' + escAttrUrl(prefix + 'index.html' + frag) + '"';
+      return attr + '="' + escAttrUrl(prefix + path + '/index.html' + frag) + '"';
     });
   }
 

@@ -6,7 +6,7 @@ use super::{
     split_excerpt_frontmatter, strip_leading_opt_bracket, strip_tex_comments, strip_tex_labels,
     validate_library_subpath, validate_library_tex_dir,
 };
-use crate::fsutil::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
+use crate::fsutil::{atomic_write_bytes, is_valid_slug, serialize_toml_frontmatter};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -263,11 +263,18 @@ pub fn edit_excerpt(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
-    let path = safe_join(
-        &root.join("library").join("excerpts"),
+    let path = crate::fsutil::safe_join_anchored(
+        root,
+        "library/excerpts",
         &format!("{source_id}/{excerpt_slug}.md"),
     )?;
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let bytes = crate::fsutil::read_regular_file_bounded(
+        &path,
+        crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+    )
+    .with_context(|| format!("read {}", path.display()))?;
+    let raw =
+        String::from_utf8(bytes).with_context(|| format!("decode UTF-8 in {}", path.display()))?;
     let (mut fm, old_body) = split_excerpt_frontmatter(&raw)?;
     let (old_verbatim, old_notes) = split_excerpt_body(&old_body);
     let old_hash = super::excerpt_verify_hash_parts(&fm, &old_verbatim);
@@ -482,11 +489,12 @@ pub fn format_source_bibtex(slug: &str, src: &LibrarySource) -> String {
         && let Ok(entries) = crate::bibtex::parse_bibtex(raw)
         && let Some(entry) = entries.first()
     {
-        let mut out = format!("@{}{{{},\n", entry.entry_type, entry.cite_key);
-        for (k, v) in &entry.fields {
-            out.push_str(&format!("  {k} = {{{v}}},\n"));
-        }
-        out.push_str("}\n");
+        let mut out = crate::bibtex::format_bibtex_entry_safe(
+            &entry.entry_type,
+            &entry.cite_key,
+            &entry.fields,
+        );
+        out.push('\n');
         return out;
     }
     let entry_type = match src.kind {
@@ -494,15 +502,17 @@ pub fn format_source_bibtex(slug: &str, src: &LibrarySource) -> String {
         Some(SourceKind::Paper) => "article",
         _ => "misc",
     };
-    let escaped_title = escape_bib_ampersands(&src.citation);
+    let escaped_title = crate::bibtex::balance_bibtex_braces(&escape_bib_ampersands(&src.citation));
     let mut out = format!("@{entry_type}{{{slug},\n");
     out.push_str(&format!("  title = {{{escaped_title}}},\n"));
     if let Some(ref doi) = src.doi {
-        out.push_str(&format!("  doi = {{{doi}}},\n"));
+        let safe_doi = crate::bibtex::balance_bibtex_braces(doi);
+        out.push_str(&format!("  doi = {{{safe_doi}}},\n"));
     }
     if let Some(ref aid) = src.arxiv_id {
+        let safe_aid = crate::bibtex::balance_bibtex_braces(aid);
         out.push_str(&format!(
-            "  eprint = {{{aid}}},\n  archivePrefix = {{arXiv}},\n"
+            "  eprint = {{{safe_aid}}},\n  archivePrefix = {{arXiv}},\n"
         ));
     }
     if let Some(ref url) = src.url {
