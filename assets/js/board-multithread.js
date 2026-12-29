@@ -79,9 +79,9 @@
     qs("#pm-life-cancel", dlg).addEventListener("click", function () {
       dlg.close();
     });
-    dlg.addEventListener("click", function (ev) {
-      if (ev.target === dlg) dlg.close();
-    });
+    if (window.Autocrank && window.Autocrank.dom && window.Autocrank.dom.bindDialog) {
+      window.Autocrank.dom.bindDialog(dlg);
+    }
     return dlg;
   }
 
@@ -447,9 +447,14 @@
           html +=
             '<path d="' + d + '" class="pm-edge is-back' + (hi ? " is-hi" : " is-dim") + '" marker-end="url(#pm-arr-w)"/>';
           if (hi) {
+            var isMutual = edges.some(function (o) {
+              return o.provider === e.consumer && o.consumer === e.provider;
+            });
+            var backLbl = isMutual ? "mutual coupling" : "thread cycle";
+            var backW = isMutual ? 116 : 92;
             html +=
-              '<rect x="' + (lx - 58) + '" y="' + (ly - 9) + '" width="116" height="18" rx="2" class="pm-edge-pill warn"/>' +
-              '<text x="' + lx + '" y="' + ly + '" class="pm-edge-txt warn">mutual coupling</text>';
+              '<rect x="' + (lx - backW * 0.5) + '" y="' + (ly - 9) + '" width="' + backW + '" height="18" rx="2" class="pm-edge-pill warn"/>' +
+              '<text x="' + lx + '" y="' + ly + '" class="pm-edge-txt warn">' + backLbl + "</text>";
           }
           return;
         }
@@ -539,6 +544,13 @@
         ev.stopPropagation();
         selectThread(el.getAttribute("data-pm-node"));
       });
+      el.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          selectThread(el.getAttribute("data-pm-node"));
+        }
+      });
       el.addEventListener("dblclick", function (ev) {
         ev.stopPropagation();
         var slug = el.getAttribute("data-pm-node");
@@ -590,7 +602,9 @@
     }
 
     document.addEventListener("keydown", function (ev) {
-      if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (window.Autocrank && window.Autocrank.dom && window.Autocrank.dom.isTypingInput(ev.target)) return;
       if (ev.key === "0") fitMap();
       if (ev.key === "/" && findEl) {
         ev.preventDefault();
@@ -638,14 +652,19 @@
         ev.stopPropagation();
         var slug = btn.getAttribute("data-lane-toggle");
         var isCollapsed = btn.getAttribute("data-lane-collapsed") === "1";
-        var status = btn.getAttribute("data-lane-status") || "active";
-        navigateWithQuery(function (_sp, exp, col) {
+        var defaultCollapsed = btn.getAttribute("data-lane-default-collapsed") === "1";
+        navigateWithQuery(function (sp, exp, col) {
+          var isExpandAll = (sp.get("expand") || "").trim().toLowerCase() === "all";
           if (isCollapsed) {
             col.delete(slug);
-            if (status !== "active") exp.add(slug);
+            if (!isExpandAll && defaultCollapsed) exp.add(slug);
           } else {
-            exp.delete(slug);
-            if (status === "active") col.add(slug);
+            if (isExpandAll) {
+              col.add(slug);
+            } else {
+              exp.delete(slug);
+              if (!defaultCollapsed) col.add(slug);
+            }
           }
         });
       });
@@ -670,7 +689,9 @@
         navigateWithQuery(function (_sp, exp, col) {
           exp.clear();
           col.clear();
-          if (action === "collapse-all") {
+          if (action === "expand-all") {
+            exp.add("all");
+          } else if (action === "collapse-all") {
             lanes.forEach(function (l) {
               col.add(l.getAttribute("data-lane-slug"));
             });

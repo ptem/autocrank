@@ -2,6 +2,10 @@ mod dependents;
 mod workspace_lanes;
 pub use workspace_lanes::WorkspaceViewOpts;
 
+/// External 1-hop cross-thread neighbor count above which `/t/<slug>/graph` collapses
+/// off-thread neighbors into grouped per-thread summary stub pills by default.
+pub const EXTERNAL_NEIGHBOR_COLLAPSE_THRESHOLD: usize = 12;
+
 use crate::frontier::{compute_effective_priorities, compute_next_frontier, compute_signoff_queue};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
@@ -572,6 +576,7 @@ pub struct ThreadLane {
     pub mode: String,
     pub status: crate::model::ThreadStatus,
     pub collapsed: bool,
+    pub default_collapsed: bool,
     pub total_cards: usize,
     pub progress_label: String,
     pub unsettled_upstreams: Vec<String>,
@@ -772,14 +777,23 @@ struct CardGeometry {
     back_edges: BTreeSet<(CardKey, CardKey)>,
 }
 
-/// Collect active in-scope card keys (in `Thread` scope, also include 1-hop cross-thread
-/// neighbors as external portal cards so cross-thread dependencies remain visible).
+struct ScopeCardsSelection {
+    primary_cards: BTreeSet<CardKey>,
+    external_cards: BTreeSet<CardKey>,
+    collapsed_externals: BTreeSet<CardKey>,
+    all_cards: BTreeSet<CardKey>,
+}
+
+/// Collect active in-scope card keys (in `Thread` scope, include up to
+/// `EXTERNAL_NEIGHBOR_COLLAPSE_THRESHOLD` 1-hop cross-thread neighbors as individual external
+/// portal cards; above the threshold, collapse them into per-thread summary stub pills unless
+/// `ws_opts.expand_external` is set).
 fn collect_scope_cards(
     ws: &Workspace,
     scope: GraphScope<'_>,
     tg: &crate::workspace_ops::ThreadGraph,
     ws_opts: &WorkspaceViewOpts,
-) -> (BTreeSet<CardKey>, BTreeSet<CardKey>, BTreeSet<CardKey>) {
+) -> ScopeCardsSelection {
     let mut primary_cards: BTreeSet<CardKey> = BTreeSet::new();
     let mut external_cards: BTreeSet<CardKey> = BTreeSet::new();
 
@@ -831,9 +845,22 @@ fn collect_scope_cards(
         }
     }
 
+    let collapse_ext = matches!(scope, GraphScope::Thread(_))
+        && !ws_opts.expand_external
+        && external_cards.len() > EXTERNAL_NEIGHBOR_COLLAPSE_THRESHOLD;
+    let (external_cards, collapsed_externals) = if collapse_ext {
+        (BTreeSet::new(), external_cards)
+    } else {
+        (external_cards, BTreeSet::new())
+    };
     let mut all_cards: BTreeSet<CardKey> = primary_cards.clone();
     all_cards.extend(external_cards.iter().cloned());
-    (primary_cards, external_cards, all_cards)
+    ScopeCardsSelection {
+        primary_cards,
+        external_cards,
+        collapsed_externals,
+        all_cards,
+    }
 }
 
 /// Phases 3-5: build directed card edges, compute cycle-safe Kahn topological order + longest-path
@@ -887,7 +914,17 @@ fn assign_layers_and_positions(
         let next_key = if let Some(k) = ready.pop_first() {
             k
         } else {
-            let Some(break_key) = all_cards.iter().find(|k| !placed.contains(*k)).cloned() else {
+            let remaining: BTreeSet<CardKey> = all_cards
+                .iter()
+                .filter(|k| !placed.contains(*k))
+                .cloned()
+                .collect();
+            let Some(break_key) = crate::dag::pick_source_scc_break_node(&remaining, |k| {
+                succs
+                    .get(k)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default()
+            }) else {
                 break;
             };
             for u in &preds[&break_key] {
@@ -1458,12 +1495,13 @@ fn spool_node_display_info(
     (g, pg, cls.title.clone())
 }
 
-/// Place cited sources and excerpts into the left source column (`x = SRC_X`), centered near their
+/// Place cited sources and excerpts into the left source column (`x = src_x`), centered near their
 /// citing cards without vertical overlap.
 fn append_source_nodes(
     ws: &Workspace,
     all_cards: &BTreeSet<CardKey>,
     pos_of: &BTreeMap<CardKey, (f64, f64)>,
+    src_x: f64,
     nodes: &mut Vec<GraphNode>,
     node_index: &mut BTreeMap<String, usize>,
 ) -> SourceNodesOutput {
@@ -1668,7 +1706,7 @@ fn append_source_nodes(
             source_blob,
             cite_count,
             layer: -1,
-            x: SRC_X,
+            x: src_x,
             y,
             w: SRC_W,
             h: SRC_H,
@@ -1697,6 +1735,308 @@ struct EdgesAndDependentsOutput {
     dependent_cards: BTreeMap<String, usize>,
 }
 
+struct RawStubEdge {
+    from_node_id: String,
+    to_node_id: String,
+    severity: EdgeSeverity,
+}
+
+fn severity_rank(s: EdgeSeverity) -> u8 {
+    match s {
+        EdgeSeverity::Blocker => 3,
+        EdgeSeverity::Warn => 2,
+        EdgeSeverity::Muted => 1,
+        EdgeSeverity::Clean => 0,
+    }
+}
+
+fn worst_severity(a: EdgeSeverity, b: EdgeSeverity) -> EdgeSeverity {
+    if severity_rank(b) > severity_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+struct ExternalStubColumnCtx<'a> {
+    ws: &'a Workspace,
+    ws_eval: &'a WorkspaceEvaluation,
+    geom: &'a CardGeometry,
+    is_upstream: bool,
+    max_layer: i32,
+}
+
+fn place_external_stub_column(
+    ctx: &ExternalStubColumnCtx<'_>,
+    groups: BTreeMap<String, BTreeSet<String>>,
+    links: &BTreeMap<String, BTreeSet<CardKey>>,
+    nodes: &mut Vec<GraphNode>,
+    node_index: &mut BTreeMap<String, usize>,
+    stub_edges: &mut Vec<RawStubEdge>,
+) {
+    let x = if ctx.is_upstream {
+        -COL_STEP
+    } else {
+        ((ctx.max_layer + 1) as f64) * COL_STEP
+    };
+    let layer = if ctx.is_upstream {
+        -1
+    } else {
+        ctx.max_layer + 1
+    };
+    let mut items: Vec<(String, BTreeSet<String>, f64)> = groups
+        .into_iter()
+        .map(|(th, cids)| {
+            let avg_y = links
+                .get(&th)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let sum: f64 = s
+                        .iter()
+                        .filter_map(|pk| ctx.geom.pos_of.get(pk).map(|(_, y)| *y))
+                        .sum();
+                    sum / (s.len() as f64)
+                })
+                .unwrap_or(0.0);
+            (th, cids, avg_y)
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a.2.partial_cmp(&b.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut prev_bottom = f64::NEG_INFINITY;
+    for (other_th, cids, desired_y) in items {
+        let y = if desired_y < prev_bottom + 24.0 {
+            prev_bottom + 24.0
+        } else {
+            desired_y
+        };
+        prev_bottom = y + CARD_H;
+
+        let count = cids.len();
+        let mut sev = EdgeSeverity::Clean;
+        let mut blocked_ct = 0usize;
+        for cid in &cids {
+            if let Some(st) = ctx.ws_eval.card(&other_th, cid) {
+                sev = worst_severity(sev, card_severity(st));
+                if st.is_blocked() {
+                    blocked_ct += 1;
+                }
+            }
+        }
+        let (status_tone, tone, quiet_code, header_code) = match sev {
+            EdgeSeverity::Blocker => ("err", BadgeTone::Error, "DEPS", "BLOCK"),
+            EdgeSeverity::Warn => ("warn", BadgeTone::Warning, "DEPS", "OPEN"),
+            EdgeSeverity::Clean => ("ok", BadgeTone::Success, "", "OK"),
+            EdgeSeverity::Muted => ("mute", BadgeTone::Muted, "", "EXT"),
+        };
+        let settled = ctx
+            .ws
+            .threads
+            .get(&other_th)
+            .is_some_and(|td| td.config.status == ThreadStatus::Settled);
+        let nid = if ctx.is_upstream {
+            format!("ext-stub:up:{other_th}")
+        } else {
+            format!("ext-stub:down:{other_th}")
+        };
+        let dir_word = if ctx.is_upstream {
+            "upstream"
+        } else {
+            "downstream"
+        };
+        let card_word = if count == 1 { "card" } else { "cards" };
+        let foot_right = if blocked_ct > 0 {
+            format!("{blocked_ct} blocked")
+        } else {
+            "open thread".to_string()
+        };
+        let foot_right_tone = if blocked_ct > 0 { "t-err" } else { "t-sub" };
+        node_index.insert(nid.clone(), nodes.len());
+        nodes.push(GraphNode {
+            id: nid.clone(),
+            node_kind: "ext_stub".into(),
+            thread: other_th.clone(),
+            slug: if ctx.is_upstream {
+                format!("ext-up-{other_th}")
+            } else {
+                format!("ext-down-{other_th}")
+            },
+            title: format!("{count} {dir_word} {card_word} in {other_th}"),
+            card_kind: None,
+            state_label: format!("{count} {dir_word} {card_word}"),
+            tone,
+            short_hash: "ext".into(),
+            href: format!("/t/{other_th}/graph"),
+            is_external: true,
+            thread_settled: settled,
+            statement_locked: false,
+            statement_lock_broken: false,
+            check_modified_since_referee: false,
+            has_unchanged_ref_block: false,
+            is_suspect: false,
+            needs_proof_work: false,
+            is_todo: false,
+            is_clean: sev == EdgeSeverity::Clean,
+            is_signoff: false,
+            frontier_rank: None,
+            frontier_action: None,
+            raw_priority: CardPriority::Normal,
+            effective_priority: CardPriority::Normal,
+            signoff_rank: None,
+            direct_signoff_count: 0,
+            inherited_signoff_count: 0,
+            blockers: Vec::new(),
+            status_tone: status_tone.to_string(),
+            quiet_code: quiet_code.to_string(),
+            header_code: header_code.to_string(),
+            human_verified: false,
+            foot_left: format!("{count} {card_word} collapsed"),
+            foot_left_err: false,
+            foot_right,
+            foot_right_tone: foot_right_tone.to_string(),
+            source_id: None,
+            excerpt_slug: None,
+            source_citation: None,
+            source_pages: None,
+            source_blob: None,
+            cite_count: count,
+            layer,
+            x,
+            y,
+            w: CARD_W,
+            h: CARD_H,
+        });
+
+        if let Some(linked_keys) = links.get(&other_th) {
+            for pk in linked_keys {
+                let pid = card_node_id(&pk.thread, &pk.card);
+                if ctx.is_upstream {
+                    stub_edges.push(RawStubEdge {
+                        from_node_id: nid.clone(),
+                        to_node_id: pid,
+                        severity: sev,
+                    });
+                } else {
+                    let p_sev = ctx
+                        .ws_eval
+                        .card(&pk.thread, &pk.card)
+                        .map_or(EdgeSeverity::Muted, card_severity);
+                    stub_edges.push(RawStubEdge {
+                        from_node_id: pid,
+                        to_node_id: nid.clone(),
+                        severity: p_sev,
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct ExternalThreadStubsCtx<'a> {
+    ws: &'a Workspace,
+    ws_eval: &'a WorkspaceEvaluation,
+    focus_thread: &'a str,
+    primary_cards: &'a BTreeSet<CardKey>,
+    collapsed_externals: &'a BTreeSet<CardKey>,
+    geom: &'a CardGeometry,
+}
+
+/// Collapse large 1-hop cross-thread neighborhoods on `/t/<slug>/graph` into grouped per-thread
+/// summary stub pills (one upstream stub on the left and/or one downstream stub on the right per
+/// neighbor thread) with deduplicated cross-thread wires.
+fn append_external_thread_stubs(
+    ctx: &ExternalThreadStubsCtx<'_>,
+    nodes: &mut Vec<GraphNode>,
+    node_index: &mut BTreeMap<String, usize>,
+) -> Vec<RawStubEdge> {
+    let ws = ctx.ws;
+    let ws_eval = ctx.ws_eval;
+    let focus_thread = ctx.focus_thread;
+    let primary_cards = ctx.primary_cards;
+    let collapsed_externals = ctx.collapsed_externals;
+    let geom = ctx.geom;
+    if collapsed_externals.is_empty() {
+        return Vec::new();
+    }
+    let mut up_cards: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut up_targets: BTreeMap<String, BTreeSet<CardKey>> = BTreeMap::new();
+    for p in primary_cards {
+        if let Some(doc) = ws.card(&p.thread, &p.card) {
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(&p.thread, raw_dep);
+                let dk = CardKey::new(dt, dc);
+                if dt != focus_thread && collapsed_externals.contains(&dk) {
+                    up_cards
+                        .entry(dt.to_string())
+                        .or_default()
+                        .insert(dc.to_string());
+                    up_targets
+                        .entry(dt.to_string())
+                        .or_default()
+                        .insert(p.clone());
+                }
+            }
+        }
+    }
+
+    let mut down_cards: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut down_sources: BTreeMap<String, BTreeSet<CardKey>> = BTreeMap::new();
+    for ek in collapsed_externals {
+        if let Some(odoc) = ws.card(&ek.thread, &ek.card) {
+            for raw_dep in &odoc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(&ek.thread, raw_dep);
+                let pk = CardKey::new(dt, dc);
+                if dt == focus_thread && primary_cards.contains(&pk) {
+                    down_cards
+                        .entry(ek.thread.clone())
+                        .or_default()
+                        .insert(ek.card.clone());
+                    down_sources
+                        .entry(ek.thread.clone())
+                        .or_default()
+                        .insert(pk);
+                }
+            }
+        }
+    }
+
+    let max_layer = geom.layer_of.values().copied().max().unwrap_or(0);
+    let mut stub_edges: Vec<RawStubEdge> = Vec::new();
+    place_external_stub_column(
+        &ExternalStubColumnCtx {
+            ws,
+            ws_eval,
+            geom,
+            is_upstream: true,
+            max_layer,
+        },
+        up_cards,
+        &up_targets,
+        nodes,
+        node_index,
+        &mut stub_edges,
+    );
+    place_external_stub_column(
+        &ExternalStubColumnCtx {
+            ws,
+            ws_eval,
+            geom,
+            is_upstream: false,
+            max_layer,
+        },
+        down_cards,
+        &down_sources,
+        nodes,
+        node_index,
+        &mut stub_edges,
+    );
+    stub_edges
+}
+
 /// Build SVG edges and cycle-safe dense-bitset dependent card counts.
 fn build_edges_and_dependents(
     ws_eval: &WorkspaceEvaluation,
@@ -1704,10 +2044,12 @@ fn build_edges_and_dependents(
     node_index: &BTreeMap<String, usize>,
     raw_card_edges: &[(CardKey, CardKey)],
     back_edges: &BTreeSet<(CardKey, CardKey)>,
+    stub_edges: Vec<RawStubEdge>,
     source_edges: Vec<RawSourceEdge>,
 ) -> EdgesAndDependentsOutput {
     let n = nodes.len();
-    let mut edges: Vec<GraphEdge> = Vec::with_capacity(raw_card_edges.len() + source_edges.len());
+    let mut edges: Vec<GraphEdge> =
+        Vec::with_capacity(raw_card_edges.len() + stub_edges.len() + source_edges.len());
     let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg: Vec<usize> = vec![0; n];
 
@@ -1717,10 +2059,13 @@ fn build_edges_and_dependents(
         let (Some(&ui), Some(&vi)) = (node_index.get(&uid), node_index.get(&vid)) else {
             continue;
         };
-        let is_cycle = back_edges.contains(&(u.clone(), v.clone()))
-            || ws_eval
-                .card(&u.thread, &u.card)
-                .is_some_and(|st| st.state == EpistemicState::Cycle);
+        let u_is_cycle = ws_eval
+            .card(&u.thread, &u.card)
+            .is_some_and(|st| st.state == EpistemicState::Cycle);
+        let v_is_cycle = ws_eval
+            .card(&v.thread, &v.card)
+            .is_some_and(|st| st.state == EpistemicState::Cycle);
+        let is_cycle = back_edges.contains(&(u.clone(), v.clone())) || (u_is_cycle && v_is_cycle);
         let sev = if is_cycle {
             EdgeSeverity::Blocker
         } else {
@@ -1735,6 +2080,28 @@ fn build_edges_and_dependents(
             severity: sev,
             is_cross_thread: u.thread != v.thread,
             is_cycle,
+            is_source: false,
+            is_suspect_source: false,
+            path_d,
+        });
+        fwd[ui].push(vi);
+        indeg[vi] += 1;
+    }
+
+    for se in stub_edges {
+        let (Some(&ui), Some(&vi)) = (
+            node_index.get(&se.from_node_id),
+            node_index.get(&se.to_node_id),
+        ) else {
+            continue;
+        };
+        let path_d = bezier_path(&nodes[ui], &nodes[vi], false);
+        edges.push(GraphEdge {
+            from: se.from_node_id,
+            to: se.to_node_id,
+            severity: se.severity,
+            is_cross_thread: true,
+            is_cycle: false,
             is_source: false,
             is_suspect_source: false,
             path_d,
@@ -1790,7 +2157,12 @@ pub fn build_dag_layout_with_opts(
     ws_opts: &WorkspaceViewOpts,
 ) -> DagLayout {
     let tg = crate::workspace_ops::compute_thread_graph(ws);
-    let (primary_cards, external_cards, all_cards) = collect_scope_cards(ws, scope, &tg, ws_opts);
+    let ScopeCardsSelection {
+        primary_cards,
+        external_cards,
+        collapsed_externals,
+        all_cards,
+    } = collect_scope_cards(ws, scope, &tg, ws_opts);
 
     let thread_filter = match scope {
         GraphScope::Thread(slug) => Some(slug),
@@ -1827,11 +2199,35 @@ pub fn build_dag_layout_with_opts(
     );
     let (mut nodes, mut node_index, blocker_count) =
         build_card_nodes(ws, ws_eval, &all_cards, &external_cards, &geom, &ranks);
+    let stub_edges = match scope {
+        GraphScope::Thread(slug) => append_external_thread_stubs(
+            &ExternalThreadStubsCtx {
+                ws,
+                ws_eval,
+                focus_thread: slug,
+                primary_cards: &primary_cards,
+                collapsed_externals: &collapsed_externals,
+                geom: &geom,
+            },
+            &mut nodes,
+            &mut node_index,
+        ),
+        GraphScope::Workspace => Vec::new(),
+    };
+    let min_card_x = nodes.iter().map(|n| n.x).fold(0.0_f64, |acc, x| acc.min(x));
+    let src_x = (min_card_x - SRC_W - 80.0).min(SRC_X);
     let SourceNodesOutput {
         source_count,
         suspect_source_count,
         source_edges,
-    } = append_source_nodes(ws, &all_cards, &geom.pos_of, &mut nodes, &mut node_index);
+    } = append_source_nodes(
+        ws,
+        &all_cards,
+        &geom.pos_of,
+        src_x,
+        &mut nodes,
+        &mut node_index,
+    );
     let EdgesAndDependentsOutput {
         edges,
         card_edge_count,
@@ -1842,6 +2238,7 @@ pub fn build_dag_layout_with_opts(
         &node_index,
         &geom.raw_card_edges,
         &geom.back_edges,
+        stub_edges,
         source_edges,
     );
 
@@ -1851,7 +2248,7 @@ pub fn build_dag_layout_with_opts(
     let mut max_y = f64::NEG_INFINITY;
     for n in nodes
         .iter()
-        .filter(|n| n.node_kind == "card" || n.is_suspect)
+        .filter(|n| n.node_kind == "card" || n.node_kind == "ext_stub" || n.is_suspect)
     {
         min_x = min_x.min(n.x);
         min_y = min_y.min(n.y);
@@ -2946,5 +3343,164 @@ mod tests {
             })
             .count();
         assert_eq!(t1_shared_edges, 1);
+    }
+
+    #[test]
+    fn scc_cycle_breaking_preserves_acyclic_downstream_layer_and_edge_styling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        // Cycle {b, c} feeds acyclic downstream consumer `a` (alphabetically before `b`, `c`).
+        crate::workspace::create_card(root, "t1", "a", "Downstream A", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "b", "Cycle B", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "c", "Cycle C", CardKind::Claim).unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "b",
+            crate::workspace::CardLinkField::Deps,
+            "c",
+            true,
+        )
+        .unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "c",
+            crate::workspace::CardLinkField::Deps,
+            "b",
+            true,
+        )
+        .unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "a",
+            crate::workspace::CardLinkField::Deps,
+            "b",
+            true,
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = crate::merkle::evaluate_workspace(&ws);
+        let layout = build_dag_layout(&ws, &eval, GraphScope::Thread("t1"));
+        let layer = |slug: &str| layout.nodes.iter().find(|n| n.slug == slug).unwrap().layer;
+        assert!(
+            layer("a") > layer("b"),
+            "acyclic downstream `a` must sit after cycle node `b` (layers: a={}, b={}, c={})",
+            layer("a"),
+            layer("b"),
+            layer("c")
+        );
+        let b_to_a = layout
+            .edges
+            .iter()
+            .find(|e| e.from == card_node_id("t1", "b") && e.to == card_node_id("t1", "a"))
+            .expect("edge b -> a must exist");
+        assert!(
+            !b_to_a.is_cycle,
+            "edge leaving cycle `{}` -> acyclic `{}` must not be marked is_cycle",
+            b_to_a.from, b_to_a.to
+        );
+    }
+
+    #[test]
+    fn large_workspace_auto_collapses_lanes_and_single_thread_collapses_external_stubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "scale-board", "hub", VerificationMode::Informal)
+            .unwrap();
+        crate::workspace::create_thread(root, "ext1", "Ext 1", "", VerificationMode::Informal)
+            .unwrap();
+        crate::workspace::create_thread(root, "ext2", "Ext 2", "", VerificationMode::Informal)
+            .unwrap();
+
+        // 16 external cards in ext1/ext2 (> EXTERNAL_NEIGHBOR_COLLAPSE_THRESHOLD = 12) feeding `hub/h0`.
+        let mut hub_deps = Vec::new();
+        for i in 0..10usize {
+            let slug = format!("e1_{i:02}");
+            std::fs::write(
+                root.join(format!("threads/ext1/cards/{slug}.md")),
+                format!("+++\ntitle = \"E1 {i}\"\n+++\n\n## Statement\nS.\n"),
+            )
+            .unwrap();
+            hub_deps.push(format!("\"ext1/{slug}\""));
+        }
+        for i in 0..6usize {
+            let slug = format!("e2_{i:02}");
+            std::fs::write(
+                root.join(format!("threads/ext2/cards/{slug}.md")),
+                format!("+++\ntitle = \"E2 {i}\"\n+++\n\n## Statement\nS.\n"),
+            )
+            .unwrap();
+            hub_deps.push(format!("\"ext2/{slug}\""));
+        }
+        std::fs::write(
+            root.join("threads/hub/cards/h0.md"),
+            format!(
+                "+++\ntitle = \"Hub\"\ndeps = [{}]\n+++\n\n## Statement\nH.\n",
+                hub_deps.join(", ")
+            ),
+        )
+        .unwrap();
+        // Add 245 more cards in `ext2` so total active workspace cards = 262 > 250.
+        for i in 6..251usize {
+            std::fs::write(
+                root.join(format!("threads/ext2/cards/e2_{i:03}.md")),
+                format!("+++\ntitle = \"E2 {i}\"\n+++\n\n## Statement\nS.\n"),
+            )
+            .unwrap();
+        }
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = crate::merkle::evaluate_workspace(&ws);
+
+        // 1. `/graph` defaults to thread-summary mode above 250 active cards (0 card nodes, 3 collapsed lanes).
+        let ws_layout = build_dag_layout(&ws, &eval, GraphScope::Workspace);
+        assert_eq!(ws_layout.lanes.len(), 3);
+        assert!(
+            ws_layout
+                .lanes
+                .iter()
+                .all(|l| l.collapsed && l.default_collapsed)
+        );
+        assert_eq!(ws_layout.card_count, 0);
+
+        // Clicking one thread (`?expand=hub`) expands only that lane; `?expand=all` expands all.
+        let mut one_opts = WorkspaceViewOpts::default();
+        one_opts.expand_threads.insert("hub".into());
+        let one_layout = build_dag_layout_with_opts(&ws, &eval, GraphScope::Workspace, &one_opts);
+        assert_eq!(one_layout.card_count, 1);
+
+        let all_opts = WorkspaceViewOpts {
+            expand_all: true,
+            ..Default::default()
+        };
+        let all_layout = build_dag_layout_with_opts(&ws, &eval, GraphScope::Workspace, &all_opts);
+        assert_eq!(all_layout.card_count, 262);
+
+        // 2. `/t/hub/graph` collapses 16 external neighbors into 2 per-thread `ext_stub` pills.
+        let hub_layout = build_dag_layout(&ws, &eval, GraphScope::Thread("hub"));
+        let stubs: Vec<&GraphNode> = hub_layout
+            .nodes
+            .iter()
+            .filter(|n| n.node_kind == "ext_stub")
+            .collect();
+        assert_eq!(
+            stubs.len(),
+            2,
+            "expected 2 grouped thread stubs: {stubs:#?}"
+        );
+        assert_eq!(hub_layout.card_count, 1);
+        assert_eq!(hub_layout.edge_count, 2);
+
+        // Explicit `expand_external` expands all 16 individual external portals.
+        let ext_opts = WorkspaceViewOpts {
+            expand_external: true,
+            ..Default::default()
+        };
+        let hub_exp = build_dag_layout_with_opts(&ws, &eval, GraphScope::Thread("hub"), &ext_opts);
+        assert_eq!(hub_exp.nodes.iter().filter(|n| n.is_external).count(), 16);
     }
 }

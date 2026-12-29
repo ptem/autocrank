@@ -454,14 +454,6 @@ pub(crate) fn run_check_command(
     Ok(())
 }
 
-fn format_flags_compact(taints: &[String], max_shown: usize) -> String {
-    if taints.len() <= max_shown {
-        return taints.join("; ");
-    }
-    let head = taints[..max_shown].join("; ");
-    format!("{head} (+{} more)", taints.len() - max_shown)
-}
-
 pub(crate) fn run_status_command(
     cli_root: Option<PathBuf>,
     thread: Option<String>,
@@ -532,7 +524,10 @@ pub(crate) fn run_status_command(
                 extras.push("CHECK MODIFIED".to_string());
             }
             if !st.taints.is_empty() {
-                extras.push(format!("FLAGS: {}", format_flags_compact(&st.taints, 6)));
+                extras.push(format!(
+                    "FLAGS: {}",
+                    crate::merkle::format_flags_compact(&st.taints, 6)
+                ));
             }
             let tail = if extras.is_empty() {
                 "clean".to_string()

@@ -191,8 +191,8 @@ pub fn compute_open_upstream_previews(
             }
             continue;
         }
-        let mut preview = Vec::with_capacity(total);
-        if preview_limit > 0 {
+        let preview = if preview_limit > 0 {
+            let mut list = Vec::with_capacity(total);
             for w in 0..words {
                 let mask = if w == i / 64 {
                     !(1u64 << (i % 64))
@@ -203,13 +203,16 @@ pub fn compute_open_upstream_previews(
                 while word != 0 {
                     let tz = word.trailing_zeros() as usize;
                     let idx = w * 64 + tz;
-                    preview.push(keys[idx].display_for(&k.thread));
+                    list.push(keys[idx].display_for(&k.thread));
                     word &= word - 1;
                 }
             }
-            preview.sort();
-            preview.truncate(preview_limit);
-        }
+            list.sort();
+            list.truncate(preview_limit);
+            list
+        } else {
+            Vec::new()
+        };
         out.insert(k.clone(), (preview, total));
     }
     out

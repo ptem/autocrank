@@ -89,6 +89,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
     active_details: Option<&BTreeMap<String, crate::web::types::ActiveJobInfo>>,
     show_full_slugs: bool,
     collect_open_lists: bool,
+    cached_open_upstream: Option<&BTreeMap<CardKey, (Vec<String>, usize)>>,
 ) -> BoardNodesRender<'a> {
     let (shift_x, shift_y) = shift;
     let mut nodes_html = String::new();
@@ -96,10 +97,16 @@ pub(super) fn render_board_nodes_and_meta<'a>(
     let mut frontier_claims: Vec<(&crate::graph::GraphNode, bool)> = Vec::new();
     let mut non_frontier_claims: Vec<(&crate::graph::GraphNode, Vec<String>, usize, bool)> =
         Vec::new();
-    let open_up_previews = if !mode.is_read_only() {
-        compute_open_upstream_previews(ws, ws_eval, if collect_open_lists { 3 } else { 0 })
+    let owned_open_up;
+    let open_up_previews: &BTreeMap<CardKey, (Vec<String>, usize)> = if mode.is_read_only() {
+        owned_open_up = BTreeMap::new();
+        &owned_open_up
+    } else if let Some(cached) = cached_open_upstream {
+        cached
     } else {
-        BTreeMap::new()
+        owned_open_up =
+            compute_open_upstream_previews(ws, ws_eval, if collect_open_lists { 3 } else { 0 });
+        &owned_open_up
     };
 
     for n in &layout.nodes {
@@ -143,6 +150,8 @@ pub(super) fn render_board_nodes_and_meta<'a>(
                 n.href,
                 crate::web::types::percent_encode_query(&active_thread.slug)
             )
+        } else if n.node_kind == "ext_stub" && mode.is_static_export() {
+            format!("../../../t/{}/graph/index.html", n.thread)
         } else {
             n.href.clone()
         };
@@ -363,7 +372,11 @@ fn render_card_node_html(
         ncls.push_str(" is-ref-running");
     }
     let card_key_esc = escape_html(card_key);
-    let kind_lbl = n.card_kind.map(card_kind_code).unwrap_or("CLAIM");
+    let kind_lbl = if n.node_kind == "ext_stub" {
+        "THREAD"
+    } else {
+        n.card_kind.map(card_kind_code).unwrap_or("CLAIM")
+    };
     let thread_prefix = if n.is_external {
         format!(
             r#"<span class="mono slot-sub truncate" style="flex:0 1 auto;min-width:0">{}/</span>"#,
@@ -426,7 +439,7 @@ fn render_card_node_html(
             n.foot_right_tone.as_str(),
         )
     };
-    let open_modal_attr = if mode.is_static_export() {
+    let open_modal_attr = if mode.is_static_export() || n.node_kind != "card" {
         String::new()
     } else {
         format!(r#" data-card-modal="{card_key_esc}""#)

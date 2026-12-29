@@ -131,24 +131,22 @@ pub fn render_board_scope_hud(
             ));
         }
 
+        let auto_summary = ws_opts.is_some_and(|o| o.auto_summary_active(ws, &tg));
         let all_collapsed = ws_opts.is_some_and(|o| {
             let vis = o.visible_threads(ws, &tg);
             !vis.is_empty()
                 && vis.iter().all(|s| {
-                    ws.threads
-                        .get(s)
-                        .is_some_and(|td| o.is_thread_collapsed(s, td.config.status))
+                    ws.threads.get(s).is_some_and(|td| {
+                        o.is_thread_collapsed_in(s, td.config.status, auto_summary)
+                    })
                 })
         });
-        let coll_lbl = if all_collapsed {
-            "Expand active"
+        let (coll_lbl, coll_action) = if all_collapsed && auto_summary {
+            ("Expand all", "expand-all")
+        } else if all_collapsed {
+            ("Expand active", "expand-active")
         } else {
-            "Collapse all"
-        };
-        let coll_action = if all_collapsed {
-            "expand-active"
-        } else {
-            "collapse-all"
+            ("Collapse all", "collapse-all")
         };
         extra = format!(
             r#"<select id="cb-thread-filter" class="cb-scope-select" aria-label="Filter threads">{filter_opts}</select><button type="button" id="cb-collapse-all-btn" class="cb-scope-btn" data-collapse-action="{coll_action}">{coll_lbl}</button>"#
@@ -215,6 +213,8 @@ pub fn render_workspace_lane_html(
             " &middot; interface ({}/{})",
             lane.card_count, lane.total_cards
         )
+    } else if lane.collapsed && lane.default_collapsed && lane.status == ThreadStatus::Active {
+        format!(" &middot; summary ({} cards)", lane.total_cards)
     } else {
         String::new()
     };
@@ -222,8 +222,9 @@ pub fn render_workspace_lane_html(
         String::new()
     } else {
         format!(
-            r#"<button type="button" class="cb-lane-chev" data-lane-toggle="{ls}" data-lane-collapsed="{c}" data-lane-status="{st}" title="Collapse or expand thread" aria-expanded="{exp}">{chev}</button>"#,
+            r#"<button type="button" class="cb-lane-chev" data-lane-toggle="{ls}" data-lane-collapsed="{c}" data-lane-default-collapsed="{dc}" data-lane-status="{st}" title="Collapse or expand thread" aria-expanded="{exp}">{chev}</button>"#,
             c = if lane.collapsed { "1" } else { "0" },
+            dc = if lane.default_collapsed { "1" } else { "0" },
             st = lane.status.label(),
             exp = if lane.collapsed { "false" } else { "true" },
         )

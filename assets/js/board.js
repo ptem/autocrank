@@ -1164,14 +1164,22 @@
 
     if (signoffModal) {
       if (modalClose) modalClose.addEventListener("click", closeSignoffModal);
-      signoffModal.addEventListener("click", function (ev) {
-        if (ev.target === signoffModal) closeSignoffModal();
-      });
-      signoffModal.addEventListener("close", function () {
-        signoffSeq++;
-        if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
-        ctx.flushPendingBoardReload();
-      });
+      if (window.Autocrank.dom && window.Autocrank.dom.bindDialog) {
+        window.Autocrank.dom.bindDialog(signoffModal, {
+          onBackdropClose: closeSignoffModal,
+          onClose: function () {
+            signoffSeq++;
+            if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
+            ctx.flushPendingBoardReload();
+          }
+        });
+      } else {
+        signoffModal.addEventListener("close", function () {
+          signoffSeq++;
+          if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
+          ctx.flushPendingBoardReload();
+        });
+      }
       if (modalBody) {
         modalBody.addEventListener("click", function (ev) {
           var vBtn = ev.target && ev.target.closest ? ev.target.closest("[data-cb-verify-url]") : null;
@@ -1749,6 +1757,11 @@
       var geomById = Object.create(null);
       var dynEdges = [];
       var edgeSeen = Object.create(null);
+      var sourceEdgesByFrom = Object.create(null);
+      (DATA.sourceEdges || []).forEach(function (se) {
+        if (!sourceEdgesByFrom[se.from]) sourceEdgesByFrom[se.from] = [];
+        sourceEdgesByFrom[se.from].push(se);
+      });
 
       sourceGroups.forEach(function (g) {
         var sum = summarizeSourceGroup(g);
@@ -1845,13 +1858,17 @@
           ctx.bindNodeInteractions(stackEl);
 
           // Deduplicated stack edges
-          (DATA.sourceEdges || []).forEach(function (se) {
-            if (g.items.indexOf(se.from) === -1) return;
-            var key = stackId + "->" + se.to;
-            if (edgeSeen[key]) return;
-            edgeSeen[key] = true;
-            var sev = sum.tone === "err" ? "edge-blocker" : (sum.tone === "warn" ? "edge-warn" : (sum.tone === "ok" ? "edge-clean" : "edge-muted"));
-            dynEdges.push({ from: stackId, to: se.to, severity: sev, isSuspect: sum.susp > 0, groupSid: null });
+          g.items.forEach(function (cid) {
+            var list = sourceEdgesByFrom[cid];
+            if (!list) return;
+            for (var ei = 0; ei < list.length; ei++) {
+              var se = list[ei];
+              var key = stackId + "->" + se.to;
+              if (edgeSeen[key]) continue;
+              edgeSeen[key] = true;
+              var sev = sum.tone === "err" ? "edge-blocker" : (sum.tone === "warn" ? "edge-warn" : (sum.tone === "ok" ? "edge-clean" : "edge-muted"));
+              dynEdges.push({ from: stackId, to: se.to, severity: sev, isSuspect: sum.susp > 0, groupSid: null });
+            }
           });
 
           curY += rect.h + 18;
@@ -1943,15 +1960,19 @@
 
           if (ctx.getPinnedId() === "stack:" + g.sid) ctx.setPinnedId(g.items[0] || null);
 
-          (DATA.sourceEdges || []).forEach(function (se) {
-            if (g.items.indexOf(se.from) === -1) return;
-            dynEdges.push({
-              from: se.from,
-              to: se.to,
-              severity: se.severity,
-              isSuspect: se.isSuspect,
-              groupSid: g.sid
-            });
+          g.items.forEach(function (cid) {
+            var list = sourceEdgesByFrom[cid];
+            if (!list) return;
+            for (var ei = 0; ei < list.length; ei++) {
+              var se = list[ei];
+              dynEdges.push({
+                from: se.from,
+                to: se.to,
+                severity: se.severity,
+                isSuspect: se.isSuspect,
+                groupSid: g.sid
+              });
+            }
           });
           curY = frameTop + frameH + 14;
         } else {
@@ -1974,9 +1995,11 @@
             DATA.nodes[cid].w = rect.w;
             DATA.nodes[cid].h = rect.h;
           }
-          (DATA.sourceEdges || []).forEach(function (se) {
-            if (se.from === cid) dynEdges.push({ from: se.from, to: se.to, severity: se.severity, isSuspect: se.isSuspect, groupSid: null });
-          });
+          var singleEdges = sourceEdgesByFrom[cid] || [];
+          for (var si = 0; si < singleEdges.length; si++) {
+            var se = singleEdges[si];
+            dynEdges.push({ from: se.from, to: se.to, severity: se.severity, isSuspect: se.isSuspect, groupSid: null });
+          }
           curY += rect.h + 14;
         }
       });
@@ -2725,6 +2748,12 @@
         newCardErr.textContent = (res.data && res.data.error) || res.error || "Could not create card.";
         newCardErr.hidden = false;
       }
+    }).catch(function () {
+      newCardSubmit.disabled = false;
+      if (newCardErr) {
+        newCardErr.textContent = "Network error creating card (server unreachable).";
+        newCardErr.hidden = false;
+      }
     });
   }
   if (newCardSubmit) newCardSubmit.addEventListener("click", submitBoardNewCard);
@@ -2768,7 +2797,7 @@
 
   document.addEventListener("keydown", function (ev) {
     if ((overlays && overlays.isAnyModalOpen()) || (swarmApi && swarmApi.isModalOpen()) || document.querySelector("dialog[open]")) return;
-    if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
+    if (window.Autocrank.dom && window.Autocrank.dom.isTypingInput(ev.target)) return;
     if (ev.key === "Shift" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       if (!showSources) vp.setAttribute("data-peek-sources", "1");
       return;

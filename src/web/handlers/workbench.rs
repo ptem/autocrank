@@ -91,6 +91,12 @@ pub struct WorkspaceGraphQuery {
     pub collapse: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct ThreadGraphQuery {
+    #[serde(default)]
+    pub expand_external: Option<String>,
+}
+
 async fn render_graph_for_scope(
     state: &AppState,
     thread: Option<&str>,
@@ -124,11 +130,21 @@ async fn render_graph_for_scope(
                 .into_iter()
                 .filter(|t| ws.threads.contains_key(t))
                 .collect(),
+            expand_all: ws_opts.expand_all,
+            expand_external: ws_opts.expand_external,
         }
     } else {
         ws_opts
     };
     let layout = cw.dag_layout(thread, &ws_opts).await;
+    let (cached_open_up, cached_deps) = if state.mode.is_read_only() {
+        (None, None)
+    } else {
+        (
+            Some(cw.open_upstream_previews().await),
+            Some(cw.card_direct_deps().await),
+        )
+    };
     let (drivers, active_refs, active_details, swarm_snap) = if state.mode.is_read_only() {
         (None, None, None, None)
     } else {
@@ -163,6 +179,8 @@ async fn render_graph_for_scope(
             ws,
             active_thread: td,
             ws_eval: &ws_eval,
+            cached_open_upstream: cached_open_up.as_deref(),
+            cached_card_deps: cached_deps.as_deref(),
         },
         &layout,
         scope,
@@ -176,17 +194,23 @@ async fn render_graph_for_scope(
 pub async fn thread_graph_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
+    Query(q): Query<ThreadGraphQuery>,
 ) -> Result<Response, Response> {
-    render_graph_for_scope(&state, Some(&thread), Default::default()).await
+    let opts = crate::graph::WorkspaceViewOpts {
+        expand_external: matches!(q.expand_external.as_deref(), Some("1" | "true" | "all")),
+        ..Default::default()
+    };
+    render_graph_for_scope(&state, Some(&thread), opts).await
 }
 
 pub async fn workspace_graph_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkspaceGraphQuery>,
 ) -> Result<Response, Response> {
-    let parse_csv = |s: Option<String>| -> std::collections::BTreeSet<String> {
-        s.unwrap_or_default()
-            .split(',')
+    let expand_raw = q.expand.unwrap_or_default();
+    let expand_all = expand_raw.trim().eq_ignore_ascii_case("all");
+    let parse_csv = |s: &str| -> std::collections::BTreeSet<String> {
+        s.split(',')
             .map(str::trim)
             .filter(|v| !v.is_empty() && is_valid_slug(v))
             .map(str::to_string)
@@ -194,8 +218,14 @@ pub async fn workspace_graph_handler(
     };
     let opts = crate::graph::WorkspaceViewOpts {
         filter_spec: q.filter.filter(|s| !s.trim().is_empty()),
-        expand_threads: parse_csv(q.expand),
-        collapse_threads: parse_csv(q.collapse),
+        expand_threads: if expand_all {
+            Default::default()
+        } else {
+            parse_csv(&expand_raw)
+        },
+        collapse_threads: parse_csv(q.collapse.as_deref().unwrap_or("")),
+        expand_all,
+        expand_external: false,
     };
     render_graph_for_scope(&state, None, opts).await
 }

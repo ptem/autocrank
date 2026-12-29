@@ -8,13 +8,20 @@ use crate::workspace::Workspace;
 use crate::workspace_ops::ThreadGraph;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Optional view controls for the multi-thread `Active threads` board (`/graph`):
-/// subset filtering (`all`, `active`, or `upstream:<thread>`) and per-thread collapse/expand state.
+/// Active-card threshold above which `/graph` defaults to collapsed thread-summary lanes
+/// (click any thread lane to expand, or click "Expand all" / `?expand=all`).
+pub const WORKSPACE_AUTO_COLLAPSE_THRESHOLD: usize = 250;
+
+/// Optional view controls for the multi-thread `Active threads` board (`/graph`) and single-thread
+/// board (`/t/<slug>/graph`): subset filtering (`all`, `active`, or `upstream:<thread>`),
+/// per-thread collapse/expand state, explicit `expand_all`, and `expand_external` override.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct WorkspaceViewOpts {
     pub filter_spec: Option<String>,
     pub expand_threads: BTreeSet<String>,
     pub collapse_threads: BTreeSet<String>,
+    pub expand_all: bool,
+    pub expand_external: bool,
 }
 
 impl WorkspaceViewOpts {
@@ -71,10 +78,37 @@ impl WorkspaceViewOpts {
         non_parked
     }
 
-    pub fn is_thread_collapsed(&self, slug: &str, status: ThreadStatus) -> bool {
+    pub fn auto_summary_active(&self, ws: &Workspace, tg: &ThreadGraph) -> bool {
+        if self.expand_all {
+            return false;
+        }
+        let total_active: usize = self
+            .visible_threads(ws, tg)
+            .iter()
+            .filter_map(|slug| ws.threads.get(slug))
+            .filter(|td| td.config.status == ThreadStatus::Active)
+            .map(|td| {
+                td.claims
+                    .values()
+                    .filter(|d| d.is_active_work_card())
+                    .count()
+            })
+            .sum();
+        total_active > WORKSPACE_AUTO_COLLAPSE_THRESHOLD
+    }
+
+    pub fn is_thread_collapsed_in(
+        &self,
+        slug: &str,
+        status: ThreadStatus,
+        auto_summary: bool,
+    ) -> bool {
+        if self.expand_all {
+            return self.collapse_threads.contains(slug);
+        }
         if self.expand_threads.contains(slug) {
             false
-        } else if self.collapse_threads.contains(slug) {
+        } else if self.collapse_threads.contains(slug) || auto_summary {
             true
         } else {
             status != ThreadStatus::Active
@@ -88,11 +122,12 @@ pub(super) fn collect_workspace_scope_cards(
     ws_opts: &WorkspaceViewOpts,
     primary_cards: &mut BTreeSet<CardKey>,
 ) {
+    let auto_summary = ws_opts.auto_summary_active(ws, tg);
     for t_slug in ws_opts.visible_threads(ws, tg) {
         let Some(td) = ws.threads.get(&t_slug) else {
             continue;
         };
-        let collapsed = ws_opts.is_thread_collapsed(&t_slug, td.config.status);
+        let collapsed = ws_opts.is_thread_collapsed_in(&t_slug, td.config.status, auto_summary);
         if collapsed {
             if td.config.status == ThreadStatus::Settled
                 && let Some(iface) = tg.interfaces.get(&t_slug)
@@ -137,11 +172,14 @@ pub(super) fn layout_workspace_lanes(
 ) {
     let mut lane_y = 0.0f64;
     let visible_threads = ctx.ws_opts.visible_threads(ctx.ws, ctx.tg);
+    let auto_summary = ctx.ws_opts.auto_summary_active(ctx.ws, ctx.tg);
     let mut max_cols = (ctx.max_layer + 1).max(1) as usize;
     for t_slug in &visible_threads {
         if let Some(td) = ctx.ws.threads.get(t_slug)
             && td.config.status == ThreadStatus::Settled
-            && ctx.ws_opts.is_thread_collapsed(t_slug, td.config.status)
+            && ctx
+                .ws_opts
+                .is_thread_collapsed_in(t_slug, td.config.status, auto_summary)
         {
             let n = ctx.all_cards.iter().filter(|k| &k.thread == t_slug).count();
             max_cols = max_cols.max(n);
@@ -155,7 +193,14 @@ pub(super) fn layout_workspace_lanes(
         let Some(td) = ctx.ws.threads.get(&t_slug) else {
             continue;
         };
-        let collapsed = ctx.ws_opts.is_thread_collapsed(&t_slug, td.config.status);
+        let collapsed = ctx
+            .ws_opts
+            .is_thread_collapsed_in(&t_slug, td.config.status, auto_summary);
+        let default_collapsed = if ctx.ws_opts.expand_all {
+            false
+        } else {
+            auto_summary || td.config.status != ThreadStatus::Active
+        };
         let total_cards = td
             .claims
             .values()
@@ -248,6 +293,7 @@ pub(super) fn layout_workspace_lanes(
             mode: td.config.mode.to_string(),
             status: td.config.status,
             collapsed,
+            default_collapsed,
             total_cards,
             progress_label,
             unsettled_upstreams,

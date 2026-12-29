@@ -83,7 +83,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             let taint_col = if st.taints.is_empty() {
                 "clean".to_string()
             } else {
-                st.taints.join("; ")
+                crate::merkle::format_flags_compact(&st.taints, 6)
             };
             let safe_title = doc
                 .frontmatter

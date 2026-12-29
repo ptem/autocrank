@@ -2097,6 +2097,174 @@ fn validate_card_references(
     }
 }
 
+/// Format a card's taint list concisely, capping inline display at `max_shown` entries with a
+/// `(+N more)` overflow suffix so CLI status, digest, and audit outputs stay bounded on large DAGs.
+pub fn format_flags_compact(taints: &[String], max_shown: usize) -> String {
+    if taints.len() <= max_shown {
+        return taints.join("; ");
+    }
+    let head = taints[..max_shown].join("; ");
+    format!("{head} (+{} more)", taints.len() - max_shown)
+}
+
+#[derive(Default)]
+struct InheritedTaintCap {
+    pending_count: usize,
+    structural_status_count: usize,
+    caveat_status_count: usize,
+    suspect_status_count: usize,
+    human_signoff_count: usize,
+    further_pending_origin: Option<String>,
+    further_structural_status_origin: Option<String>,
+    further_caveat_status_origin: Option<String>,
+    further_suspect_status_origin: Option<String>,
+    further_human_signoff_origin: Option<String>,
+}
+
+impl InheritedTaintCap {
+    const MAX_PENDING: usize = 5;
+    const MAX_STATUS: usize = 6;
+    const MAX_SIGN_OFF: usize = 6;
+
+    const MSG_PENDING: &'static str = "upstream (further ancestors pending)";
+    const MSG_STRUCTURAL: &'static str = "upstream (further ancestors blocked)";
+    const MSG_CAVEAT: &'static str = "upstream (further spool caveats)";
+    const MSG_SUSPECT: &'static str = "upstream (further suspect sources)";
+    const MSG_UNVERIFIED: &'static str = "upstream (further unverified excerpts)";
+
+    /// Returns `true` if `ut` should be forwarded verbatim, or `false` if absorbed into a
+    /// same-category summary marker (preserving category semantics across inheritance capping).
+    fn accept(&mut self, ut: &TaintEntry, dep_is_pending: bool, dk: &CardKey) -> bool {
+        if ut.kind == TaintKind::UpstreamPending {
+            if dep_is_pending
+                || ut.message == Self::MSG_PENDING
+                || self.pending_count >= Self::MAX_PENDING
+            {
+                if self.further_pending_origin.is_none() {
+                    self.further_pending_origin = Some(dk.to_string());
+                }
+                return false;
+            }
+            self.pending_count += 1;
+            return true;
+        }
+        if ut.kind == TaintKind::UnverifiedExcerpt {
+            if ut.message == Self::MSG_UNVERIFIED || self.human_signoff_count >= Self::MAX_SIGN_OFF
+            {
+                if self.further_human_signoff_origin.is_none() {
+                    self.further_human_signoff_origin = Some(dk.to_string());
+                }
+                return false;
+            }
+            self.human_signoff_count += 1;
+            return true;
+        }
+        if ut.kind == TaintKind::UpstreamStatus {
+            return match ut.category {
+                TaintCategory::Structural => {
+                    if ut.message == Self::MSG_STRUCTURAL
+                        || self.structural_status_count >= Self::MAX_STATUS
+                    {
+                        if self.further_structural_status_origin.is_none() {
+                            self.further_structural_status_origin = Some(dk.to_string());
+                        }
+                        false
+                    } else {
+                        self.structural_status_count += 1;
+                        true
+                    }
+                }
+                TaintCategory::Caveat => {
+                    if ut.message == Self::MSG_CAVEAT
+                        || self.caveat_status_count >= Self::MAX_STATUS
+                    {
+                        if self.further_caveat_status_origin.is_none() {
+                            self.further_caveat_status_origin = Some(dk.to_string());
+                        }
+                        false
+                    } else {
+                        self.caveat_status_count += 1;
+                        true
+                    }
+                }
+                TaintCategory::SuspectSource => {
+                    if ut.message == Self::MSG_SUSPECT
+                        || self.suspect_status_count >= Self::MAX_STATUS
+                    {
+                        if self.further_suspect_status_origin.is_none() {
+                            self.further_suspect_status_origin = Some(dk.to_string());
+                        }
+                        false
+                    } else {
+                        self.suspect_status_count += 1;
+                        true
+                    }
+                }
+                TaintCategory::HumanSignoff => {
+                    if ut.message == Self::MSG_UNVERIFIED
+                        || self.human_signoff_count >= Self::MAX_SIGN_OFF
+                    {
+                        if self.further_human_signoff_origin.is_none() {
+                            self.further_human_signoff_origin = Some(dk.to_string());
+                        }
+                        false
+                    } else {
+                        self.human_signoff_count += 1;
+                        true
+                    }
+                }
+            };
+        }
+        true
+    }
+
+    fn flush(self, acc: &mut CardTaintAcc) {
+        for (origin, category, kind, message) in [
+            (
+                self.further_suspect_status_origin,
+                TaintCategory::SuspectSource,
+                TaintKind::UpstreamStatus,
+                Self::MSG_SUSPECT,
+            ),
+            (
+                self.further_structural_status_origin,
+                TaintCategory::Structural,
+                TaintKind::UpstreamStatus,
+                Self::MSG_STRUCTURAL,
+            ),
+            (
+                self.further_pending_origin,
+                TaintCategory::Structural,
+                TaintKind::UpstreamPending,
+                Self::MSG_PENDING,
+            ),
+            (
+                self.further_human_signoff_origin,
+                TaintCategory::HumanSignoff,
+                TaintKind::UnverifiedExcerpt,
+                Self::MSG_UNVERIFIED,
+            ),
+            (
+                self.further_caveat_status_origin,
+                TaintCategory::Caveat,
+                TaintKind::UpstreamStatus,
+                Self::MSG_CAVEAT,
+            ),
+        ] {
+            if let Some(orig) = origin {
+                acc.push_taint(TaintEntry {
+                    category,
+                    kind,
+                    message: message.to_string(),
+                    direct: false,
+                    origin: Some(orig),
+                    excerpt_ref: None,
+                });
+            }
+        }
+    }
+}
+
 /// Read already-derived upstream dependencies and propagate typed taints for `derive_card`.
 fn propagate_upstream_taints(
     ctx: &DeriveContext<'_>,
@@ -2106,6 +2274,8 @@ fn propagate_upstream_taints(
     acc: &mut CardTaintAcc,
 ) {
     let kind = claim.frontmatter.kind;
+    let mut cap = InheritedTaintCap::default();
+
     for raw_dep in &claim.frontmatter.deps {
         if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_dep) {
             validate_spool_ref_taints(ctx, mount, item_id, true, acc);
@@ -2201,24 +2371,9 @@ fn propagate_upstream_taints(
                 excerpt_ref: None,
             });
         }
-        const MAX_INHERITED_UPSTREAM_PENDING: usize = 5;
-        let mut inherited_pending_count = 0usize;
-        let mut has_further_pending = false;
         for ut in &up.taint_entries {
-            if ut.kind == TaintKind::UpstreamPending {
-                // Avoid quadratic O(N^2) transitive `UpstreamPending` expansion on deep chains of
-                // untested/unrefereed cards: if the direct dependency itself is already pending,
-                // summarize deeper pending ancestors into a single marker; through clean wrappers
-                // (Definition/Example/RefereedPass), forward up to MAX_INHERITED_UPSTREAM_PENDING
-                // nearest pending ancestors and summarize any overflow.
-                if dep_is_pending
-                    || ut.message == "upstream (further ancestors pending)"
-                    || inherited_pending_count >= MAX_INHERITED_UPSTREAM_PENDING
-                {
-                    has_further_pending = true;
-                    continue;
-                }
-                inherited_pending_count += 1;
+            if !cap.accept(ut, dep_is_pending, &dk) {
+                continue;
             }
             let msg_cow: std::borrow::Cow<'_, str> = if dep_t != key.thread
                 && matches!(
@@ -2255,17 +2410,8 @@ fn propagate_upstream_taints(
                 excerpt_ref: ut.excerpt_ref.clone(),
             });
         }
-        if has_further_pending {
-            acc.push_taint(TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::UpstreamPending,
-                message: "upstream (further ancestors pending)".to_string(),
-                direct: false,
-                origin: Some(dk.to_string()),
-                excerpt_ref: None,
-            });
-        }
     }
+    cap.flush(acc);
 }
 
 /// Phase 3 of `derive_card`: evaluate bound checks, referee receipt, human sign-off, and
@@ -7111,5 +7257,238 @@ future_card = "c-extra"
             .position(|t| t.kind == TaintKind::UpstreamStatus)
             .unwrap();
         assert!(dead_pos < first_pending && fail_pos < first_pending);
+    }
+
+    #[test]
+    fn deep_mixed_taint_chain_caps_unverified_excerpts_and_upstream_status_preserving_blocks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "scale-taints", "t1", VerificationMode::Informal)
+            .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/s1")).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.s1]\nkind = \"paper\"\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+
+        // Build a 25-card active chain where each card cites a distinct draft excerpt and
+        // c00..c23 are Falsified via referee FAIL, verifying O(1) inherited taint counts for both
+        // `UnverifiedExcerpt` and `UpstreamStatus` while preserving blocking semantics.
+        for i in 0..25usize {
+            let ex_slug = format!("ex-{i:02}");
+            fs::write(
+                root.join(format!("library/excerpts/s1/{ex_slug}.md")),
+                format!("+++\ntitle = \"Ex {i}\"\nstatus = \"draft\"\n+++\n\nVerbatim {i}.\n"),
+            )
+            .unwrap();
+            let dep_line = if i == 0 {
+                String::new()
+            } else {
+                format!("deps = [\"c{:02}\"]\n", i - 1)
+            };
+            fs::write(
+                root.join(format!("threads/t1/cards/c{i:02}.md")),
+                format!(
+                    "+++\ntitle = \"Card {i}\"\nkind = \"claim\"\n{dep_line}sources = [\"s1#{ex_slug}\"]\n+++\n\n## Statement\nS{i}.\n\n## Proof\nP{i}.\n"
+                ),
+            )
+            .unwrap();
+        }
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        for i in 0..24usize {
+            let slug = format!("c{i:02}");
+            let hash = eval0.card("t1", &slug).unwrap().merkle_hash.clone();
+            ws0.save_evidence(
+                "t1",
+                &slug,
+                &EvidenceFile {
+                    referee: Some(RefereeRecord {
+                        verdict: RefereeVerdict::Fail,
+                        claim_hash: hash,
+                        reviewer: "ref".into(),
+                        driver: None,
+                        model: None,
+                        model_family: None,
+                        effort: None,
+                        notes: "fail".into(),
+                        recorded_at: Utc::now(),
+                        check_file_hashes: BTreeMap::new(),
+                        unanchored_quote: false,
+                        proof_audit: None,
+                        check_audit: None,
+                        excerpt_coverage: None,
+                        eval_runs: Vec::new(),
+                        provenance: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let tail = eval.card("t1", "c24").unwrap();
+
+        let unv_ct = tail
+            .taint_entries
+            .iter()
+            .filter(|t| t.kind == TaintKind::UnverifiedExcerpt)
+            .count();
+        let status_ct = tail
+            .taint_entries
+            .iter()
+            .filter(|t| t.kind == TaintKind::UpstreamStatus)
+            .count();
+        assert!(
+            unv_ct <= 8,
+            "inherited UnverifiedExcerpt taints must be O(1) capped, got {unv_ct}: {:?}",
+            tail.taint_entries
+        );
+        assert!(
+            status_ct <= 8,
+            "inherited UpstreamStatus taints must be O(1) capped, got {status_ct}: {:?}",
+            tail.taint_entries
+        );
+        assert!(
+            tail.taints
+                .iter()
+                .any(|m| m == "upstream (further unverified excerpts)"),
+            "expected summary marker for overflow unverified excerpts: {:?}",
+            tail.taints
+        );
+        assert!(
+            tail.taints
+                .iter()
+                .any(|m| m == "upstream (further ancestors blocked)"),
+            "expected summary marker for overflow upstream status: {:?}",
+            tail.taints
+        );
+        assert!(tail.is_blocked(), "tail must remain blocked");
+        assert!(!tail.is_ready(), "tail must not be ready");
+        assert!(tail.inherited_human_signoff_count() > 0);
+    }
+
+    #[test]
+    fn upstream_status_cap_preserves_taint_categories_and_never_escalates_caveats() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        init_workspace(root, "cat-cap-ws", "t1", VerificationMode::Informal).unwrap();
+
+        let file_sha = "a".repeat(64);
+        let content_hash = "b".repeat(64);
+        fs::write(
+            root.join("spools.toml"),
+            format!(
+                "[spools.p1]\npack_name = \"p1\"\nkind = \"autocrank\"\ntrust = \"trusted\"\nfile_sha256 = \"{file_sha}\"\ncontent_hash = \"{content_hash}\"\n"
+            ),
+        )
+        .unwrap();
+
+        // Pin 8 spool items: 7 unverified (Caveat UpstreamStatus) + 1 with a SuspectSource taint.
+        let mut pins = BTreeMap::new();
+        for i in 0..7 {
+            pins.insert(
+                format!("cav{i}"),
+                crate::model::SpoolPinEntry {
+                    kind: "claim".into(),
+                    interface_hash: format!("{i:064x}"),
+                    state: "unverified".into(),
+                    taints: Vec::new(),
+                    locator: String::new(),
+                    title: format!("Caveat item {i}"),
+                    waived_gap: false,
+                },
+            );
+        }
+        pins.insert(
+            "susp0".into(),
+            crate::model::SpoolPinEntry {
+                kind: "claim".into(),
+                interface_hash: "9".repeat(64),
+                state: "verified".into(),
+                taints: vec![crate::model::SpoolTaintEntry {
+                    category: "suspect_source".into(),
+                    message: "upstream suspect paper".into(),
+                }],
+                locator: String::new(),
+                title: "Suspect item".into(),
+                waived_gap: false,
+            },
+        );
+        let pf = crate::model::SpoolPinsFile {
+            pack_name: "p1".into(),
+            spool_file_sha256: file_sha,
+            pins,
+            suspect: BTreeMap::new(),
+        };
+        let pin_dir = root.join(".evidence/_spools");
+        fs::create_dir_all(&pin_dir).unwrap();
+        fs::write(
+            pin_dir.join("p1.json"),
+            serde_json::to_string_pretty(&pf).unwrap(),
+        )
+        .unwrap();
+
+        // Card A (clean Definition) depends on 7 caveat-only spool items -> non-blocking Caveat.
+        let cav_deps: Vec<String> = (0..7).map(|i| format!("\"@p1/cav{i}\"")).collect();
+        fs::write(
+            root.join("threads/t1/cards/cav-def.md"),
+            format!(
+                "+++\ntitle = \"Caveat def\"\nkind = \"definition\"\ndeps = [{}]\n+++\n\n## Definition\nX.\n",
+                cav_deps.join(", ")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/cav-child.md"),
+            "+++\ntitle = \"Caveat child\"\nkind = \"definition\"\ndeps = [\"cav-def\"]\n+++\n\n## Definition\nY.\n",
+        )
+        .unwrap();
+
+        // Card B depends on 7 caveat items AND 1 SuspectSource item; child must keep SuspectSource.
+        let mut mixed_deps = cav_deps;
+        mixed_deps.push("\"@p1/susp0\"".into());
+        fs::write(
+            root.join("threads/t1/cards/susp-def.md"),
+            format!(
+                "+++\ntitle = \"Mixed def\"\nkind = \"definition\"\ndeps = [{}]\n+++\n\n## Definition\nM.\n",
+                mixed_deps.join(", ")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/susp-child.md"),
+            "+++\ntitle = \"Mixed child\"\nkind = \"definition\"\ndeps = [\"susp-def\"]\n+++\n\n## Definition\nN.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        let cav_child = eval.card("t1", "cav-child").unwrap();
+        assert!(
+            !cav_child.has_structural_taint(),
+            "7 Caveat spool taints must NEVER escalate to Structural blocker: {:?}",
+            cav_child.taint_entries
+        );
+        assert!(!cav_child.is_blocked(), "cav-child must not be blocked");
+        assert!(cav_child.is_ready(), "cav-child must remain ready");
+        assert!(
+            cav_child
+                .taints
+                .iter()
+                .any(|m| m == "upstream (further spool caveats)"),
+            "expected Caveat summary marker: {:?}",
+            cav_child.taints
+        );
+
+        let susp_child = eval.card("t1", "susp-child").unwrap();
+        assert!(
+            susp_child.has_suspect_taint(),
+            "6+ Caveat UpstreamStatus taints must NOT erase SuspectSource UpstreamStatus taint: {:?}",
+            susp_child.taint_entries
+        );
     }
 }

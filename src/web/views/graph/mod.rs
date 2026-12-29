@@ -212,6 +212,8 @@ pub struct GraphRenderCtx<'a> {
     pub ws: &'a Workspace,
     pub active_thread: &'a ThreadData,
     pub ws_eval: &'a WorkspaceEvaluation,
+    pub cached_open_upstream: Option<&'a BTreeMap<crate::merkle::CardKey, (Vec<String>, usize)>>,
+    pub cached_card_deps: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 
 /// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
@@ -230,6 +232,8 @@ pub fn render_graph_page(
             ws,
             active_thread,
             ws_eval,
+            cached_open_upstream: None,
+            cached_card_deps: None,
         },
         &layout,
         scope,
@@ -262,14 +266,24 @@ fn collect_scoped_card_deps(
     layout: &crate::graph::DagLayout,
     is_workspace: bool,
     mode: AccessMode,
+    cached_all_deps: Option<&BTreeMap<String, Vec<String>>>,
 ) -> BTreeMap<String, Vec<String>> {
     if mode.is_read_only() {
         return BTreeMap::new();
     }
     if is_workspace {
-        return compute_card_direct_deps(ws);
+        return cached_all_deps
+            .cloned()
+            .unwrap_or_else(|| compute_card_direct_deps(ws));
     }
-    let all_deps = compute_card_direct_deps(ws);
+    let owned_all;
+    let all_deps = match cached_all_deps {
+        Some(m) => m,
+        None => {
+            owned_all = compute_card_direct_deps(ws);
+            &owned_all
+        }
+    };
     let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for n in &layout.nodes {
@@ -289,8 +303,9 @@ fn collect_scoped_card_deps(
         }
     }
     all_deps
-        .into_iter()
+        .iter()
         .filter(|(k, _)| reachable.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
 
@@ -306,6 +321,8 @@ pub fn render_graph_page_with_layout(
         ws,
         active_thread,
         ws_eval,
+        cached_open_upstream,
+        cached_card_deps,
     } = *ctx;
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
@@ -366,8 +383,9 @@ pub fn render_graph_page_with_layout(
         active_details,
         show_full_slugs,
         collect_open_lists,
+        cached_open_upstream,
     );
-    let card_deps = collect_scoped_card_deps(ws, layout, is_workspace, mode);
+    let card_deps = collect_scoped_card_deps(ws, layout, is_workspace, mode, cached_card_deps);
     let dead_ends_json = nodes::collect_board_dead_ends(ws, ws_eval, scope, mode, &mut meta_map);
     let archived_cards_json = nodes::collect_board_archived_cards(ws, scope, ws_opts, mode);
 
@@ -514,7 +532,7 @@ pub fn render_graph_page_with_layout(
         &swarm_modal_html,
     );
 
-    let empty_hint = if layout.card_count == 0 {
+    let empty_hint = if layout.card_count == 0 && layout.lanes.is_empty() {
         r#"<div class="cb-empty">No active cards in this view yet. Add a card from Board's Cards drawer, Lab, or CLI (<code>autocrank new-card</code>).</div>"#
     } else {
         ""
@@ -786,7 +804,7 @@ mod tests {
             GraphScope::Thread("t1"),
             &crate::graph::WorkspaceViewOpts::default(),
         );
-        let deps = collect_scoped_card_deps(&ws, &layout, false, AccessMode::LocalEdit);
+        let deps = collect_scoped_card_deps(&ws, &layout, false, AccessMode::LocalEdit, None);
         assert_eq!(
             deps.get("t1/c").map(Vec::as_slice),
             Some(&["t2/b1".to_string()][..])

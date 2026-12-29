@@ -426,6 +426,20 @@ pub(crate) fn check_structural_gate(
         }
     };
     let eval = evaluate_workspace(&ws);
+    let (mut gate_errs, local_broken) =
+        check_structural_gate_loaded(root, &ws, &eval, remote_broken_locks, allow_broken_lock);
+    hard_errors.append(&mut gate_errs);
+    (hard_errors, local_broken)
+}
+
+fn check_structural_gate_loaded(
+    root: &Path,
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    remote_broken_locks: &RemoteBrokenLocks,
+    allow_broken_lock: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut hard_errors = Vec::new();
     for d in &eval.diagnostics {
         if d.contains("statement lock broken:") {
             // Handled below via per-card lock inspection so remote pre-existing broken locks
@@ -434,7 +448,7 @@ pub(crate) fn check_structural_gate(
         }
         hard_errors.push(d.clone());
     }
-    let (thread_cfg_errors, _) = crate::workspace_ops::validate_thread_configs(&ws, None);
+    let (thread_cfg_errors, _) = crate::workspace_ops::validate_thread_configs(ws, None);
     hard_errors.extend(thread_cfg_errors);
     hard_errors.extend(crate::manuscript::validate_workspace_manuscripts(root));
     for (ts, td) in &ws.threads {
@@ -483,7 +497,7 @@ pub(crate) fn check_structural_gate(
                     let ev = ws.threads.get(ts).and_then(|td| td.evidence.get(cid));
                     let local_ih = ev
                         .and_then(|e| e.locked_interface_hash.as_ref())
-                        .map(|_| crate::merkle::compute_card_interface_hash(&ws, ts, cid));
+                        .map(|_| crate::merkle::compute_card_interface_hash(ws, ts, cid));
                     let local_lean = ev
                         .map(|e| crate::merkle::lean_sig_lock_status(doc, e).1)
                         .unwrap_or_default();
@@ -1110,11 +1124,12 @@ async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog
             .push(format!("{slug} (sha256 {sha_short}) — {citation}"));
     }
     if root.join("spools.toml").is_file() {
-        match crate::workspace_ops::spool_fetch(root, None, &[], false).await {
+        match crate::workspace_ops::spool_fetch_readonly(root, None, &[], false).await {
             Ok(srep) => {
                 for mount in srep.hydrated_remote {
                     changelog.hydrated_sources.push(format!("@{mount} (spool)"));
                 }
+                changelog.hydrate_warnings.extend(srep.warnings);
                 for (mount, sha) in srep.missing {
                     let short = &sha[..12.min(sha.len())];
                     changelog.hydrate_warnings.push(format!(
@@ -1771,17 +1786,31 @@ async fn run_fresh_sync(
         None => None,
     };
     let domain_locks_pre = crate::fsutil::acquire_all_domain_locks_async(root).await?;
-    let (hard_errs, local_broken_override_cards) =
-        check_structural_gate(root, &remote_broken, opts.allow_broken_lock);
-    if !hard_errs.is_empty() {
-        bail!(
-            "cannot sync due to structural workspace error(s):\n  - {}",
-            hard_errs.join("\n  - ")
+    let (local_broken_override_cards, snap_before, broken_locks_before) = {
+        let mut hard_errs = Vec::new();
+        for cf in scan_workspace_conflict_markers(root) {
+            hard_errs.push(format!("{cf}: unresolved Git conflict markers (`<<<<<<<`)"));
+        }
+        let ws_before = Workspace::load(root)?;
+        let eval_before = evaluate_workspace(&ws_before);
+        let (mut gate_errs, overrides) = check_structural_gate_loaded(
+            root,
+            &ws_before,
+            &eval_before,
+            &remote_broken,
+            opts.allow_broken_lock,
         );
-    }
-    let ws_before = Workspace::load(root)?;
-    let eval_before = evaluate_workspace(&ws_before);
-    let snap_before = snapshot_workspace(&ws_before, &eval_before);
+        hard_errs.append(&mut gate_errs);
+        if !hard_errs.is_empty() {
+            bail!(
+                "cannot sync due to structural workspace error(s):\n  - {}",
+                hard_errs.join("\n  - ")
+            );
+        }
+        let snap = snapshot_workspace(&ws_before, &eval_before);
+        let broken = collect_broken_locks(&eval_before);
+        (overrides, snap, broken)
+    };
 
     // 2d. Auto-stage & auto-commit allowlisted local workspace changes.
     let pre_sync_head = head_sha(root).await;
@@ -1876,17 +1905,32 @@ async fn run_fresh_sync(
     clear_sync_state(root);
 
     // 2f. Read-only source hydration (never mutates library/index.toml) + math changelog.
-    let ws_after = Workspace::load(root)?;
-    let eval_after = evaluate_workspace(&ws_after);
-    for bl in collect_broken_locks(&eval_after) {
-        if remote_broken.contains_key(&bl) {
-            warnings.push(format!(
-                "pre-existing remote broken statement lock on `{bl}` (not blocking your sync)"
-            ));
+    // Short-circuit clean no-op syncs without reloading the workspace a second time.
+    let post_sync_head = head_sha(root).await;
+    let is_clean_noop =
+        !created_auto_commit && auto_resolved.is_empty() && post_sync_head == ctx.pre_sync_head;
+    let mut changelog = if is_clean_noop {
+        for bl in &broken_locks_before {
+            if remote_broken.contains_key(bl) {
+                warnings.push(format!(
+                    "pre-existing remote broken statement lock on `{bl}` (not blocking your sync)"
+                ));
+            }
         }
-    }
-    let snap_after = snapshot_workspace(&ws_after, &eval_after);
-    let mut changelog = diff_snapshots(&snap_before, &snap_after);
+        SyncChangelog::default()
+    } else {
+        let ws_after = Workspace::load(root)?;
+        let eval_after = evaluate_workspace(&ws_after);
+        for bl in collect_broken_locks(&eval_after) {
+            if remote_broken.contains_key(&bl) {
+                warnings.push(format!(
+                    "pre-existing remote broken statement lock on `{bl}` (not blocking your sync)"
+                ));
+            }
+        }
+        let snap_after = snapshot_workspace(&ws_after, &eval_after);
+        diff_snapshots(&snap_before, &snap_after)
+    };
     if !opts.skip_source_fetch {
         hydrate_new_sources_readonly(root, &mut changelog).await;
     }

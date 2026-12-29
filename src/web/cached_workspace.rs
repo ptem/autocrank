@@ -1,5 +1,5 @@
 use super::types::AccessMode;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
@@ -21,15 +21,20 @@ type AuditReportCache = HashMap<Option<String>, crate::audit::CachedAuditBundle>
 type DagLayoutCache =
     HashMap<(Option<String>, crate::graph::WorkspaceViewOpts), Arc<crate::graph::DagLayout>>;
 type ManuscriptInspectionCache = HashMap<String, Arc<crate::manuscript::ManuscriptInspection>>;
+type OpenUpstreamPreviewsMap = BTreeMap<crate::merkle::CardKey, (Vec<String>, usize)>;
+type CardDirectDepsMap = BTreeMap<String, Vec<String>>;
 
 /// Cached parsed workspace + lazily computed Merkle evaluation, drivers, library snapshots,
-/// source details, per-card fidelity auto-labels, audit reports, DAG layouts, and manuscript
-/// inspections, keyed by `workspace_fingerprint(&root)`.
+/// source details, per-card fidelity auto-labels, audit reports, DAG layouts, open-upstream
+/// previews, direct card dependency maps, and manuscript inspections, keyed by
+/// `workspace_fingerprint(&root)`.
 pub(crate) struct CachedWorkspace {
     pub fingerprint: u64,
     pub ws: Arc<crate::workspace::Workspace>,
     eval: OnceCell<Arc<crate::merkle::WorkspaceEvaluation>>,
     drivers: OnceCell<Arc<crate::drivers::DriversFile>>,
+    open_upstream_previews: OnceCell<Arc<OpenUpstreamPreviewsMap>>,
+    card_direct_deps: OnceCell<Arc<CardDirectDepsMap>>,
     library_snapshots: Mutex<LibrarySnapshotCache>,
     source_details: Mutex<SourceDetailCache>,
     fidelity_auto_labels: Mutex<FidelityAutoLabelCache>,
@@ -45,6 +50,8 @@ impl CachedWorkspace {
             ws: Arc::new(ws),
             eval: OnceCell::new(),
             drivers: OnceCell::new(),
+            open_upstream_previews: OnceCell::new(),
+            card_direct_deps: OnceCell::new(),
             library_snapshots: Mutex::new(HashMap::new()),
             source_details: Mutex::new(HashMap::new()),
             fidelity_auto_labels: Mutex::new(HashMap::new()),
@@ -238,6 +245,50 @@ impl CachedWorkspace {
             .unwrap_or_else(|e| e.into_inner())
             .insert(thread_filter, built);
         Ok(report)
+    }
+
+    pub(crate) async fn open_upstream_previews(&self) -> Arc<OpenUpstreamPreviewsMap> {
+        let ws = Arc::clone(&self.ws);
+        let eval = self.eval().await;
+        Arc::clone(
+            self.open_upstream_previews
+                .get_or_init(|| async move {
+                    let ws_bg = Arc::clone(&ws);
+                    let eval_bg = Arc::clone(&eval);
+                    match tokio::task::spawn_blocking(move || {
+                        Arc::new(crate::frontier::compute_open_upstream_previews(
+                            &ws_bg, &eval_bg, 3,
+                        ))
+                    })
+                    .await
+                    {
+                        Ok(m) => m,
+                        Err(_) => Arc::new(crate::frontier::compute_open_upstream_previews(
+                            &ws, &eval, 3,
+                        )),
+                    }
+                })
+                .await,
+        )
+    }
+
+    pub(crate) async fn card_direct_deps(&self) -> Arc<CardDirectDepsMap> {
+        let ws = Arc::clone(&self.ws);
+        Arc::clone(
+            self.card_direct_deps
+                .get_or_init(|| async move {
+                    let ws_bg = Arc::clone(&ws);
+                    match tokio::task::spawn_blocking(move || {
+                        Arc::new(crate::frontier::compute_card_direct_deps(&ws_bg))
+                    })
+                    .await
+                    {
+                        Ok(m) => m,
+                        Err(_) => Arc::new(crate::frontier::compute_card_direct_deps(&ws)),
+                    }
+                })
+                .await,
+        )
     }
 
     pub(crate) async fn dag_layout(

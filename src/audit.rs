@@ -576,7 +576,7 @@ fn classify_active_claim(
         Some(PrimaryIssue::Cycle) => {
             return ClaimTier::SectionZero {
                 reason: "Dependency cycle".into(),
-                detail: st.taints.join("; "),
+                detail: crate::merkle::format_flags_compact(&st.taints, 6),
             };
         }
         Some(PrimaryIssue::Falsified) => {
@@ -730,7 +730,7 @@ fn classify_active_claim(
         }
         _ => ClaimTier::SectionZero {
             reason: st.label.clone(),
-            detail: st.taints.join("; "),
+            detail: crate::merkle::format_flags_compact(&st.taints, 6),
         },
     }
 }
