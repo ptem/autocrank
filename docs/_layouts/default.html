@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{% if page.title %}{{ page.title }} · {% endif %}{{ site.title }}</title>
+  <title>{% if page.title and page.title != site.title %}{{ page.title }} · {% endif %}{{ site.title }}</title>
   <meta name="description" content="{{ site.description }}" />
   <style>
     :root {
@@ -47,18 +47,18 @@
       background: var(--bg);
       color: var(--fg);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-      font-size: 15px;
-      line-height: 1.65;
+      font-size: 17px;
+      line-height: 1.7;
     }
     .doc-shell {
       display: grid;
-      grid-template-columns: 228px minmax(0, 1fr);
+      grid-template-columns: 272px minmax(0, 1fr);
       min-height: 100vh;
     }
     .doc-nav {
       border-right: 1px solid var(--border);
       background: var(--surface);
-      padding: 20px 14px;
+      padding: 24px 18px;
       position: sticky;
       top: 0;
       height: 100vh;
@@ -66,28 +66,28 @@
     }
     .doc-brand {
       display: block;
-      font-size: 15px;
+      font-size: 17px;
       font-weight: 700;
       color: var(--fg);
       text-decoration: none;
-      padding: 0 8px;
-      margin-bottom: 12px;
+      padding: 0 9px;
+      margin-bottom: 14px;
       letter-spacing: -0.01em;
     }
     .doc-search-btn {
       width: 100%;
-      height: 28px;
+      height: 32px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 8px;
-      margin-bottom: 14px;
+      padding: 0 10px;
+      margin-bottom: 18px;
       background: var(--bg);
       color: var(--muted);
       border: 1px solid var(--border);
       border-radius: var(--radius);
       font: inherit;
-      font-size: 13px;
+      font-size: 14px;
       cursor: pointer;
       text-align: left;
       transition: border-color 140ms ease-out, color 140ms ease-out;
@@ -108,11 +108,11 @@
       line-height: 16px;
     }
     .doc-group-label {
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
       color: var(--muted);
-      margin: 16px 0 4px;
-      padding: 0 8px;
+      margin: 18px 0 5px;
+      padding: 0 9px;
     }
     .doc-nav ul {
       list-style: none;
@@ -122,11 +122,11 @@
     .doc-nav li { margin: 1px 0; }
     .doc-nav a {
       display: block;
-      padding: 5px 8px;
+      padding: 6px 9px;
       border-radius: var(--radius);
       color: var(--fg-soft);
       text-decoration: none;
-      font-size: 13.5px;
+      font-size: 14.5px;
       transition: background-color 140ms ease-out, color 140ms ease-out;
     }
     .doc-nav a:hover { background: var(--code-bg); color: var(--fg); }
@@ -136,16 +136,15 @@
       font-weight: 600;
     }
     .doc-main {
-      max-width: 780px;
+      max-width: 1120px;
       width: 100%;
       margin: 0 auto;
-      padding: 28px 36px 72px;
+      padding: 40px 52px 88px;
       min-width: 0;
     }
-    .doc-main h1 { font-size: 26px; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; letter-spacing: -0.01em; }
-    .doc-main h2 { font-size: 19px; margin-top: 30px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }
-    .doc-main h3 { font-size: 15.5px; margin-top: 22px; }
-    .doc-main p, .doc-main li { max-width: 65ch; }
+    .doc-main h1 { font-size: 34px; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 10px; letter-spacing: -0.015em; }
+    .doc-main h2 { font-size: 24px; margin-top: 40px; border-bottom: 1px solid var(--border); padding-bottom: 7px; }
+    .doc-main h3 { font-size: 18.5px; margin-top: 26px; }
     .doc-main a { color: var(--link); }
     .doc-main code {
       font-family: var(--mono);
@@ -156,17 +155,17 @@
     }
     .doc-code-wrap {
       position: relative;
-      margin: 14px 0;
+      margin: 18px 0;
     }
-    .doc-code-wrap pre { margin: 0; padding-right: 64px; }
+    .doc-code-wrap pre { margin: 0; padding-right: 68px; }
     .doc-main pre {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 12px 14px;
+      padding: 14px 18px;
       overflow-x: auto;
     }
-    .doc-main pre code { background: transparent; padding: 0; font-size: 13px; }
+    .doc-main pre code { background: transparent; padding: 0; font-size: 14.5px; }
     .doc-copy-btn {
       position: absolute;
       top: 6px;
@@ -207,12 +206,12 @@
       display: block;
       margin: 16px 0;
     }
-    .doc-main img[src$=".svg"] { border: 0; }
+    .doc-main img[src$=".svg"] { border: 0; width: 100%; }
     .doc-main table {
       border-collapse: collapse;
       width: 100%;
-      margin: 14px 0;
-      font-size: 13.5px;
+      margin: 18px 0;
+      font-size: 15px;
       font-variant-numeric: tabular-nums;
     }
     .doc-main th, .doc-main td {
@@ -232,7 +231,7 @@
 
     /* Search modal */
     .doc-search-dialog {
-      width: min(620px, calc(100vw - 32px));
+      width: min(720px, calc(100vw - 32px));
       max-height: min(560px, calc(100vh - 80px));
       margin: 56px auto auto;
       padding: 0;
