@@ -33,6 +33,14 @@ pub(crate) fn require_human_tty(action: &str) -> Result<()> {
     })
 }
 
+/// Enforce an interactive human-only CLI gate when stdin may be piped (e.g. `pbpaste | autocrank
+/// referee record ... --stdin`): accepts a real human terminal on stdin or stderr while still
+/// rejecting agent shells (`AGENT_ENV_VARS`) and non-interactive automated subprocesses.
+pub(crate) fn require_human_tty_for_piped(action: &str) -> Result<()> {
+    let has_tty = std::io::stdin().is_terminal() || std::io::stderr().is_terminal();
+    crate::library::check_human_only_gate(action, has_tty, |k| std::env::var(k).ok())
+}
+
 /// Resolve whether metered API billing is permitted for a CLI invocation.
 ///
 /// Explicit `--allow-api-billing` overrides fail closed without an interactive human TTY.

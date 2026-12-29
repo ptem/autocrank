@@ -363,6 +363,19 @@ async fn finalize_triage_eval_invocation(
     opts: &TriageS1ExecOptions<'_>,
     started: Instant,
 ) -> TriageEvalFinalizeOutcome {
+    if inv
+        .policy_flags
+        .iter()
+        .any(|f| f == "referee_tool_call_detected")
+    {
+        return TriageEvalFinalizeOutcome::Failed {
+            ledger_outcome: "policy_violation",
+            error: anyhow!(
+                "triage_s1 blind audit rejected (policy violation: referee_tool_call_detected)"
+            ),
+            invocation: inv,
+        };
+    }
     match parse_triage_s1_output(&inv.text) {
         Ok(parsed) => TriageEvalFinalizeOutcome::Parsed {
             parsed,
@@ -453,6 +466,19 @@ async fn finalize_triage_eval_invocation(
             };
             let txt2 = inv2.text.clone();
             merge_retry_invocation(&mut inv, inv2);
+            if inv
+                .policy_flags
+                .iter()
+                .any(|f| f == "referee_tool_call_detected")
+            {
+                return TriageEvalFinalizeOutcome::Failed {
+                    ledger_outcome: "policy_violation",
+                    error: anyhow!(
+                        "triage_s1 blind audit rejected after formatting retry (policy violation: referee_tool_call_detected)"
+                    ),
+                    invocation: inv,
+                };
+            }
             match parse_triage_s1_output(&txt2) {
                 Ok(parsed) => TriageEvalFinalizeOutcome::Parsed {
                     parsed,

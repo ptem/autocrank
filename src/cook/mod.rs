@@ -176,18 +176,65 @@ async fn commit_card_evidence(
     stage_and_commit_paths(wt_dir, &[ev_rel.as_str()], commit_msg).await
 }
 
-/// Execute one bound check inside an automated cook worktree with bounded timeout and
-/// cancellation, immediately verify the check script did not tamper with `.evidence/` or Git
-/// `HEAD`, and only then persist the receipt.
-async fn run_cook_bound_check(
+async fn verify_cook_worktree_git_integrity(
+    ws_root: &Path,
     wt_dir: &Path,
-    ws: &Workspace,
-    thread: &str,
-    claim: &str,
-    check_id: &str,
+    expected_branch: Option<&str>,
+) -> Result<()> {
+    if let Some(main_dirs) = crate::git::resolve_git_dirs(ws_root) {
+        crate::git::verify_linked_worktree_dot_git(wt_dir, &main_dirs.common_dir)?;
+    }
+    if let Some(branch) = expected_branch {
+        let expected_ref = format!("refs/heads/{branch}");
+        let sym =
+            crate::git::run_git_raw(wt_dir, &["symbolic-ref", "-q", "HEAD"], Some(10)).await?;
+        if !sym.success() || sym.stdout.trim() != expected_ref {
+            bail!(
+                "automated worker detached HEAD or switched branches in worktree (expected `{expected_ref}`, got `{}`)",
+                if sym.success() {
+                    sym.stdout.trim()
+                } else {
+                    "detached HEAD"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+struct CookBoundCheckCtx<'a> {
+    trusted_main_ws: Option<&'a Path>,
+    expected_branch: Option<&'a str>,
+    wt_dir: &'a Path,
+    ws: &'a Workspace,
+    thread: &'a str,
+    claim: &'a str,
+    check_id: &'a str,
     step_timeout: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+/// Execute one bound check inside an automated cook worktree with bounded timeout and
+/// cancellation, immediately verify the check script did not tamper with `.git`, `.evidence/`,
+/// or Git `HEAD`, and only then persist the receipt.
+async fn run_cook_bound_check(
+    ctx: CookBoundCheckCtx<'_>,
 ) -> Result<Option<Box<crate::model::CheckReceipt>>> {
+    let CookBoundCheckCtx {
+        trusted_main_ws,
+        expected_branch,
+        wt_dir,
+        ws,
+        thread,
+        claim,
+        check_id,
+        step_timeout,
+        cancel_rx,
+    } = ctx;
+    // Anchor the trust root BEFORE untrusted check code executes inside `wt_dir`.
+    let pre_main_ws = trusted_main_ws
+        .map(Path::to_path_buf)
+        .or_else(|| crate::git::main_worktree_workspace_root(wt_dir));
     let pre_check_sha = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
     let outcome = execute_bound_check_with_options(
         ws,
@@ -204,6 +251,9 @@ async fn run_cook_bound_check(
     .await?;
     match outcome {
         BoundCheckOutcome::Completed(rec) => {
+            if let Some(ref main_ws) = pre_main_ws {
+                verify_cook_worktree_git_integrity(main_ws, wt_dir, expected_branch).await?;
+            }
             verify_no_evidence_tampering(wt_dir, &pre_check_sha).await?;
             verify_no_excerpt_self_verification(wt_dir, &pre_check_sha).await?;
             let post_check_sha = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
@@ -507,6 +557,9 @@ async fn prepare_cook_worktree(
         .trim()
         .to_string();
 
+    let ws_root_abs = ws_root
+        .canonicalize()
+        .unwrap_or_else(|_| ws_root.to_path_buf());
     let ts = format!(
         "{}-{}",
         Utc::now().format("%Y%m%d-%H%M%S-%3f"),
@@ -514,7 +567,7 @@ async fn prepare_cook_worktree(
     );
     let branch = branch_override.unwrap_or_else(|| format!("cook/{}/{}", opts.thread, ts));
     let wt_slug = branch.replace('/', "-");
-    let wt_base = ws_root.join(".autocrank-worktrees");
+    let wt_base = ws_root_abs.join(".autocrank-worktrees");
     tokio::fs::create_dir_all(&wt_base).await?;
     let wt_dir: PathBuf = wt_base.join(format!("{wt_slug}-{ts}"));
 
@@ -524,7 +577,7 @@ async fn prepare_cook_worktree(
     {
         let _wt_guard = worktree_lock().lock().await;
         run_git(
-            ws_root,
+            &ws_root_abs,
             &["worktree", "add", "-b", &branch, wt_dir_str, &base_sha],
         )
         .await?;
@@ -833,6 +886,7 @@ impl CookRunCtx<'_> {
         for w in &inv.warnings {
             emit(self.log_tx, format!("[warn] {w}"));
         }
+        verify_cook_worktree_git_integrity(self.ws_root, self.wt_dir, Some(self.branch)).await?;
         verify_no_evidence_tampering(self.wt_dir, &before_sha).await?;
         verify_no_excerpt_self_verification(self.wt_dir, &before_sha).await?;
         verify_no_role_or_provenance_tampering(self.wt_dir, &before_sha).await?;
@@ -906,15 +960,17 @@ impl CookRunCtx<'_> {
                 self.log_tx,
                 format!("[cook] {log_prefix} `{}` ({}) ...", ch.id, ch.kind.label()),
             );
-            let Some(rec) = run_cook_bound_check(
-                self.wt_dir,
-                &ws_cur,
-                step_thread,
-                target_claim,
-                &ch.id,
-                self.step_dur,
-                self.cancel_rx.clone(),
-            )
+            let Some(rec) = run_cook_bound_check(CookBoundCheckCtx {
+                trusted_main_ws: Some(self.ws_root),
+                expected_branch: Some(self.branch),
+                wt_dir: self.wt_dir,
+                ws: &ws_cur,
+                thread: step_thread,
+                claim: target_claim,
+                check_id: &ch.id,
+                step_timeout: self.step_dur,
+                cancel_rx: self.cancel_rx.clone(),
+            })
             .await?
             else {
                 emit(self.log_tx, "[cook] cancelled during bound checks.".into());

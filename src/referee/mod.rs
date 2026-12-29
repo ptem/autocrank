@@ -453,6 +453,37 @@ pub(crate) struct TopLevelFence<'a> {
     pub info: &'a str,
     pub body: &'a str,
     pub closed: bool,
+    pub end_offset: usize,
+}
+
+fn strip_ansi_and_invisible(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut cleaned = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            // Skip ANSI CSI escape sequence (`\x1b[...<final byte 0x40..=0x7E>`).
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if !matches!(
+            ch,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}' | '\u{00AD}'
+        ) {
+            cleaned.push(ch);
+        }
+    }
+    cleaned
 }
 
 pub(crate) struct ScannedTopLevelBlocks<'a> {
@@ -534,6 +565,7 @@ pub(crate) fn scan_top_level_blocks<'a>(
                         info: cur.info,
                         body: text[cur.body_start..offset].trim(),
                         closed: true,
+                        end_offset: line_end,
                     });
                 } else {
                     if let Some((in_ch, in_len, in_info)) = parse_fence_open(raw_line)
@@ -549,6 +581,7 @@ pub(crate) fn scan_top_level_blocks<'a>(
                     info: cur.info,
                     body: text[cur.body_start..offset].trim(),
                     closed: true,
+                    end_offset: line_end,
                 });
             } else {
                 active = Some(cur);
@@ -579,6 +612,7 @@ pub(crate) fn scan_top_level_blocks<'a>(
             info: cur.info,
             body,
             closed: false,
+            end_offset: text.len(),
         });
     }
 
@@ -711,6 +745,37 @@ pub(crate) struct ParsedFencedFields {
     pub stray_after_verdict: Vec<String>,
     pub used_fence: bool,
     pub had_unclosed_fence: bool,
+    pub had_unclosed_inner_fence: bool,
+    pub has_trailing_verdict_headers: bool,
+}
+
+fn has_trailing_verdict_field_header(trailing: &str) -> bool {
+    const GUARD_KEYS: &[&str] = &[
+        "VERDICT",
+        "CRITICAL_ERRORS",
+        "CRITICAL_ERROR",
+        "GAPS",
+        "GAP",
+        "MUST_FIX",
+        "FINDINGS",
+        "FINDING",
+        "CHANGES",
+        "CHANGE",
+        "ERRORS",
+        "ERROR",
+        "PROOF_AUDIT",
+        "CHECK_AUDIT",
+        "EXCERPT_COVERAGE",
+    ];
+    for raw_line in trailing.lines() {
+        let cleaned = strip_ansi_and_invisible(raw_line);
+        if let Some((key, _)) = parse_verdict_field_header(&cleaned)
+            && GUARD_KEYS.contains(&key.as_str())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract the last closed top-level fenced block matching any tag in `fence_tags` (falling back
@@ -734,6 +799,7 @@ pub(crate) fn parse_fenced_fields(
     let owned_prose: String;
     let mut used_fence = false;
     let mut had_unclosed_fence = false;
+    let mut has_trailing_verdict_headers = false;
     let last_matching_fence = scanned.fences.iter().rev().find(|f| {
         fence_tags
             .iter()
@@ -742,6 +808,10 @@ pub(crate) fn parse_fenced_fields(
     let block: &str = match last_matching_fence {
         Some(f) if f.closed => {
             used_fence = true;
+            if f.end_offset < text.len() {
+                has_trailing_verdict_headers =
+                    has_trailing_verdict_field_header(&text[f.end_offset..]);
+            }
             f.body
         }
         Some(_) => {
@@ -763,7 +833,9 @@ pub(crate) fn parse_fenced_fields(
     let mut active_section: Option<&str> = None;
     let mut nested_fence: Option<(u8, usize)> = None;
 
-    for line in block.lines() {
+    for raw_line in block.lines() {
+        let cleaned_line = strip_ansi_and_invisible(raw_line);
+        let line = cleaned_line.as_str();
         let mut matched_header = false;
         if let Some((in_ch, in_len)) = nested_fence {
             if is_fence_close(line, in_ch, in_len) {
@@ -775,7 +847,10 @@ pub(crate) fn parse_fenced_fields(
         {
             nested_fence = Some((in_ch, in_len));
         } else if let Some((key, rest)) = parse_verdict_field_header(line) {
-            if key == "VERDICT" && !(active_section == Some("SUMMARY") && !verdicts.is_empty()) {
+            let is_summary_prose_verdict = active_section == Some("SUMMARY")
+                && !verdicts.is_empty()
+                && parse_single_verdict_token(rest).is_none();
+            if key == "VERDICT" && !is_summary_prose_verdict {
                 verdicts.push(rest.to_string());
                 active_section = None;
                 matched_header = true;
@@ -832,6 +907,8 @@ pub(crate) fn parse_fenced_fields(
         stray_after_verdict,
         used_fence,
         had_unclosed_fence,
+        had_unclosed_inner_fence: nested_fence.is_some(),
+        has_trailing_verdict_headers,
     }
 }
 
@@ -879,7 +956,9 @@ fn parse_referee_output_detailed_inner(
         &["PROOF_AUDIT", "CHECK_AUDIT", "EXCERPT_COVERAGE"],
         &[
             ("CRITICAL_ERRORS", "CRITICAL_ERRORS"),
+            ("CRITICAL_ERROR", "CRITICAL_ERRORS"),
             ("GAPS", "GAPS"),
+            ("GAP", "GAPS"),
             ("ABSTAIN_REASON", "ABSTAIN_REASON"),
             ("UNUSED_HYPOTHESES", "UNUSED_HYPOTHESES"),
             ("SUMMARY", "SUMMARY"),
@@ -889,6 +968,9 @@ fn parse_referee_output_detailed_inner(
 
     if parsed_fields.had_unclosed_fence {
         bail!("unclosed/truncated `autocrank-verdict` fence in referee output");
+    }
+    if parsed_fields.had_unclosed_inner_fence {
+        bail!("unclosed inner code fence inside `autocrank-verdict` block");
     }
     if require_fence && !parsed_fields.used_fence {
         bail!(
@@ -1003,6 +1085,18 @@ fn parse_referee_output_detailed_inner(
     if verdict == RefereeVerdict::Abstain && !has_abstain_reason {
         bail!("`VERDICT: ABSTAIN` requires a concrete non-empty `ABSTAIN_REASON:`");
     }
+    if verdict == RefereeVerdict::Pass && parsed_fields.has_trailing_verdict_headers {
+        bail!(
+            "early-closed or malformed `autocrank-verdict` fence: verdict/finding header found after closing fence"
+        );
+    }
+    if verdict == RefereeVerdict::Pass
+        && let Some(stray) = parsed_fields.stray_after_verdict.first()
+    {
+        bail!(
+            "unrecognized content after `VERDICT: PASS` before a known section header: `{stray}`"
+        );
+    }
     if verdict == RefereeVerdict::Pass
         && require_subchecks_on_fenced_pass
         && parsed_fields.used_fence
@@ -1022,6 +1116,9 @@ fn parse_referee_output_detailed_inner(
                 "fenced `VERDICT: PASS` is missing required sub-check(s): {}",
                 missing.join(", ")
             );
+        }
+        if proof_audit == Some(SubcheckStatus::Na) {
+            bail!("fenced `VERDICT: PASS` cannot have `PROOF_AUDIT: N/A`");
         }
         if summary_lines.iter().all(|l| l.trim().is_empty()) {
             bail!("fenced `VERDICT: PASS` requires a non-empty `SUMMARY:`");

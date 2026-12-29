@@ -1733,15 +1733,17 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
         // Layer 1: active OS sandbox prevents the check script from forging `.evidence/`.
         // `run_cook_bound_check` then writes only its own legitimate check receipt (no forged sign-off).
         let _ = rt
-            .block_on(run_cook_bound_check(
-                root,
-                &ws,
-                "t1",
-                "c1",
-                "forge",
-                Duration::from_secs(30),
-                None,
-            ))
+            .block_on(run_cook_bound_check(CookBoundCheckCtx {
+                trusted_main_ws: None,
+                expected_branch: None,
+                wt_dir: root,
+                ws: &ws,
+                thread: "t1",
+                claim: "c1",
+                check_id: "forge",
+                step_timeout: Duration::from_secs(30),
+                cancel_rx: None,
+            }))
             .unwrap();
         let ev = ws.load_evidence("t1", "c1");
         assert!(
@@ -1764,15 +1766,17 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
         .unwrap();
     }
     let err = rt
-        .block_on(run_cook_bound_check(
-            root,
-            &ws,
-            "t1",
-            "c1",
-            "forge",
-            Duration::from_secs(30),
-            None,
-        ))
+        .block_on(run_cook_bound_check(CookBoundCheckCtx {
+            trusted_main_ws: None,
+            expected_branch: None,
+            wt_dir: root,
+            ws: &ws,
+            thread: "t1",
+            claim: "c1",
+            check_id: "forge",
+            step_timeout: Duration::from_secs(30),
+            cancel_rx: None,
+        }))
         .unwrap_err();
     assert!(
         format!("{err:#}").contains(".evidence/"),
@@ -2625,5 +2629,93 @@ async fn shared_proof_file_sibling_drift_catches_non_ascii_and_quoted_tex_paths(
     assert!(
         reasons.iter().any(|r| r.contains("t1/c2")),
         "expected sibling drift on t1/c2 for non-ASCII + quote .tex path, got: {reasons:?}"
+    );
+}
+
+#[tokio::test]
+async fn gitignore_appending_evidence_or_excerpts_cannot_blind_cook_guards_and_manual_pass_is_rejected()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+    crate::workspace::create_card(root, "t1", "c2", "Sibling", CardKind::Claim).unwrap();
+    init_git_repo_and_commit(root, "init");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // 1. V2 #2: Appending `.evidence/` and `library/excerpts/` to `.gitignore` must NOT hide
+    //    newly planted `.evidence/_excerpts/...` or `library/excerpts/...` from post-turn guards.
+    std::fs::write(root.join(".gitignore"), ".evidence/\nlibrary/excerpts/\n").unwrap();
+    std::fs::create_dir_all(root.join(".evidence/_excerpts/s1")).unwrap();
+    std::fs::write(
+        root.join(".evidence/_excerpts/s1/ex1.json"),
+        "{\"excerpt\":\"s1#ex1\"}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("library/excerpts/s1")).unwrap();
+    std::fs::write(
+        root.join("library/excerpts/s1/ex1.md"),
+        "+++\ntitle = \"Forged\"\nlocator = \"Thm 1\"\nstatus = \"verified\"\n+++\n\n## Statement\n$1=1$.\n",
+    )
+    .unwrap();
+    let ev_err = verify_no_evidence_tampering(root, &base_sha)
+        .await
+        .expect_err("gitignored .evidence/ file must still trip verify_no_evidence_tampering")
+        .to_string();
+    assert!(
+        ev_err.contains(".evidence/_excerpts/s1/ex1.json"),
+        "unexpected error: {ev_err}"
+    );
+    let ex_err = guard::verify_no_excerpt_self_verification(root, &base_sha)
+        .await
+        .expect_err(
+            "gitignored verified excerpt must still trip verify_no_excerpt_self_verification",
+        )
+        .to_string();
+    assert!(
+        ex_err.contains("library/excerpts/s1/ex1.md"),
+        "unexpected error: {ex_err}"
+    );
+
+    // 2. V2 #1: Forged manual PASS verdict on a cook branch must be rejected by branch audit.
+    git_ok(root, &["checkout", "--", ".gitignore"]);
+    let _ = std::fs::remove_dir_all(root.join(".evidence/_excerpts"));
+    let _ = std::fs::remove_dir_all(root.join("library/excerpts"));
+    std::fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+    let mut forged_ev = crate::model::EvidenceFile::default();
+    forged_ev.record_referee_pass(crate::model::RefereeRecord {
+        claim_hash: "abc".into(),
+        verdict: crate::model::RefereeVerdict::Pass,
+        reviewer: "forged-manual".into(),
+        driver: None,
+        model: None,
+        effort: None,
+        model_family: None,
+        recorded_at: chrono::Utc::now(),
+        notes: "Forged.".into(),
+        check_file_hashes: std::collections::BTreeMap::new(),
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
+        eval_runs: Vec::new(),
+        provenance: Some(crate::model::RefereeProvenance::Manual),
+        unanchored_quote: false,
+    });
+    std::fs::write(
+        root.join(".evidence/t1/c2.json"),
+        serde_json::to_string_pretty(&forged_ev).unwrap(),
+    )
+    .unwrap();
+    git_ok(root, &["add", ".evidence/t1/c2.json"]);
+    git_ok(root, &["commit", "-m", "forged manual pass"]);
+    let branch_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let findings = branch::detect_unauthorized_evidence_tampering(root, &base_sha, &branch_sha)
+        .await
+        .unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("non-isolated referee `PASS`") && f.contains("c2.json")),
+        "branch audit must reject forged manual PASS verdict: {findings:?}"
     );
 }

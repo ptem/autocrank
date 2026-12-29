@@ -413,6 +413,20 @@ async fn check_card_evidence_tampering(
             "Unauthorized change to human-only `statement_history` actions in `{rel}`"
         ));
     }
+    // Workers and cook branches can only produce automated blind-referee (`IsolatedCli`) PASS
+    // verdicts (never newly fabricated `Manual` or `DeterministicPrecheck` PASS verdicts).
+    let base_passes = base_ev.all_referee_passes();
+    for pass in branch_ev.all_referee_passes() {
+        if pass.verdict == crate::model::RefereeVerdict::Pass
+            && pass.effective_provenance() != crate::model::RefereeProvenance::IsolatedCli
+            && !base_passes.iter().any(|bp| bp == &pass)
+        {
+            findings.push(format!(
+                "Unauthorized non-isolated referee `PASS` verdict (`{}`) introduced in `{rel}` on worker branch",
+                pass.reviewer
+            ));
+        }
+    }
     let erased_referee_history = base_ev
         .referee_history
         .iter()
@@ -497,8 +511,25 @@ pub async fn inspect_cook_branch(
     include_full_diff: bool,
 ) -> Result<CookBranchInspection> {
     let info = validate_cook_branch_target(ws_root, branch).await?;
-    let evidence_tampering =
+    let mut evidence_tampering =
         detect_unauthorized_evidence_tampering(ws_root, &info.merge_base, &info.branch_ref).await?;
+    if let Some(branch_thread) = branch
+        .strip_prefix("cook/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|t| !t.is_empty())
+    {
+        let expected_prefix = format!(".evidence/{branch_thread}/");
+        for (_st, p) in &info.changed_paths {
+            if p.starts_with(".evidence/")
+                && !p.starts_with(&expected_prefix)
+                && !p.starts_with(".evidence/_")
+            {
+                evidence_tampering.push(format!(
+                    "Unauthorized `.evidence/` modification outside cook target thread `{branch_thread}`: `{p}`"
+                ));
+            }
+        }
+    }
 
     let mut drift_reasons: Vec<String> = Vec::new();
     let mut seen_reasons: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();

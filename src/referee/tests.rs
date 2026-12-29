@@ -3349,3 +3349,67 @@ fn strict_referee_parser_rejects_unclosed_fences_missing_subchecks_and_triage_hi
     assert!(!triage_prompt.contains("SECRET_LEAN_PROOF_BODY"));
     assert!(!triage_prompt.contains("lean-check"));
 }
+
+#[test]
+fn strict_verdict_parsers_reject_inner_fences_ansi_singular_na_and_unfenced_siblings() {
+    // 1. Untagged inner fence closing verdict block early while CRITICAL_ERRORS follows.
+    let early_close = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Code:\n```\nx = 1\n```\nCRITICAL_ERRORS:\n- Broken step.\n```";
+    assert!(
+        parse_referee_output_strict(early_close).is_err(),
+        "early-closed fence with trailing CRITICAL_ERRORS must fail closed"
+    );
+
+    // 2. Unclosed inner 3-backtick fence inside 4-backtick outer verdict swallowing CRITICAL_ERRORS.
+    let unclosed_inner = "````autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Example:\n```python\nx = 1\nCRITICAL_ERRORS:\n- Fatal bug.\n````";
+    assert!(
+        parse_referee_output_strict(unclosed_inner).is_err(),
+        "unclosed inner code fence must fail closed"
+    );
+
+    // 3. Singular CRITICAL_ERROR / GAP, zero-width space, and ANSI escapes demote PASS.
+    for (label, hdr, want) in [
+        ("singular critical", "CRITICAL_ERROR:", RefereeVerdict::Fail),
+        ("singular gap", "GAP:", RefereeVerdict::Gap),
+        (
+            "zero-width",
+            "\u{200b}CRITICAL_ERRORS:",
+            RefereeVerdict::Fail,
+        ),
+        (
+            "ansi colored",
+            "\x1b[31mCRITICAL_ERRORS:\x1b[0m",
+            RefereeVerdict::Fail,
+        ),
+    ] {
+        let raw = format!(
+            "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\n{hdr}\n- Concrete issue.\nSUMMARY: Audited.\n```"
+        );
+        let parsed = parse_referee_output_strict(&raw).unwrap();
+        assert_eq!(parsed.verdict, want, "failed for {label}");
+    }
+
+    // 4. PROOF_AUDIT: N/A with VERDICT: PASS must fail closed.
+    let na_proof = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: N/A\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Skipped.\n```";
+    assert!(parse_referee_output_strict(na_proof).is_err());
+
+    // 5. Standalone post-SUMMARY `VERDICT: FAIL` must trigger contradiction error.
+    let post_sum = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Wait, actually broken.\nVERDICT: FAIL\n```";
+    assert!(parse_referee_output_strict(post_sum).is_err());
+
+    // 6. Stray unrecognized line after VERDICT: PASS must fail closed.
+    let stray = "```autocrank-verdict\nVERDICT: PASS\nFATAL_BUGS:\n- Nope\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nSUMMARY: Ok.\n```";
+    assert!(parse_referee_output_strict(stray).is_err());
+
+    // 7. Sibling blind parsers reject unfenced prose verdicts.
+    assert!(
+        crate::manuscript::parse_manuscript_verdict("VERDICT: PASS\nMUST_FIX: none\nSUMMARY: Ok.")
+            .is_err()
+    );
+    assert!(parse_fidelity_output("VERDICT: EQUIVALENT\nCHANGES: none\nSUMMARY: Ok.").is_err());
+    assert!(
+        crate::manuscript::slot_audit_run::parse_slot_proof_output(
+            "VERDICT: PASS\nFINDINGS: none\nSUMMARY: Ok."
+        )
+        .is_err()
+    );
+}

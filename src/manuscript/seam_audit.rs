@@ -144,6 +144,19 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
         ],
         true,
     );
+    if parsed_fields.had_unclosed_fence {
+        bail!(
+            "unclosed/truncated `autocrank-manuscript-verdict` fence in manuscript referee output"
+        );
+    }
+    if parsed_fields.had_unclosed_inner_fence {
+        bail!("unclosed inner code fence inside `autocrank-manuscript-verdict` block");
+    }
+    if !parsed_fields.used_fence {
+        bail!(
+            "missing closed ```autocrank-manuscript-verdict fence in manuscript referee output (unfenced prose verdicts are rejected)"
+        );
+    }
 
     let mut v = parse_unique_verdict(
         &parsed_fields.verdicts,
@@ -161,6 +174,11 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
         },
     )?;
 
+    if v == ManuscriptVerdict::Pass && parsed_fields.has_trailing_verdict_headers {
+        bail!(
+            "early-closed or malformed `autocrank-manuscript-verdict` fence: verdict/finding header found after closing fence"
+        );
+    }
     if v == ManuscriptVerdict::Pass
         && let Some(stray) = parsed_fields.stray_after_verdict.first()
     {

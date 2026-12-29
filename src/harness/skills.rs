@@ -337,8 +337,10 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
         cite its `[SECTION:LINE]` anchor and a verbatim `"quoted snippet"` from the packet, and audit
         check scripts for oracle circularity or degenerate/hardcoded inputs. Do not give it our scratch
         notes or chat history.
-     c. Pipe the subagent's verdict output directly into:
+     c. Record `GAP`, `FAIL`, or `ABSTAIN` findings non-interactively via:
         `autocrank referee record <thread> <card> --reviewer "<model-or-harness>"`
+        (Piped `VERDICT: PASS` requires an interactive human terminal or Workbench confirmation;
+        for automated `PASS` verdicts, run `autocrank referee run <thread> <card> --driver <driver>`.)
 3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the
    concrete defects so the author or a separate development turn can address them. If the verdict is
    `ABSTAIN`, pause for human review of the missing definition, excerpt, or external computation.

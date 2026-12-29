@@ -182,6 +182,14 @@ pub(crate) async fn run_referee_command(
                     }
                     None => {
                         let p = parse_referee_output_strict(&raw_notes)?;
+                        crate::referee::validate_manual_referee_input(
+                            &ws, &thread, &claim, p.verdict, &reviewer,
+                        )?;
+                        if p.verdict == RefereeVerdict::Pass {
+                            crate::cli::require_human_tty_for_piped(
+                                "referee record --stdin (VERDICT: PASS)",
+                            )?;
+                        }
                         let unanchored = check_manual_referee_unanchored(&ws, &thread, &claim, &p);
                         (
                             p.verdict,

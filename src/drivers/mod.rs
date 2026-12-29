@@ -32,6 +32,10 @@ use tokio::sync::{broadcast, watch};
 /// blind referee after the worker exits.
 pub const COOK_WORKER_ENV: &str = "AUTOCRANK_COOK_WORKER";
 
+/// Canonical linked worktree root exported alongside `COOK_WORKER_ENV` so nested `autocrank`
+/// invocations inside an automated worker cannot escape the active worktree via `--root ../..`.
+pub const COOK_WORKTREE_ENV: &str = "AUTOCRANK_COOK_WORKTREE";
+
 /// Returns `true` when `val` represents a truthy environment flag (non-empty after trimming,
 /// and neither `"0"` nor case-insensitive `"false"`).
 pub(crate) fn is_truthy_env_value(val: Option<&str>) -> bool {
@@ -1006,9 +1010,34 @@ async fn invoke_openai_compat_endpoint(
         bail!("HTTP {status} from {safe_url}: {text}");
     }
     let v: serde_json::Value = serde_json::from_str(&text)?;
-    let content = v["choices"][0]["message"]["content"]
+    let msg = &v["choices"][0]["message"];
+    let mut http_tool_calls: Vec<String> = Vec::new();
+    if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+        for tc in tcs {
+            let name = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| tc.get("name"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("tool_call");
+            if !http_tool_calls.iter().any(|t| t == name) {
+                http_tool_calls.push(name.to_string());
+            }
+        }
+    }
+    if let Some(fc) = msg.get("function_call").filter(|x| x.is_object()) {
+        let name = fc
+            .get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("function_call");
+        if !http_tool_calls.iter().any(|t| t == name) {
+            http_tool_calls.push(name.to_string());
+        }
+    }
+    let content = msg["content"]
         .as_str()
         .map(|s| s.to_string())
+        .or_else(|| (!http_tool_calls.is_empty()).then(String::new))
         .ok_or_else(|| anyhow!("unexpected OpenAI-compat response shape: {text}"))?;
     let mut requests = Vec::new();
     if let Some(u) = v.get("usage") {
@@ -1032,6 +1061,21 @@ async fn invoke_openai_compat_endpoint(
             requests.push(usage);
         }
     }
+    let mut warnings = Vec::new();
+    let mut policy_flags = if custom_sp {
+        vec!["custom_system_prompt".into()]
+    } else if eff_sp.is_some() {
+        vec!["referee_system_prompt".into()]
+    } else {
+        Vec::new()
+    };
+    if opts.role == DriverRole::Referee && !http_tool_calls.is_empty() {
+        policy_flags.push("referee_tool_call_detected".into());
+        warnings.push(format!(
+            "blind referee emitted tool_calls despite no-tool instructions: {}",
+            http_tool_calls.join(", ")
+        ));
+    }
     Ok(DriverInvocation {
         text: content,
         requests,
@@ -1042,14 +1086,8 @@ async fn invoke_openai_compat_endpoint(
             .or(Some(eff_model)),
         harness: "api:openai_compat".into(),
         wall_ms: started.elapsed().as_millis() as u64,
-        warnings: Vec::new(),
-        policy_flags: if custom_sp {
-            vec!["custom_system_prompt".into()]
-        } else if eff_sp.is_some() {
-            vec!["referee_system_prompt".into()]
-        } else {
-            Vec::new()
-        },
+        warnings,
+        policy_flags,
         #[cfg(test)]
         raw_stdout: None,
     })

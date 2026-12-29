@@ -547,13 +547,30 @@ pub fn parse_slot_proof_output(text: &str) -> Result<ParsedSlotProofOutput> {
         &[],
         &[
             ("FINDINGS", "FINDINGS"),
+            ("FINDING", "FINDINGS"),
             ("MUST_FIX", "FINDINGS"),
             ("ERRORS", "FINDINGS"),
+            ("ERROR", "FINDINGS"),
+            ("CRITICAL_ERRORS", "FINDINGS"),
+            ("CRITICAL_ERROR", "FINDINGS"),
+            ("GAPS", "FINDINGS"),
+            ("GAP", "FINDINGS"),
             ("ABSTAIN_REASON", "ABSTAIN_REASON"),
             ("SUMMARY", "SUMMARY"),
         ],
         true,
     );
+    if parsed_fields.had_unclosed_fence {
+        bail!("unclosed/truncated `autocrank-slot-proof` fence in slot proof audit output");
+    }
+    if parsed_fields.had_unclosed_inner_fence {
+        bail!("unclosed inner code fence inside `autocrank-slot-proof` block");
+    }
+    if !parsed_fields.used_fence {
+        bail!(
+            "missing closed ```autocrank-slot-proof fence in slot proof audit output (unfenced prose verdicts are rejected)"
+        );
+    }
 
     let mut verdict = parse_unique_verdict(
         &parsed_fields.verdicts,
@@ -564,6 +581,19 @@ pub fn parse_slot_proof_output(text: &str) -> Result<ParsedSlotProofOutput> {
                 .ok_or_else(|| anyhow!("invalid or hedged slot proof `VERDICT:` value `{rest}`"))
         },
     )?;
+
+    if verdict == SlotProofVerdict::Pass && parsed_fields.has_trailing_verdict_headers {
+        bail!(
+            "early-closed or malformed `autocrank-slot-proof` fence: verdict/finding header found after closing fence"
+        );
+    }
+    if verdict == SlotProofVerdict::Pass
+        && let Some(stray) = parsed_fields.stray_after_verdict.first()
+    {
+        bail!(
+            "unrecognized content after `VERDICT: PASS` before a known section header: `{stray}`"
+        );
+    }
 
     let finding_lines = parsed_fields
         .sections

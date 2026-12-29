@@ -681,7 +681,15 @@ pub(super) async fn touched_paths_under(
 ) -> Result<Vec<String>> {
     let mut touched = std::collections::BTreeSet::new();
     let out = crate::git::git_readonly_tokio_cmd(worktree)
-        .args(["status", "--porcelain", "-uall", "-z", "--", scope])
+        .args([
+            "status",
+            "--porcelain",
+            "--ignored",
+            "-uall",
+            "-z",
+            "--",
+            scope,
+        ])
         .output()
         .await
         .with_context(|| format!("git status failed while auditing `{scope}`"))?;

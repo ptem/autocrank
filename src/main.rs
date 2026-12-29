@@ -60,7 +60,7 @@ use crate::cli::source::SourceAction;
 use crate::cli::threads::ThreadAction;
 use crate::cli::triage::TriageAction;
 use crate::cli::trust::TrustAction;
-use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env};
+use crate::drivers::{COOK_WORKER_ENV, COOK_WORKTREE_ENV, is_cook_worker_env};
 
 #[derive(Parser)]
 #[command(
@@ -895,10 +895,56 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
     }
 }
 
+/// Confine `--root` (and implicit working directory) inside the active cook/swarm worktree
+/// whenever `AUTOCRANK_COOK_WORKER` is active so workers cannot mutate the main checkout via
+/// `autocrank --root ../.. ...`.
+fn enforce_cook_worker_root_confinement(
+    cli_root: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    env_worktree: Option<&str>,
+) -> Result<()> {
+    let allowed_root = if let Some(raw_wt) = env_worktree.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw_wt);
+        p.canonicalize().map_err(|e| {
+            anyhow::anyhow!(
+                "refusing cook worker execution: `{COOK_WORKTREE_ENV}={raw_wt}` cannot be canonicalized ({e})"
+            )
+        })?
+    } else if let Some(dirs) = crate::git::resolve_git_dirs(cwd)
+        && dirs.git_dir.canonicalize().ok() != dirs.common_dir.canonicalize().ok()
+    {
+        dirs.worktree_root
+            .canonicalize()
+            .unwrap_or(dirs.worktree_root)
+    } else {
+        return Ok(());
+    };
+
+    let target = match cli_root {
+        Some(r) if r.is_absolute() => r.to_path_buf(),
+        Some(r) => cwd.join(r),
+        None => cwd.to_path_buf(),
+    };
+    let target_resolved = target
+        .canonicalize()
+        .unwrap_or_else(|_| crate::fsutil::lexical_clean_path(&target));
+    if !target_resolved.starts_with(&allowed_root) {
+        bail!(
+            "refusing `--root` resolving to `{}` outside active cook worktree `{}` (`{COOK_WORKER_ENV}=1`)",
+            target_resolved.display(),
+            allowed_root.display()
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     if is_cook_worker_env() {
+        let cwd = std::env::current_dir()?;
+        let env_wt = std::env::var(COOK_WORKTREE_ENV).ok();
+        enforce_cook_worker_root_confinement(cli.root.as_deref(), &cwd, env_wt.as_deref())?;
         enforce_cook_worker_command_policy(&cli.command)?;
     }
 
@@ -1925,6 +1971,51 @@ mod doctor_tests {
         assert!(
             missing.is_empty(),
             "CLI subcommands missing from docs/cli-reference.md: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn cook_worker_root_confinement_blocks_parent_escape_and_allows_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_ws = dir.path().join("repo");
+        let wt = main_ws.join(".autocrank-worktrees/cook-t1-1");
+        let sub = wt.join("threads/t1");
+        std::fs::create_dir_all(&sub).unwrap();
+        let wt_str = wt.to_string_lossy().to_string();
+
+        // Inside the worktree (implicit cwd or explicit `--root .` / subdir) is allowed.
+        assert!(super::enforce_cook_worker_root_confinement(None, &wt, Some(&wt_str)).is_ok());
+        assert!(
+            super::enforce_cook_worker_root_confinement(
+                Some(std::path::Path::new(".")),
+                &wt,
+                Some(&wt_str),
+            )
+            .is_ok()
+        );
+        assert!(
+            super::enforce_cook_worker_root_confinement(
+                Some(std::path::Path::new("threads/t1")),
+                &wt,
+                Some(&wt_str),
+            )
+            .is_ok()
+        );
+
+        // Escaping to the main repo via `--root ../..` or absolute path fails closed.
+        assert!(
+            super::enforce_cook_worker_root_confinement(
+                Some(std::path::Path::new("../..")),
+                &wt,
+                Some(&wt_str),
+            )
+            .is_err(),
+            "`--root ../..` escaping active cook worktree must be refused"
+        );
+        assert!(
+            super::enforce_cook_worker_root_confinement(Some(&main_ws), &wt, Some(&wt_str))
+                .is_err(),
+            "absolute `--root` outside active cook worktree must be refused"
         );
     }
 }

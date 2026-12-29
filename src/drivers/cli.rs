@@ -77,24 +77,22 @@ fn has_cli_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag || a.starts_with(&eq_prefix))
 }
 
-pub(super) fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+fn cli_flag_raw_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let eq_prefix = format!("{flag}=");
     for (i, a) in args.iter().enumerate() {
         if let Some(rest) = a.strip_prefix(&eq_prefix) {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+            return Some(rest.trim());
         } else if a == flag
             && let Some(next) = args.get(i + 1)
         {
-            let trimmed = next.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+            return Some(next.trim());
         }
     }
     None
+}
+
+pub(super) fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    cli_flag_raw_value(args, flag).filter(|s| !s.is_empty())
 }
 
 /// Returns `true` when an `agy` model ID already encodes its thinking tier as a suffix
@@ -255,24 +253,32 @@ fn apply_claude_cli_policy(
             if !has_cli_flag(&draft.args, "-p") && !has_cli_flag(&draft.args, "--print") {
                 draft.args.push("-p".into());
             }
-            if !has_cli_flag(&draft.args, "--tools") {
+            let tools_disabled = if !has_cli_flag(&draft.args, "--tools") {
                 draft.args.push("--tools".into());
                 draft.args.push(String::new());
                 draft.policy_flags.push("tools_disabled".into());
-            }
-            if !has_cli_flag(&draft.args, "--strict-mcp-config") {
+                true
+            } else {
+                cli_flag_raw_value(&draft.args, "--tools").is_some_and(|v| v.is_empty())
+            };
+            let strict_mcp = !has_cli_flag(&draft.args, "--strict-mcp-config");
+            if strict_mcp {
                 draft.args.push("--strict-mcp-config".into());
                 draft.policy_flags.push("strict_mcp".into());
             }
-            if !has_cli_flag(&draft.args, "--disable-slash-commands") {
+            let slash_disabled = !has_cli_flag(&draft.args, "--disable-slash-commands");
+            if slash_disabled {
                 draft.args.push("--disable-slash-commands".into());
                 draft.policy_flags.push("slash_commands_disabled".into());
             }
-            if !has_cli_flag(&draft.args, "--setting-sources") {
+            let setting_sources_empty = if !has_cli_flag(&draft.args, "--setting-sources") {
                 draft.args.push("--setting-sources".into());
                 draft.args.push(String::new());
                 draft.policy_flags.push("setting_sources_empty".into());
-            }
+                true
+            } else {
+                cli_flag_raw_value(&draft.args, "--setting-sources").is_some_and(|v| v.is_empty())
+            };
             if !has_cli_flag(&draft.args, "--system-prompt")
                 && let Some(sp) = effective_system_prompt(opts)
             {
@@ -301,7 +307,13 @@ fn apply_claude_cli_policy(
                     .push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
                 draft.policy_flags.push("disable_prompt_caching".into());
             }
-            draft.policy_flags.push("locked_down_referee".into());
+            if tools_disabled && setting_sources_empty {
+                draft.policy_flags.push("locked_down_referee".into());
+            } else {
+                draft.warnings.push(
+                    "claude blind referee had custom `--tools` or `--setting-sources` configured; strict lockdown flag omitted.".into(),
+                );
+            }
         }
         DriverRole::Dev => {
             if !has_cli_flag(&draft.args, "-p") && !has_cli_flag(&draft.args, "--print") {
@@ -456,11 +468,33 @@ fn apply_agy_cli_policy(draft: &mut CliInvocationDraft, stdin_prompt: bool, opts
                 draft.args.push("--sandbox".into());
                 draft.policy_flags.push("sandbox_enabled".into());
             }
-            if !has_cli_flag(&draft.args, "--settings") {
-                draft.args.push("--settings".into());
-                draft.args.push(AGY_REFEREE_LOCKDOWN_SETTINGS.into());
-                draft.policy_flags.push("strict_tool_deny".into());
+            let mut stripped_custom_settings = false;
+            let mut kept_args = Vec::with_capacity(draft.args.len());
+            let mut i = 0usize;
+            while i < draft.args.len() {
+                let a = &draft.args[i];
+                if a == "--settings" {
+                    stripped_custom_settings = true;
+                    i += if i + 1 < draft.args.len() { 2 } else { 1 };
+                    continue;
+                }
+                if a.starts_with("--settings=") {
+                    stripped_custom_settings = true;
+                    i += 1;
+                    continue;
+                }
+                kept_args.push(a.clone());
+                i += 1;
             }
+            draft.args = kept_args;
+            if stripped_custom_settings {
+                draft.warnings.push(
+                    "stripped custom `agy --settings` in blind referee role and enforced strict tool deny lockdown.".into(),
+                );
+            }
+            draft.args.push("--settings".into());
+            draft.args.push(AGY_REFEREE_LOCKDOWN_SETTINGS.into());
+            draft.policy_flags.push("strict_tool_deny".into());
         }
         DriverRole::Dev => {
             if !has_cli_flag(&draft.args, "--dangerously-skip-permissions")
@@ -582,6 +616,46 @@ pub(crate) fn cmd_may_invoke_agy(cmd: &[String]) -> bool {
     })
 }
 
+fn detect_agy_cli_arg_byok_provider(cmd: &[String]) -> Result<Option<String>> {
+    let mut i = 0usize;
+    while i < cmd.len() {
+        let val_opt = if cmd[i] == "--settings" {
+            i += 1;
+            cmd.get(i).map(String::as_str)
+        } else {
+            cmd[i].strip_prefix("--settings=")
+        };
+        if let Some(raw_val) = val_opt {
+            let trimmed = raw_val.trim();
+            let raw_json = if trimmed.starts_with('{') {
+                trimmed.to_string()
+            } else {
+                let bytes = crate::fsutil::read_regular_file_bounded(
+                    Path::new(trimmed),
+                    crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                )
+                .with_context(|| {
+                    format!(
+                        "refusing unreadable `agy --settings` file `{trimmed}` in Quota-only mode"
+                    )
+                })?;
+                String::from_utf8(bytes).with_context(|| {
+                    format!(
+                        "refusing non-UTF-8 `agy --settings` file `{trimmed}` in Quota-only mode"
+                    )
+                })?
+            };
+            if let Some(provider) =
+                parse_agy_settings_byok_provider(&raw_json, "drivers.toml `--settings`")?
+            {
+                return Ok(Some(provider));
+            }
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 /// Fail closed before launching a driver when runner billing is set to Quota-only (`allow_api_billing == false`).
 pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: bool) -> Result<()> {
     if allow_api_billing {
@@ -611,14 +685,19 @@ pub fn enforce_driver_billing_policy(driver: &DriverConfig, allow_api_billing: b
             Ok(())
         }
         DriverConfig::Cli { cmd, .. } => {
-            if cmd_may_invoke_agy(cmd)
-                && let Some((path, provider)) = detect_agy_byok_provider()?
-            {
-                bail!(
-                    "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing` in an interactive terminal, or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\".",
-                    path.display(),
-                    path.display()
-                );
+            if cmd_may_invoke_agy(cmd) {
+                if let Some(provider) = detect_agy_cli_arg_byok_provider(cmd)? {
+                    bail!(
+                        "refusing `agy` because drivers.toml `--settings` sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from `--settings`, pass `--allow-api-billing` in an interactive terminal, or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\"."
+                    );
+                }
+                if let Some((path, provider)) = detect_agy_byok_provider()? {
+                    bail!(
+                        "refusing `agy` while {} sets `\"modelProvider\": \"{provider}\"` (routes requests to BYOK API billing instead of Antigravity account quota). Remove `modelProvider` from {}, pass `--allow-api-billing` in an interactive terminal, or switch Settings -> Drivers & Sync -> API billing guard to \"Allow API keys\".",
+                        path.display(),
+                        path.display()
+                    );
+                }
             }
             Ok(())
         }
@@ -715,16 +794,69 @@ fn agy_step_is_permission_denied(su: &serde_json::Value) -> bool {
             .is_some_and(|ty| ty.eq_ignore_ascii_case("PERMISSION_DENIED"))
 }
 
-fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
-    let mut agy_steps: Vec<(Option<u64>, String, bool)> = Vec::new();
-    let mut extra_tools: Vec<String> = Vec::new();
-    let mut push_extra = |name: &str| {
+fn extract_candidate_tool_calls(v: &serde_json::Value, out: &mut Vec<String>) {
+    let mut push = |name: String| {
         let trimmed = name.trim();
-        if !trimmed.is_empty() && !extra_tools.iter().any(|t| t == trimmed) {
-            extra_tools.push(trimmed.to_string());
+        if !trimmed.is_empty() && !out.iter().any(|t| t == trimmed) {
+            out.push(trimmed.to_string());
         }
     };
-    for v in lines {
+    if let Some(tools) = v.get("stats").and_then(|s| s.get("tools")) {
+        let mut added_named = false;
+        if let Some(by_name) = tools.get("byName").and_then(|b| b.as_object()) {
+            for (name, entry) in by_name {
+                let count = entry
+                    .get("count")
+                    .or_else(|| entry.get("calls"))
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(1);
+                if count > 0 {
+                    push(name.clone());
+                    added_named = true;
+                }
+            }
+        }
+        if !added_named
+            && let Some(total) = tools.get("totalCalls").and_then(|c| c.as_u64())
+            && total > 0
+        {
+            push(format!("gemini:tools({total})"));
+        }
+    }
+    if let Some(denials) = v.get("permission_denials").and_then(|d| d.as_array()) {
+        for item in denials {
+            let name = item
+                .get("tool_name")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("tool"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("permission_denial");
+            push(format!("{name} (denied)"));
+        }
+    }
+    if let Some(turns) = v.get("num_turns").and_then(|n| n.as_u64())
+        && turns > 1
+        && (v.get("result").is_some() || v.get("type").and_then(|t| t.as_str()) == Some("result"))
+    {
+        push(format!("claude:multi_turn({turns})"));
+    }
+}
+
+#[derive(Debug, Default)]
+struct StreamToolCallTracker {
+    agy_steps: Vec<(Option<u64>, String, bool)>,
+    extra_tools: Vec<String>,
+}
+
+impl StreamToolCallTracker {
+    fn push_extra(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !self.extra_tools.iter().any(|t| t == trimmed) {
+            self.extra_tools.push(trimmed.to_string());
+        }
+    }
+
+    fn observe(&mut self, v: &serde_json::Value) {
         if v.get("event").and_then(|e| e.as_str()) == Some("step_update")
             && let Some(su) = v.get("step_update")
         {
@@ -753,7 +885,8 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                 let step_idx = su.get("step_index").and_then(|n| n.as_u64());
                 let denied = agy_step_is_permission_denied(su);
                 if let Some(idx) = step_idx
-                    && let Some(existing) = agy_steps
+                    && let Some(existing) = self
+                        .agy_steps
                         .iter_mut()
                         .find(|(i, n, _)| *i == Some(idx) && n == name)
                 {
@@ -761,7 +894,7 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                         existing.2 = true;
                     }
                 } else {
-                    agy_steps.push((step_idx, name.to_string(), denied));
+                    self.agy_steps.push((step_idx, name.to_string(), denied));
                 }
             }
             if let Some(subs) = su
@@ -774,7 +907,7 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                         .get("type_name")
                         .and_then(|s| s.as_str())
                         .unwrap_or("subagent");
-                    push_extra(&format!("subagent:{tname}"));
+                    self.push_extra(&format!("subagent:{tname}"));
                 }
             }
         }
@@ -786,39 +919,54 @@ fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
                 .and_then(|c| c.as_array());
             if let Some(blocks) = content {
                 for b in blocks {
-                    if b.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                    if matches!(
+                        b.get("type").and_then(|t| t.as_str()),
+                        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                    ) {
                         let name = b.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
-                        push_extra(name);
+                        self.push_extra(name);
                     }
                 }
             }
         }
+        extract_candidate_tool_calls(v, &mut self.extra_tools);
     }
 
-    let mut tools = Vec::new();
-    let mut seen_names: Vec<String> = Vec::new();
-    for (_, name, _) in &agy_steps {
-        if !seen_names.iter().any(|n| n == name) {
-            seen_names.push(name.clone());
+    fn finish(self) -> Vec<String> {
+        let mut tools = Vec::new();
+        let mut seen_names: Vec<String> = Vec::new();
+        for (_, name, _) in &self.agy_steps {
+            if !seen_names.iter().any(|n| n == name) {
+                seen_names.push(name.clone());
+            }
         }
-    }
-    for name in seen_names {
-        let all_denied = agy_steps
-            .iter()
-            .filter(|(_, n, _)| n == &name)
-            .all(|(_, _, denied)| *denied);
-        if all_denied {
-            tools.push(format!("{name} (denied)"));
-        } else {
-            tools.push(name);
+        for name in seen_names {
+            let all_denied = self
+                .agy_steps
+                .iter()
+                .filter(|(_, n, _)| n == &name)
+                .all(|(_, _, denied)| *denied);
+            if all_denied {
+                tools.push(format!("{name} (denied)"));
+            } else {
+                tools.push(name);
+            }
         }
-    }
-    for name in extra_tools {
-        if !tools.iter().any(|t| t == &name) {
-            tools.push(name);
+        for name in self.extra_tools {
+            if !tools.iter().any(|t| t == &name) {
+                tools.push(name);
+            }
         }
+        tools
     }
-    tools
+}
+
+fn extract_stream_tool_calls(lines: &[serde_json::Value]) -> Vec<String> {
+    let mut tracker = StreamToolCallTracker::default();
+    for v in lines {
+        tracker.observe(v);
+    }
+    tracker.finish()
 }
 
 pub(super) fn extract_claude_usage(v: &serde_json::Value) -> Option<TokenUsage> {
@@ -969,6 +1117,83 @@ pub fn parse_cli_json_output(raw: &str) -> Result<ParsedCliOutput> {
     parse_cli_json_output_with_mode(raw, true)
 }
 
+fn is_non_terminal_stream_frame(v: &serde_json::Value) -> bool {
+    v.get("type").and_then(|t| t.as_str()).is_some_and(|ty| {
+        matches!(
+            ty,
+            "tool_result"
+                | "tool_use"
+                | "assistant"
+                | "user"
+                | "message"
+                | "system"
+                | "init"
+                | "step_update"
+                | "stream_event"
+                | "content_block_delta"
+                | "thinking"
+                | "turn"
+        )
+    }) || v.get("event").and_then(|e| e.as_str()).is_some_and(|ev| {
+        matches!(
+            ev,
+            "init"
+                | "step_update"
+                | "turn"
+                | "message"
+                | "assistant"
+                | "thinking"
+                | "content_block_delta"
+        )
+    })
+}
+
+fn detect_json_frame_error(v: &serde_json::Value) -> Option<String> {
+    if v.get("event").and_then(|e| e.as_str()) == Some("error")
+        || v.get("type").and_then(|t| t.as_str()) == Some("error")
+    {
+        return Some(extract_stream_error_message(v));
+    }
+    if is_non_terminal_stream_frame(v) {
+        return None;
+    }
+    if v.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
+        let msg = v
+            .get("result")
+            .and_then(|x| x.as_str())
+            .unwrap_or("unknown CLI JSON error");
+        return Some(msg.to_string());
+    }
+    if let Some(res_obj) = v.get("result").and_then(|x| x.as_object())
+        && let Some(status) = res_obj.get("status").and_then(|x| x.as_str())
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        let msg = res_obj
+            .get("error")
+            .and_then(|x| x.as_str())
+            .or_else(|| res_obj.get("response").and_then(|x| x.as_str()))
+            .unwrap_or("unknown agy CLI error");
+        return Some(format!("({status}): {msg}"));
+    }
+    if let Some(status) = v.get("status").and_then(|x| x.as_str())
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        let msg = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.get("response").and_then(|x| x.as_str()))
+            .unwrap_or("unknown CLI JSON error");
+        return Some(format!("({status}): {msg}"));
+    }
+    if v.get("result").is_none()
+        && v.get("response").is_none()
+        && v.get("error").is_some_and(|e| !e.is_null())
+    {
+        return Some(extract_stream_error_message(v));
+    }
+    None
+}
+
 /// Like `parse_cli_json_output`, with an explicit `expects_json` mode derived from whether the CLI
 /// was invoked with `--output-format json|stream-json`. When `expects_json == false`, mixed plain
 /// text that happens to quote a standalone JSON line is returned verbatim instead of being misparsed.
@@ -1000,8 +1225,9 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
         })
         .collect();
     let all_lines_json = !non_empty_lines.is_empty() && parsed_lines.len() == non_empty_lines.len();
+    let has_known_stream_frame = parsed_lines.iter().any(is_known_stream_json_frame);
 
-    if !expects_json && whole_obj.is_none() && !all_lines_json {
+    if !expects_json && whole_obj.is_none() && !all_lines_json && !has_known_stream_frame {
         return Ok(ParsedCliOutput {
             text: raw.to_string(),
             usage: None,
@@ -1009,11 +1235,21 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
             tool_calls: Vec::new(),
         });
     }
-    let tool_calls = extract_stream_tool_calls(&parsed_lines);
+    let mut tool_calls = extract_stream_tool_calls(&parsed_lines);
+    if let Some(ref obj) = whole_obj {
+        extract_candidate_tool_calls(obj, &mut tool_calls);
+        if let Some(err_msg) = detect_json_frame_error(obj) {
+            bail!("CLI driver returned error: {err_msg}");
+        }
+    }
 
     if let Some(err_frame) = parsed_lines.iter().rev().find(|v| {
         v.get("event").and_then(|e| e.as_str()) == Some("error")
             || v.get("type").and_then(|t| t.as_str()) == Some("error")
+            || (!is_non_terminal_stream_frame(v)
+                && v.get("result").is_none()
+                && v.get("response").is_none()
+                && v.get("error").is_some_and(|e| !e.is_null()))
     }) {
         bail!(
             "CLI driver stream returned error: {}",
@@ -1034,6 +1270,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
     });
 
     if let Some(v) = candidate {
+        extract_candidate_tool_calls(&v, &mut tool_calls);
         if v.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
             let msg = v
                 .get("result")
@@ -1123,7 +1360,7 @@ pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<
                 tool_calls,
             });
         }
-    } else if all_lines_json && parsed_lines.iter().any(is_known_stream_json_frame) {
+    } else if has_known_stream_frame {
         bail!("CLI driver stream-json output truncated before terminal result frame");
     }
 
@@ -1673,6 +1910,135 @@ fn build_cli_effective_prompt(
 const MAX_CLI_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PENDING_LINE_BYTES: usize = 256 * 1024;
 
+#[derive(Debug, Default)]
+struct CapturedCliStdout {
+    raw: String,
+    truncated: bool,
+    tool_tracker: StreamToolCallTracker,
+    stream_error: Option<String>,
+    last_result_line: Option<String>,
+    init_model: Option<String>,
+}
+
+fn inspect_stream_json_line(line: &str, cap: &mut CapturedCliStdout) {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return;
+    };
+    if !v.is_object() {
+        return;
+    }
+    if cap.init_model.is_none() {
+        cap.init_model = v
+            .get("init")
+            .and_then(|i| i.get("model"))
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("model").and_then(|m| m.as_str()))
+            .map(str::to_string);
+    }
+    cap.tool_tracker.observe(&v);
+    if let Some(err) = detect_json_frame_error(&v) {
+        cap.stream_error = Some(err);
+    }
+    if v.get("event").and_then(|e| e.as_str()) == Some("result")
+        || v.get("result").is_some()
+        || v.get("response").is_some()
+    {
+        cap.last_result_line = Some(trimmed.to_string());
+    }
+}
+
+async fn read_bounded_cli_stdout<R, F>(
+    mut reader: R,
+    expects_json: bool,
+    mut on_line: F,
+) -> CapturedCliStdout
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&str),
+{
+    use tokio::io::AsyncReadExt;
+    const MAX_SCAN_LINE_BYTES: usize = 2 * 1024 * 1024;
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut cap = CapturedCliStdout::default();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut pending_overflowed = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if !cap.truncated {
+                    let rem = MAX_CLI_STREAM_BYTES.saturating_sub(raw_buf.len());
+                    if n <= rem {
+                        raw_buf.extend_from_slice(slice);
+                    } else {
+                        if rem > 0 {
+                            raw_buf.extend_from_slice(&slice[..rem]);
+                        }
+                        cap.truncated = true;
+                    }
+                }
+                let mut start = 0usize;
+                for (idx, &b) in slice.iter().enumerate() {
+                    if b == b'\n' {
+                        let seg = &slice[start..=idx];
+                        if pending.len() < MAX_SCAN_LINE_BYTES {
+                            let take = (MAX_SCAN_LINE_BYTES - pending.len()).min(seg.len());
+                            pending.extend_from_slice(&seg[..take]);
+                            if take < seg.len() {
+                                pending_overflowed = true;
+                            }
+                        } else {
+                            pending_overflowed = true;
+                        }
+                        let line = String::from_utf8_lossy(&pending);
+                        if expects_json && !pending_overflowed {
+                            inspect_stream_json_line(&line, &mut cap);
+                        }
+                        let mut preview_len = line.len().min(MAX_PENDING_LINE_BYTES);
+                        while preview_len > 0 && !line.is_char_boundary(preview_len) {
+                            preview_len -= 1;
+                        }
+                        on_line(&line[..preview_len]);
+                        pending.clear();
+                        pending_overflowed = false;
+                        start = idx + 1;
+                    }
+                }
+                if start < n {
+                    let rem = MAX_SCAN_LINE_BYTES.saturating_sub(pending.len());
+                    let take = rem.min(n - start);
+                    if take > 0 {
+                        pending.extend_from_slice(&slice[start..start + take]);
+                    }
+                    if take < n - start {
+                        pending_overflowed = true;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        let line = String::from_utf8_lossy(&pending);
+        if expects_json && !pending_overflowed {
+            inspect_stream_json_line(&line, &mut cap);
+        }
+        let mut preview_len = line.len().min(MAX_PENDING_LINE_BYTES);
+        while preview_len > 0 && !line.is_char_boundary(preview_len) {
+            preview_len -= 1;
+        }
+        on_line(&line[..preview_len]);
+    }
+    cap.raw = String::from_utf8_lossy(&raw_buf).into_owned();
+    cap
+}
+
 pub(super) async fn read_bounded_stream<R, F>(mut reader: R, mut on_line: F) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -1729,6 +2095,36 @@ where
     String::from_utf8_lossy(&raw_buf).into_owned()
 }
 
+fn parse_captured_cli_stdout(
+    stdout_cap: CapturedCliStdout,
+    expects_json: bool,
+    bin: &str,
+) -> Result<(ParsedCliOutput, String)> {
+    if expects_json && let Some(err_msg) = stdout_cap.stream_error {
+        bail!("CLI driver `{bin}` returned stream error: {err_msg}");
+    }
+    let parsed = if expects_json && stdout_cap.truncated {
+        let Some(ref last_line) = stdout_cap.last_result_line else {
+            bail!(
+                "CLI driver `{bin}` stdout exceeded {MAX_CLI_STREAM_BYTES} byte cap and was truncated before a terminal result frame"
+            );
+        };
+        let mut p = parse_cli_json_output_with_mode(last_line, true)?;
+        if p.model.is_none() {
+            p.model = stdout_cap.init_model;
+        }
+        for tc in stdout_cap.tool_tracker.finish() {
+            if !p.tool_calls.iter().any(|t| t == &tc) {
+                p.tool_calls.push(tc);
+            }
+        }
+        p
+    } else {
+        parse_cli_json_output_with_mode(&stdout_cap.raw, expects_json)?
+    };
+    Ok((parsed, stdout_cap.raw))
+}
+
 /// Compute ambient environment variable names to strip from `DriverRole::Referee` CLI spawns so
 /// workspace paths, git/direnv/venv state, terminal session metadata, and unrelated provider or
 /// host secrets cannot leak into blind referee subprocesses while preserving active Bedrock/Vertex
@@ -1767,7 +2163,10 @@ where
     let keep_claude_vertex = family == CliFamily::Claude && opts.allow_api_billing && vertex_active;
     let mut out = Vec::new();
     for key in ambient_keys {
-        if key == super::COOK_WORKER_ENV || key.starts_with("AUTOCRANK_SHIM_") {
+        if key == super::COOK_WORKER_ENV
+            || key == super::COOK_WORKTREE_ENV
+            || key.starts_with("AUTOCRANK_SHIM_")
+        {
             continue;
         }
         let strip_general = EXACT_SCRUB.contains(&key.as_str())
@@ -1891,6 +2290,12 @@ pub(super) async fn invoke_cli_driver_streaming(
     for (k, v) in &prep.env_overrides {
         command.env(k, v);
     }
+    if opts.cook_worker {
+        let wt_canon = effective_cwd
+            .canonicalize()
+            .unwrap_or_else(|_| effective_cwd.to_path_buf());
+        command.env(super::COOK_WORKTREE_ENV, wt_canon);
+    }
     if prep.stdin_prompt {
         command.stdin(Stdio::piped());
     } else {
@@ -1941,9 +2346,10 @@ pub(super) async fn invoke_cli_driver_streaming(
 
     let out_tx = log_tx.cloned();
     let family_str = family.as_str().to_string();
+    let expects_json = prep.expects_json;
     let stdout_task = tokio::spawn(async move {
         let mut summarizer = StreamSummarizer::default();
-        read_bounded_stream(stdout, |line| {
+        read_bounded_cli_stdout(stdout, expects_json, |line| {
             if let Some(ref tx) = out_tx {
                 for summary in summarizer.summarize_stdout_line(&family_str, line) {
                     let _ = tx.send(summary);
@@ -2030,7 +2436,7 @@ pub(super) async fn invoke_cli_driver_streaming(
             .ok()
     };
 
-    let (stdin_err, raw_stdout, raw_stderr) = match drained {
+    let (stdin_err, stdout_cap, raw_stderr) = match drained {
         Some(res) => {
             pg_guard.disarm();
             res
@@ -2058,7 +2464,7 @@ pub(super) async fn invoke_cli_driver_streaming(
         let err_detail = if !raw_stderr.trim().is_empty() {
             raw_stderr
         } else {
-            raw_stdout.chars().take(1500).collect()
+            stdout_cap.raw.chars().take(1500).collect()
         };
         bail!(
             "CLI driver `{}` exited {:?}:\n{}",
@@ -2067,7 +2473,8 @@ pub(super) async fn invoke_cli_driver_streaming(
             err_detail
         );
     }
-    let parsed = parse_cli_json_output_with_mode(&raw_stdout, prep.expects_json)?;
+    let (parsed, _raw_stdout) =
+        parse_captured_cli_stdout(stdout_cap, prep.expects_json, &prep.bin)?;
     if opts.role == DriverRole::Referee && !parsed.tool_calls.is_empty() {
         prep.policy_flags.push("referee_tool_call_detected".into());
         prep.warnings.push(format!(
@@ -2086,6 +2493,6 @@ pub(super) async fn invoke_cli_driver_streaming(
         warnings: prep.warnings,
         policy_flags: prep.policy_flags,
         #[cfg(test)]
-        raw_stdout: Some(raw_stdout),
+        raw_stdout: Some(_raw_stdout),
     })
 }

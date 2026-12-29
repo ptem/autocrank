@@ -19,9 +19,29 @@ pub(crate) struct GitDirs {
     pub worktree_root: PathBuf,
 }
 
+fn read_small_regular_file_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() || md.len() > max_bytes {
+        return None;
+    }
+    let f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| !md.file_type().is_symlink() && md.is_dir())
+}
+
 /// Pure-Rust zero-subprocess resolution of `(git_dir, common_dir, worktree_root)` walking upward from `start`.
-/// Supports standard repositories, linked Git worktrees, submodules, and workspace subdirectories.
+/// Supports standard repositories, linked Git worktrees, submodules, and workspace subdirectories,
+/// while refusing symlinked `.git`, `gitdir`, or `commondir` targets.
 pub(crate) fn resolve_git_dirs(start: &Path) -> Option<GitDirs> {
+    const MAX_GIT_PTR_BYTES: u64 = 64 * 1024;
     let mut cur = if start.is_absolute() {
         start.to_path_buf()
     } else {
@@ -31,52 +51,168 @@ pub(crate) fn resolve_git_dirs(start: &Path) -> Option<GitDirs> {
     };
     loop {
         let dot_git = cur.join(".git");
-        if dot_git.is_dir() {
-            return Some(GitDirs {
-                git_dir: dot_git.clone(),
-                common_dir: dot_git,
-                worktree_root: cur,
-            });
-        }
-        if dot_git.is_file() {
-            let raw = fs::read_to_string(&dot_git).ok()?;
-            let line = raw
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("gitdir:"))?
-                .trim();
-            if line.is_empty() {
+        if let Ok(md) = fs::symlink_metadata(&dot_git) {
+            if md.file_type().is_symlink() {
                 return None;
             }
-            let p = PathBuf::from(line);
-            let git_dir = if p.is_absolute() { p } else { cur.join(p) };
-            let commondir_file = git_dir.join("commondir");
-            let common_dir = if commondir_file.is_file()
-                && let Ok(cd_raw) = fs::read_to_string(&commondir_file)
-            {
-                let trimmed = cd_raw.trim();
-                if trimmed.is_empty() {
-                    git_dir.clone()
-                } else {
-                    let cd_path = PathBuf::from(trimmed);
-                    if cd_path.is_absolute() {
-                        cd_path
-                    } else {
-                        git_dir.join(cd_path)
-                    }
+            if md.is_dir() {
+                return Some(GitDirs {
+                    git_dir: dot_git.clone(),
+                    common_dir: dot_git,
+                    worktree_root: cur,
+                });
+            }
+            if md.is_file() {
+                let raw = read_small_regular_file_utf8(&dot_git, MAX_GIT_PTR_BYTES)?;
+                let line = raw
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+                    .trim();
+                if line.is_empty() {
+                    return None;
                 }
-            } else {
-                git_dir.clone()
-            };
-            return Some(GitDirs {
-                git_dir,
-                common_dir,
-                worktree_root: cur,
-            });
+                let p = PathBuf::from(line);
+                let git_dir = if p.is_absolute() { p } else { cur.join(p) };
+                if !is_real_non_symlink_dir(&git_dir) {
+                    return None;
+                }
+                let commondir_file = git_dir.join("commondir");
+                let common_dir = match fs::symlink_metadata(&commondir_file) {
+                    Ok(cmd_md) if !cmd_md.file_type().is_symlink() && cmd_md.is_file() => {
+                        let cd_raw =
+                            read_small_regular_file_utf8(&commondir_file, MAX_GIT_PTR_BYTES)?;
+                        let trimmed = cd_raw.trim();
+                        if trimmed.is_empty() {
+                            git_dir.clone()
+                        } else {
+                            let cd_path = PathBuf::from(trimmed);
+                            let resolved = if cd_path.is_absolute() {
+                                cd_path
+                            } else {
+                                git_dir.join(cd_path)
+                            };
+                            if !is_real_non_symlink_dir(&resolved) {
+                                return None;
+                            }
+                            resolved
+                        }
+                    }
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+                    Err(_) => return None,
+                };
+                return Some(GitDirs {
+                    git_dir,
+                    common_dir,
+                    worktree_root: cur,
+                });
+            }
+            return None;
         }
         if !cur.pop() {
             return None;
         }
     }
+}
+
+/// Verify that a linked Cook/Swarm worktree's `.git` pointer file has not been swapped,
+/// symlinked, or redirected outside `<expected_common_dir>/worktrees/<name>`, and that no
+/// worker-planted per-worktree `config` or symlinked `hooks` exist inside that worktree gitdir.
+pub(crate) fn verify_linked_worktree_dot_git(
+    wt_dir: &Path,
+    expected_common_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    const MAX_GIT_PTR_BYTES: u64 = 64 * 1024;
+    let dot_git = wt_dir.join(".git");
+    let md = fs::symlink_metadata(&dot_git).map_err(|e| {
+        anyhow::anyhow!(
+            "linked worktree `{}` missing `.git` pointer file ({e})",
+            wt_dir.display()
+        )
+    })?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        anyhow::bail!(
+            "refusing tampered linked worktree `{}`: `.git` must be a regular pointer file",
+            wt_dir.display()
+        );
+    }
+    let raw = read_small_regular_file_utf8(&dot_git, MAX_GIT_PTR_BYTES).ok_or_else(|| {
+        anyhow::anyhow!(
+            "refusing unreadable or oversized `.git` pointer file in `{}`",
+            wt_dir.display()
+        )
+    })?;
+    let line = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing malformed `.git` pointer file in `{}` (missing `gitdir:`)",
+                wt_dir.display()
+            )
+        })?;
+    let raw_target = PathBuf::from(line);
+    let resolved = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        wt_dir.join(raw_target)
+    };
+    if !is_real_non_symlink_dir(&resolved) {
+        anyhow::bail!(
+            "refusing tampered linked worktree `{}`: `gitdir` target `{}` is not a real directory",
+            wt_dir.display(),
+            resolved.display()
+        );
+    }
+    let git_dir_canon = resolved.canonicalize().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to canonicalize worktree gitdir `{}`: {e}",
+            resolved.display()
+        )
+    })?;
+    let expected_worktrees_dir = expected_common_dir
+        .canonicalize()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "failed to canonicalize expected git common_dir `{}`: {e}",
+                expected_common_dir.display()
+            )
+        })?
+        .join("worktrees");
+    if git_dir_canon.parent() != Some(expected_worktrees_dir.as_path()) {
+        anyhow::bail!(
+            "refusing tampered linked worktree `{}`: `.git` points to `{}` instead of `{}`",
+            wt_dir.display(),
+            git_dir_canon.display(),
+            expected_worktrees_dir.display()
+        );
+    }
+    if fs::symlink_metadata(git_dir_canon.join("hooks")).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!(
+            "refusing symlinked `hooks` inside worktree gitdir `{}`",
+            git_dir_canon.display()
+        );
+    }
+    for cfg_name in ["config", "config.worktree"] {
+        let cfg_p = git_dir_canon.join(cfg_name);
+        if let Ok(cfg_md) = fs::symlink_metadata(&cfg_p) {
+            if cfg_md.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing symlinked `{cfg_name}` inside worktree gitdir `{}`",
+                    git_dir_canon.display()
+                );
+            }
+            if cfg_name == "config" {
+                anyhow::bail!(
+                    "refusing unexpected per-worktree `config` file inside `{}`",
+                    git_dir_canon.display()
+                );
+            }
+        }
+    }
+    Ok(git_dir_canon)
 }
 
 /// When `ws_root` is inside a linked Git worktree (such as `cook`/`swarm`), resolve the
@@ -174,18 +310,39 @@ pub(crate) fn detect_in_progress_git_op(git_dir: &Path) -> Option<String> {
 
 /// Append `pattern` to the repository's local `info/exclude` file (supporting linked worktrees
 /// and concurrent in-process writers via an append-only mutex-serialized write instead of `O_TRUNC`).
+/// Refuses symlinked `.git`, `info`, or `info/exclude` targets.
 pub(crate) fn ensure_git_info_exclude_entry(ws_root: &Path, pattern: &str) {
     static EXCLUDE_LOCK: Mutex<()> = Mutex::new(());
-    let Some(exclude) =
-        resolve_git_dirs(ws_root).map(|d| d.common_dir.join("info").join("exclude"))
-    else {
+    let Some(dirs) = resolve_git_dirs(ws_root) else {
         return;
     };
-    let _guard = EXCLUDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = exclude.parent() {
-        let _ = fs::create_dir_all(parent);
+    if !is_real_non_symlink_dir(&dirs.common_dir) {
+        return;
     }
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
+    let info_dir = dirs.common_dir.join("info");
+    let exclude = info_dir.join("exclude");
+    let _guard = EXCLUDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match fs::symlink_metadata(&info_dir) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {}
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fs::create_dir(&info_dir).is_err() {
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    let existing = match fs::symlink_metadata(&exclude) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_file() => {
+            match read_small_regular_file_utf8(&exclude, 1024 * 1024) {
+                Some(s) => s,
+                None => return,
+            }
+        }
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     if existing.lines().any(|l| l.trim() == pattern) {
         return;
     }
@@ -483,6 +640,8 @@ pub(crate) fn git_readonly_cmd(dir: &Path) -> Command {
         "core.hooksPath=/dev/null",
         "-c",
         "core.pager=cat",
+        "-c",
+        "protocol.ext.allow=never",
         "-C",
     ])
     .arg(dir)
@@ -502,6 +661,8 @@ pub(crate) fn git_readonly_tokio_cmd(dir: &Path) -> tokio::process::Command {
         "core.hooksPath=/dev/null",
         "-c",
         "core.pager=cat",
+        "-c",
+        "protocol.ext.allow=never",
         "-C",
     ])
     .arg(dir)
@@ -523,41 +684,10 @@ impl GitOutput {
     }
 }
 
-fn is_readonly_git_subcommand(args: &[&str]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i];
-        if tok == "-c" || tok == "-C" {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return matches!(
-            tok,
-            "status"
-                | "diff"
-                | "show"
-                | "rev-parse"
-                | "ls-files"
-                | "log"
-                | "cat-file"
-                | "merge-base"
-                | "ls-tree"
-                | "rev-list"
-                | "symbolic-ref"
-                | "for-each-ref"
-                | "config"
-        );
-    }
-    false
-}
-
-/// Canonical non-interactive async `git` runner: disables path quoting and terminal prompts,
-/// disables hooks/fsmonitor/external diff on read-only subcommands, sets
-/// `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` when unset, and enables `kill_on_drop(true)`
+/// Canonical non-interactive async `git` runner: disables path quoting, terminal prompts,
+/// repo-local hooks (`core.hooksPath=/dev/null`), fsmonitor (`core.fsmonitor=false`), pagers,
+/// `ext::` protocol transport, and external diff/textconv helpers on `diff`/`show`/`log`.
+/// Sets `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` when unset and enables `kill_on_drop(true)`
 /// whenever a timeout is supplied so cancelled or timed-out subprocesses are never orphaned.
 pub(crate) async fn run_git_raw(
     root: &Path,
@@ -565,23 +695,31 @@ pub(crate) async fn run_git_raw(
     timeout_secs: Option<u64>,
 ) -> anyhow::Result<GitOutput> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["-c", "core.quotePath=false"]);
-    if is_readonly_git_subcommand(args) {
-        cmd.args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
-        ]);
-    }
-    if args.first() == Some(&"diff") {
-        cmd.arg("diff");
-        if !args.contains(&"--no-ext-diff") {
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    if let Some(&sub) = args.first()
+        && matches!(sub, "diff" | "show" | "log")
+    {
+        cmd.arg(sub);
+        let pre_dash = args[1..]
+            .iter()
+            .position(|a| *a == "--")
+            .map(|idx| &args[1..1 + idx])
+            .unwrap_or(&args[1..]);
+        if !pre_dash.contains(&"--no-ext-diff") {
             cmd.arg("--no-ext-diff");
         }
-        if !args.contains(&"--no-textconv") {
+        if !pre_dash.contains(&"--no-textconv") {
             cmd.arg("--no-textconv");
         }
         cmd.args(&args[1..]);
@@ -611,7 +749,7 @@ pub(crate) async fn run_git_raw(
     })
 }
 
-/// Read raw bytes from `git show <spec>` with repo-local hooks and fsmonitor disabled.
+/// Read raw bytes from `git show <spec>` with repo-local hooks, fsmonitor, ext-diff, and textconv disabled.
 pub(crate) async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
@@ -621,7 +759,12 @@ pub(crate) async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8
         "core.hooksPath=/dev/null",
         "-c",
         "core.pager=cat",
+        "-c",
+        "protocol.ext.allow=never",
         "show",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--end-of-options",
         spec,
     ])
     .current_dir(root)
@@ -902,5 +1045,88 @@ mod tests {
             count_behind_ref_async(repo, "refs/heads/does-not-exist").await,
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_git_raw_blocks_hooks_and_worktree_dot_git_verifier_catches_tampering() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main");
+        fs::create_dir_all(&main_repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git(&main_repo, &["init", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test"]);
+        git(&main_repo, &["config", "user.email", "test@example.com"]);
+        git(&main_repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(main_repo.join("a.txt"), "one\n").unwrap();
+        git(&main_repo, &["add", "."]);
+        git(&main_repo, &["commit", "-m", "init"]);
+
+        // Plant a hostile pre-commit hook that would write a marker file if executed.
+        let marker = tmp.path().join("hook-ran.txt");
+        let hook_p = main_repo.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook_p.parent().unwrap()).unwrap();
+        fs::write(
+            &hook_p,
+            format!("#!/bin/sh\necho pwned > {}\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook_p, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(main_repo.join("a.txt"), "two\n").unwrap();
+        assert!(
+            run_git_raw(&main_repo, &["add", "a.txt"], Some(10))
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            run_git_raw(&main_repo, &["commit", "-m", "second"], Some(10))
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            !marker.exists(),
+            "run_git_raw must disable repo-local pre-commit hooks on mutating commits"
+        );
+
+        // Linked worktree verification succeeds on untampered worktree, fails on planted config or redirect.
+        let wt = tmp.path().join("wt");
+        git(
+            &main_repo,
+            &["worktree", "add", "-b", "cook/t1/1", wt.to_str().unwrap()],
+        );
+        let main_git = main_repo.join(".git");
+        let wt_gitdir = verify_linked_worktree_dot_git(&wt, &main_git).unwrap();
+        fs::write(wt_gitdir.join("config"), "[core]\nhooksPath = /tmp\n").unwrap();
+        assert!(
+            verify_linked_worktree_dot_git(&wt, &main_git).is_err(),
+            "unexpected per-worktree config file must be rejected"
+        );
+        fs::remove_file(wt_gitdir.join("config")).unwrap();
+        assert!(verify_linked_worktree_dot_git(&wt, &main_git).is_ok());
+
+        let fake_dir = tmp.path().join("fake-gitdir");
+        fs::create_dir_all(&fake_dir).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", fake_dir.display())).unwrap();
+        assert!(
+            verify_linked_worktree_dot_git(&wt, &main_git).is_err(),
+            "redirected .git pointer outside expected worktrees dir must be rejected"
+        );
+
+        // Symlinked .git is refused by resolve_git_dirs.
+        let sym_repo = tmp.path().join("sym-repo");
+        fs::create_dir_all(&sym_repo).unwrap();
+        std::os::unix::fs::symlink(&main_git, sym_repo.join(".git")).unwrap();
+        assert!(resolve_git_dirs(&sym_repo).is_none());
     }
 }

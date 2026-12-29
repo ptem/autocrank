@@ -983,6 +983,14 @@ pub fn validate_manual_referee_input(
             "reviewer prefix `driver:` is reserved for automated blind referee runs (`autocrank referee run`); omit `driver:` for manual records"
         );
     }
+    if reviewer_trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("precheck:"))
+    {
+        bail!(
+            "reviewer prefix `precheck:` is reserved for deterministic referee pre-checks; choose a human or model reviewer identifier"
+        );
+    }
     if verdict == RefereeVerdict::Pass {
         let td = ws
             .threads

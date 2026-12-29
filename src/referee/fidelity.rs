@@ -1410,11 +1410,23 @@ pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
         &[],
         &[
             ("CHANGES", "CHANGES"),
+            ("CHANGE", "CHANGES"),
             ("ABSTAIN_REASON", "ABSTAIN_REASON"),
             ("SUMMARY", "SUMMARY"),
         ],
         true,
     );
+    if parsed_fields.had_unclosed_fence {
+        bail!("unclosed/truncated `autocrank-fidelity` fence in fidelity audit output");
+    }
+    if parsed_fields.had_unclosed_inner_fence {
+        bail!("unclosed inner code fence inside `autocrank-fidelity` block");
+    }
+    if !parsed_fields.used_fence {
+        bail!(
+            "missing closed ```autocrank-fidelity fence in fidelity audit output (unfenced prose verdicts are rejected)"
+        );
+    }
 
     let verdict = super::parse_unique_verdict(
         &parsed_fields.verdicts,
@@ -1425,6 +1437,19 @@ pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
                 .ok_or_else(|| anyhow!("invalid or hedged fidelity `VERDICT:` value `{rest}`"))
         },
     )?;
+
+    if verdict == FidelityVerdict::Equivalent && parsed_fields.has_trailing_verdict_headers {
+        bail!(
+            "early-closed or malformed `autocrank-fidelity` fence: verdict/finding header found after closing fence"
+        );
+    }
+    if verdict == FidelityVerdict::Equivalent
+        && let Some(stray) = parsed_fields.stray_after_verdict.first()
+    {
+        bail!(
+            "unrecognized content after `VERDICT: EQUIVALENT` before a known section header: `{stray}`"
+        );
+    }
 
     let change_lines = parsed_fields.sections.remove("CHANGES").unwrap_or_default();
     let abstain_lines = parsed_fields

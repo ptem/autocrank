@@ -3517,3 +3517,128 @@ fn referee_cli_env_scrubbing_and_codex_gemini_isolation_warnings() {
             .any(|w| w.contains("gemini-cli") && w.contains("--approval-mode plan"))
     );
 }
+
+#[test]
+fn cli_driver_hardening_catches_tool_calls_pretty_errors_truncation_and_agy_settings_bypass() {
+    // 1. Gemini stats.tools.totalCalls, Claude server_tool_use / mcp_tool_use / num_turns / permission_denials.
+    let gem_tools = r#"{"response":"VERDICT: PASS","stats":{"tools":{"totalCalls":2,"byName":{"read_file":{"count":2}}}}}"#;
+    let gp = parse_cli_json_output_with_mode(gem_tools, true).unwrap();
+    assert!(gp.tool_calls.iter().any(|t| t == "read_file"), "{gp:?}");
+
+    let claude_srv = concat!(
+        r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","name":"web_search"},{"type":"mcp_tool_use","name":"mcp_read"}]}}"#,
+        "\n",
+        r#"{"type":"result","result":"VERDICT: PASS"}"#
+    );
+    let cp = parse_cli_json_output_with_mode(claude_srv, true).unwrap();
+    assert!(cp.tool_calls.iter().any(|t| t == "web_search"), "{cp:?}");
+    assert!(cp.tool_calls.iter().any(|t| t == "mcp_read"), "{cp:?}");
+
+    let claude_turns = r#"{"type":"result","result":"VERDICT: PASS","num_turns":3,"permission_denials":[{"tool_name":"Bash"}]}"#;
+    let ctp = parse_cli_json_output_with_mode(claude_turns, true).unwrap();
+    assert!(ctp.tool_calls.iter().any(|t| t.contains("Bash")), "{ctp:?}");
+    assert!(
+        ctp.tool_calls.iter().any(|t| t.contains("multi_turn")),
+        "{ctp:?}"
+    );
+
+    // 2. Claude `--tools Read,Bash` must NOT stamp `locked_down_referee`.
+    let ref_opts = InvokeOptions {
+        role: DriverRole::Referee,
+        ..Default::default()
+    };
+    let claude_open = prepare_cli_invocation(
+        &["claude".into(), "--tools".into(), "Read,Bash".into()],
+        true,
+        &ref_opts,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !claude_open
+            .policy_flags
+            .contains(&"locked_down_referee".to_string())
+    );
+
+    // 3. Mid-line truncated stream-json & pretty-printed / Gemini JSON error objects fail closed.
+    let truncated_mid =
+        "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"thought\"}}\n{\"event\":\"res";
+    assert!(parse_cli_json_output_with_mode(truncated_mid, true).is_err());
+
+    let pretty_err = "{\n  \"type\": \"error\",\n  \"error\": { \"message\": \"Rate limit\" }\n}";
+    assert!(parse_cli_json_output_with_mode(pretty_err, true).is_err());
+
+    let gemini_err = r#"{"error":{"type":"Error","message":"Quota exceeded"}}"#;
+    assert!(parse_cli_json_output_with_mode(gemini_err, true).is_err());
+
+    // 4. `agy --settings` BYOK billing guard & referee lockdown override.
+    let byok_drv = DriverConfig::Cli {
+        cmd: vec![
+            "agy".into(),
+            "--settings".into(),
+            r#"{"modelProvider":"gemini"}"#.into(),
+        ],
+        stdin_prompt: true,
+        model_family: None,
+    };
+    assert!(enforce_driver_billing_policy(&byok_drv, false).is_err());
+
+    let agy_ref = prepare_cli_invocation(
+        &[
+            "agy".into(),
+            "--settings".into(),
+            r#"{"toolPermission":"auto"}"#.into(),
+        ],
+        true,
+        &ref_opts,
+        false,
+    )
+    .unwrap();
+    assert!(
+        agy_ref
+            .args
+            .iter()
+            .any(|a| a == cli::AGY_REFEREE_LOCKDOWN_SETTINGS),
+        "must inject lockdown settings: {:?}",
+        agy_ref.args
+    );
+    assert!(
+        !agy_ref.args.iter().any(|a| a.contains("auto")),
+        "must strip custom --settings in referee role: {:?}",
+        agy_ref.args
+    );
+
+    // 5. Explicit empty `--tools ""` / `--setting-sources ""` still counts as locked_down_referee.
+    let claude_explicit_empty = prepare_cli_invocation(
+        &[
+            "claude".into(),
+            "--tools".into(),
+            String::new(),
+            "--setting-sources".into(),
+            String::new(),
+        ],
+        true,
+        &ref_opts,
+        false,
+    )
+    .unwrap();
+    assert!(
+        claude_explicit_empty
+            .policy_flags
+            .contains(&"locked_down_referee".to_string()),
+        "explicit empty --tools/--setting-sources must preserve locked_down_referee: {:?}",
+        claude_explicit_empty.policy_flags
+    );
+
+    // 6. Mid-stream Gemini `tool_result` frame with `status: "error"` must NOT abort a successful run.
+    let gemini_tool_err_then_ok = concat!(
+        r#"{"type":"init","model":"gemini-2.5-pro"}"#,
+        "\n",
+        r#"{"type":"tool_result","tool_id":"t1","status":"error","output":"grep exited 1"}"#,
+        "\n",
+        r#"{"type":"result","status":"SUCCESS","response":"Final verified answer"}"#,
+        "\n"
+    );
+    let parsed_g = parse_cli_json_output_with_mode(gemini_tool_err_then_ok, true).unwrap();
+    assert_eq!(parsed_g.text, "Final verified answer");
+}
