@@ -6,12 +6,12 @@
   </picture>
 </p>
 
-`autocrank` is a local application (CLI and browser) for deconstructing existing papers and working on new math. It keeps you honest whether you write by hand, run scripts, pair with a coding agent, or automate your work more aggressively.
+`autocrank` is a local application (CLI and browser) for deconstructing existing papers and working on new math. It keeps you honest whether you write by hand, run scripts, pair with a coding agent, or automate your work more aggressively. Everything works locally without AI, Nix, or Lean.
 
 Every claim in `autocrank` is hashed against its dependencies, notation, and references. If any hash-breaking changes upstream of it occur, any dependents will automatically be flagged stale.
 
 <p align="center">
-  <img alt="autocrank card view showing a locked theorem statement, proof, unhashed notes, and a bound Lean 4 check" src="./docs/images/workbench-dark.png" width="960" />
+  <img alt="autocrank Card modal in dark mode showing the Discrete Cheeger inequality, a locked statement, passing Lean 4 and Python check scripts, prerequisites, and conventions" src="./docs/images/workbench-dark.png" width="960" />
 </p>
 
 ## Why?
@@ -24,13 +24,11 @@ Plenty of mathematics work is routine enough to hand to scripts or an agent. `au
 
 An `autocrank` project is a standard git repository which splits claims, definitions, examples, and dead ends into plain Markdown files. Notes and scratch files are not hashed alongside statements and their dependencies or references.
 
-Verbatim excerpts of theorems are tied to their source pages from papers, PDFs, or offline reference packs (which we call spools). Human-only approval gates cover manual PDF excerpt verification and dismissing scan flags (exact arXiv `.tex` theorem matches verify automatically). To rigorously check a paper before using its results, you may unpack its results into cards to audit or reprove yourself (or with the assistance of an LLM).
+Verbatim excerpts of theorems are tied to their source pages from papers, PDFs, or offline reference packs (which we call spools, for large corpora such as the Stacks Project). Human-only approval gates cover manual PDF excerpt verification and dismissing scan flags, while exact arXiv `.tex` theorem matches verify automatically. To rigorously check a paper before using its results, you may unpack its results into cards to audit or reprove yourself (or with the assistance of an LLM).
 
-To prevent agents altering your work and weakening a claim needlessly, statements within cards can be locked. Every thread card (`CLAIM`, `DEF`, `EX`, `DEAD`) can have associated computational or formal checks (Python, Lean, etc.), and you can run blind referees which write to receipts bound to that card's current hash.
+To prevent agents altering your work and weakening a claim needlessly, statements within cards can be locked. Every thread card (`CLAIM`, `DEF`, `EX`, `DEAD`) can have associated computational or formal checks (Python, Sage, PARI/GP, Lean 4, etc.), and you can send a proof to a fresh LLM session stripped of your notes (a blind referee) whose receipt is bound to that card's current hash.
 
-Until a scratch is worth being promoted into formal claims or definitions, exploratory work and scripts stay within your Lab notes.
-
-Cards can also be used to assist in writing LaTeX/Typst drafts, either for notes or publication, with intelligent flagging of missing dependencies or epistemic issues.
+Until a scratch is worth promoting into formal claims or definitions, exploratory work and probe scripts stay within your Lab notes. Cards can also point into labeled theorems in an existing `.tex` or `.typ` file, or be assembled into LaTeX or Typst drafts where missing prerequisites and unverified claims are flagged automatically.
 
 ```markdown
 +++
@@ -50,7 +48,7 @@ Working intuition here stays outside the hash.
 ```
 
 <p align="center">
-  <img alt="autocrank dependency board showing threads, stale cards, and red blocker edges propagating downstream" src="./docs/images/crank-board-workspace.png" width="960" />
+  <img alt="autocrank dependency board showing threads, stale cards, red blocker edges, and rendered KaTeX in the preview drawer" src="./docs/images/crank-board-workspace.png" width="960" />
 </p>
 
 *The Board tracks dependencies across threads and flags downstream cards whenever something upstream changes or needs attention.*
@@ -85,17 +83,14 @@ autocrank next                           # list unblocked cards ready for work
 
 From there you can work by hand, paste card context into a web chat, or point your coding agent at the folder (`autocrank init` writes `AGENTS.md`, skills, and hooks automatically).
 
-See [Getting started](./docs/getting-started.md) for source builds, optional math tools (`autocrank doctor`), background serving, and upgrades.
+See [Getting started](./docs/getting-started.md) for a short worked example, or the [Config reference](./docs/ref-config.md) for Nix tools, Cargo builds, and upgrades.
 
 ## Docs
 
-Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocrank/)** (source in [`docs/`](./docs/index.md)):
+Full guides and reference pages are hosted at **[ptem.github.io/autocrank](https://ptem.github.io/autocrank/)** (source in [`docs/`](./docs/index.md)):
 
-- [Overview](./docs/index.md) and [Getting started](./docs/getting-started.md)
-- [Cards & sources](./docs/cards.md) and [Spools](./docs/spools.md)
-- [Workflows](./docs/workflows.md) and [The web app](./docs/workbench.md)
-- [Working with agents](./docs/agents.md) and [Team workflow & sharing](./docs/sharing.md)
-- [CLI reference](./docs/cli-reference.md)
+- Guides: [Overview](./docs/index.md), [Getting started](./docs/getting-started.md), [Cards & sources](./docs/cards.md), [Workflows](./docs/workflows.md), [Web app](./docs/workbench.md), [Agents](./docs/agents.md), [Sharing & sync](./docs/sharing.md)
+- Reference: [CLI reference](./docs/cli-reference.md), [States & gates](./docs/ref-states.md), [Config & permissions](./docs/ref-config.md), [Hosting & CI](./docs/ref-hosting.md), [Spool format](./docs/ref-spools.md)
 
 ## License
 

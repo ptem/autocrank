@@ -5,14 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARGO_TOML="$ROOT/Cargo.toml"
 CARGO_LOCK="$ROOT/Cargo.lock"
 GETTING_STARTED="$ROOT/docs/getting-started.md"
-SHARING_DOC="$ROOT/docs/sharing.md"
+HOSTING_DOC="$ROOT/docs/ref-hosting.md"
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/bump-version.sh [--check | <X.Y.Z>]
 
 Modes:
-  --check     Verify Cargo.toml, Cargo.lock, docs/getting-started.md, and docs/sharing.md agree on version.
+  --check     Verify Cargo.toml, Cargo.lock, docs/getting-started.md, and docs/ref-hosting.md agree on version.
   <X.Y.Z>     Bump autocrank version across Cargo.toml, Cargo.lock, and docs pins, then run --check.
 EOF
 }
@@ -64,20 +64,20 @@ check_parity() {
     errs=1
   fi
 
-  if ! grep -q "AUTOCRANK_VERSION: v${ver}" "$SHARING_DOC"; then
-    echo "FAIL: docs/sharing.md missing AUTOCRANK_VERSION: v${ver}" >&2
+  if ! grep -q "AUTOCRANK_VERSION: v${ver}" "$HOSTING_DOC"; then
+    echo "FAIL: docs/ref-hosting.md missing AUTOCRANK_VERSION: v${ver}" >&2
     errs=1
   fi
-  if ! grep -q "/ptem/autocrank/v${ver}/install.sh" "$SHARING_DOC"; then
-    echo "FAIL: docs/sharing.md missing /ptem/autocrank/v${ver}/install.sh" >&2
+  if ! grep -q "/ptem/autocrank/v${ver}/install.sh" "$HOSTING_DOC"; then
+    echo "FAIL: docs/ref-hosting.md missing /ptem/autocrank/v${ver}/install.sh" >&2
     errs=1
   fi
-  if grep -oE 'AUTOCRANK_VERSION: v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?' "$SHARING_DOC" | grep -qv "^AUTOCRANK_VERSION: v${ver}$"; then
-    echo "FAIL: docs/sharing.md has mismatched AUTOCRANK_VERSION pin(s)" >&2
+  if grep -oE 'AUTOCRANK_VERSION: v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?' "$HOSTING_DOC" | grep -qv "^AUTOCRANK_VERSION: v${ver}$"; then
+    echo "FAIL: docs/ref-hosting.md has mismatched AUTOCRANK_VERSION pin(s)" >&2
     errs=1
   fi
-  if grep -oE '/ptem/autocrank/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/install\.sh' "$SHARING_DOC" | grep -qv "^/ptem/autocrank/v${ver}/install.sh$"; then
-    echo "FAIL: docs/sharing.md has mismatched install.sh version pin(s)" >&2
+  if grep -oE '/ptem/autocrank/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/install\.sh' "$HOSTING_DOC" | grep -qv "^/ptem/autocrank/v${ver}/install.sh$"; then
+    echo "FAIL: docs/ref-hosting.md has mismatched install.sh version pin(s)" >&2
     errs=1
   fi
 
@@ -116,8 +116,8 @@ bump_to() {
   sed -E \
     -e "s/AUTOCRANK_VERSION: v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/AUTOCRANK_VERSION: v${next_ver}/g" \
     -e "s#/ptem/autocrank/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/install\.sh#/ptem/autocrank/v${next_ver}/install.sh#g" \
-    "$SHARING_DOC" > "$tmp"
-  mv "$tmp" "$SHARING_DOC"
+    "$HOSTING_DOC" > "$tmp"
+  mv "$tmp" "$HOSTING_DOC"
 
   if command -v cargo >/dev/null 2>&1; then
     (cd "$ROOT" && cargo update --offline -p autocrank >/dev/null)

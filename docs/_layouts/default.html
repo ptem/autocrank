@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% if page.title %}{{ page.title }} · {% endif %}{{ site.title }}</title>
+  <meta name="description" content="{{ site.description }}" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --surface: #f7f8fa;
+      --card: #ffffff;
+      --border: #dbe0e6;
+      --border-strong: #c5cdd8;
+      --fg: #15191f;
+      --fg-soft: #28303c;
+      --muted: #56606e;
+      --link: #1d4ed8;
+      --code-bg: #eef2f7;
+      --active-bg: #e8effc;
+      --mark-bg: rgba(29, 78, 216, 0.16);
+      --ok: #15803d;
+      --radius: 2px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111317;
+        --surface: #15181e;
+        --card: #181b21;
+        --border: #262b35;
+        --border-strong: #394252;
+        --fg: #e7ebf0;
+        --fg-soft: #cfd6e0;
+        --muted: #939eab;
+        --link: #60a5fa;
+        --code-bg: #181b21;
+        --active-bg: rgba(59, 130, 246, 0.14);
+        --mark-bg: rgba(96, 165, 250, 0.24);
+        --ok: #4ade80;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.65;
+    }
+    .doc-shell {
+      display: grid;
+      grid-template-columns: 228px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+    .doc-nav {
+      border-right: 1px solid var(--border);
+      background: var(--surface);
+      padding: 20px 14px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+    }
+    .doc-brand {
+      display: block;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--fg);
+      text-decoration: none;
+      padding: 0 8px;
+      margin-bottom: 12px;
+      letter-spacing: -0.01em;
+    }
+    .doc-search-btn {
+      width: 100%;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px;
+      margin-bottom: 14px;
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 140ms ease-out, color 140ms ease-out;
+    }
+    .doc-search-btn:hover,
+    .doc-search-btn:focus-visible {
+      border-color: var(--border-strong);
+      color: var(--fg);
+      outline: none;
+    }
+    .doc-search-hint {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0 4px;
+      line-height: 16px;
+    }
+    .doc-group-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin: 16px 0 4px;
+      padding: 0 8px;
+    }
+    .doc-nav ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .doc-nav li { margin: 1px 0; }
+    .doc-nav a {
+      display: block;
+      padding: 5px 8px;
+      border-radius: var(--radius);
+      color: var(--fg-soft);
+      text-decoration: none;
+      font-size: 13.5px;
+      transition: background-color 140ms ease-out, color 140ms ease-out;
+    }
+    .doc-nav a:hover { background: var(--code-bg); color: var(--fg); }
+    .doc-nav a.is-active {
+      background: var(--active-bg);
+      color: var(--link);
+      font-weight: 600;
+    }
+    .doc-main {
+      max-width: 780px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 28px 36px 72px;
+      min-width: 0;
+    }
+    .doc-main h1 { font-size: 26px; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; letter-spacing: -0.01em; }
+    .doc-main h2 { font-size: 19px; margin-top: 30px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }
+    .doc-main h3 { font-size: 15.5px; margin-top: 22px; }
+    .doc-main p, .doc-main li { max-width: 65ch; }
+    .doc-main a { color: var(--link); }
+    .doc-main code {
+      font-family: var(--mono);
+      font-size: 0.87em;
+      background: var(--code-bg);
+      padding: 1.5px 5px;
+      border-radius: var(--radius);
+    }
+    .doc-code-wrap {
+      position: relative;
+      margin: 14px 0;
+    }
+    .doc-code-wrap pre { margin: 0; padding-right: 64px; }
+    .doc-main pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      overflow-x: auto;
+    }
+    .doc-main pre code { background: transparent; padding: 0; font-size: 13px; }
+    .doc-copy-btn {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      height: 24px;
+      padding: 0 8px;
+      background: var(--card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: inherit;
+      font-size: 12px;
+      line-height: 22px;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+    }
+    .doc-code-wrap:hover .doc-copy-btn,
+    .doc-code-wrap:focus-within .doc-copy-btn,
+    .doc-copy-btn.is-copied {
+      opacity: 1;
+    }
+    .doc-copy-btn:hover,
+    .doc-copy-btn:focus-visible {
+      border-color: var(--border-strong);
+      color: var(--fg);
+      outline: none;
+    }
+    .doc-copy-btn.is-copied {
+      color: var(--ok);
+      border-color: var(--border-strong);
+    }
+    .doc-main img {
+      max-width: 100%;
+      height: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      display: block;
+      margin: 16px 0;
+    }
+    .doc-main img[src$=".svg"] { border: 0; }
+    .doc-main table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 14px 0;
+      font-size: 13.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .doc-main th, .doc-main td {
+      border: 1px solid var(--border);
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .doc-main th { background: var(--surface); font-weight: 600; }
+    .doc-main hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
+    .doc-main blockquote {
+      margin: 14px 0;
+      padding: 4px 14px;
+      border-left: 2px solid var(--border);
+      color: var(--muted);
+    }
+
+    /* Search modal */
+    .doc-search-dialog {
+      width: min(620px, calc(100vw - 32px));
+      max-height: min(560px, calc(100vh - 80px));
+      margin: 56px auto auto;
+      padding: 0;
+      background: var(--card);
+      color: var(--fg);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .doc-search-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.52);
+    }
+    .doc-search-dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    .doc-search-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .doc-search-input {
+      flex: 1;
+      height: 28px;
+      background: var(--bg);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0 9px;
+      font: inherit;
+      font-size: 14px;
+    }
+    .doc-search-input:focus {
+      outline: none;
+      border-color: var(--link);
+    }
+    .doc-search-results {
+      overflow-y: auto;
+      padding: 6px;
+      flex: 1;
+    }
+    .doc-search-item {
+      display: block;
+      padding: 8px 10px;
+      border-radius: var(--radius);
+      border: 1px solid transparent;
+      color: var(--fg);
+      text-decoration: none;
+      transition: background-color 140ms ease-out, border-color 140ms ease-out;
+    }
+    .doc-search-item:hover,
+    .doc-search-item.is-selected {
+      background: var(--active-bg);
+      border-color: var(--border);
+    }
+    .doc-search-path {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+    .doc-search-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .doc-search-snippet {
+      font-size: 13px;
+      color: var(--fg-soft);
+      margin-top: 2px;
+      line-height: 1.45;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .doc-search-dialog mark {
+      background: var(--mark-bg);
+      color: var(--fg);
+      padding: 0 2px;
+      border-radius: var(--radius);
+    }
+    .doc-search-empty {
+      padding: 20px 12px;
+      color: var(--muted);
+      font-size: 13.5px;
+      text-align: center;
+    }
+    .doc-search-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    @media (hover: none) {
+      .doc-copy-btn { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .doc-nav a,
+      .doc-search-btn,
+      .doc-copy-btn,
+      .doc-search-item { transition: none; }
+    }
+    @media (max-width: 860px) {
+      .doc-shell { grid-template-columns: 1fr; }
+      .doc-nav {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+        padding: 12px 16px;
+      }
+      .doc-nav ul { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+      .doc-main { padding: 20px 18px 48px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="doc-shell">
+    <nav class="doc-nav" aria-label="Documentation">
+      <a class="doc-brand" href="{{ '/' | relative_url }}">autocrank</a>
+      <button type="button" class="doc-search-btn" id="doc-search-trigger" aria-label="Search documentation">
+        <span>Search docs</span>
+        <span class="doc-search-hint" aria-hidden="true">/</span>
+      </button>
+      <div class="doc-group-label">Guides</div>
+      <ul>
+        <li><a href="{{ '/' | relative_url }}"{% if page.url == '/' or page.url == '/index.html' %} class="is-active"{% endif %}>Overview</a></li>
+        <li><a href="{{ '/getting-started.html' | relative_url }}"{% if page.url contains 'getting-started' %} class="is-active"{% endif %}>Getting started</a></li>
+        <li><a href="{{ '/cards.html' | relative_url }}"{% if page.url contains 'cards' %} class="is-active"{% endif %}>Cards &amp; sources</a></li>
+        <li><a href="{{ '/workflows.html' | relative_url }}"{% if page.url contains 'workflows' %} class="is-active"{% endif %}>Workflows</a></li>
+        <li><a href="{{ '/workbench.html' | relative_url }}"{% if page.url contains 'workbench' %} class="is-active"{% endif %}>Web app</a></li>
+        <li><a href="{{ '/agents.html' | relative_url }}"{% if page.url contains 'agents' %} class="is-active"{% endif %}>Agents</a></li>
+        <li><a href="{{ '/sharing.html' | relative_url }}"{% if page.url contains 'sharing' %} class="is-active"{% endif %}>Sharing &amp; sync</a></li>
+      </ul>
+      <div class="doc-group-label">Reference</div>
+      <ul>
+        <li><a href="{{ '/cli-reference.html' | relative_url }}"{% if page.url contains 'cli-reference' %} class="is-active"{% endif %}>CLI reference</a></li>
+        <li><a href="{{ '/ref-states.html' | relative_url }}"{% if page.url contains 'ref-states' %} class="is-active"{% endif %}>States &amp; gates</a></li>
+        <li><a href="{{ '/ref-config.html' | relative_url }}"{% if page.url contains 'ref-config' %} class="is-active"{% endif %}>Config &amp; permissions</a></li>
+        <li><a href="{{ '/ref-hosting.html' | relative_url }}"{% if page.url contains 'ref-hosting' %} class="is-active"{% endif %}>Hosting &amp; CI</a></li>
+        <li><a href="{{ '/ref-spools.html' | relative_url }}"{% if page.url contains 'ref-spools' %} class="is-active"{% endif %}>Spool format</a></li>
+      </ul>
+      <div class="doc-group-label">Repository</div>
+      <ul>
+        <li><a href="https://github.com/ptem/autocrank">GitHub</a></li>
+      </ul>
+    </nav>
+    <main class="doc-main">
+      {{ content }}
+    </main>
+  </div>
+
+  <dialog class="doc-search-dialog" id="doc-search-dialog" data-search-url="{{ '/search.json' | relative_url }}" aria-label="Search documentation">
+    <div class="doc-search-head">
+      <input type="search" class="doc-search-input" id="doc-search-input" placeholder="Search guides, states, commands, flags..." autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="doc-search-results" id="doc-search-results" role="listbox"></div>
+    <div class="doc-search-foot">
+      <span id="doc-search-status">Type to search</span>
+      <span>Arrows to move, Enter to open, Esc to close</span>
+    </div>
+  </dialog>
+
+  <script>
+    (function () {
+      // 1. Copy buttons on code blocks
+      document.querySelectorAll('.doc-main pre').forEach(function (pre) {
+        if (pre.parentElement && pre.parentElement.classList.contains('doc-code-wrap')) return;
+        var wrap = document.createElement('div');
+        wrap.className = 'doc-code-wrap';
+        pre.parentNode.insertBefore(wrap, pre);
+        wrap.appendChild(pre);
+
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'doc-copy-btn';
+        btn.textContent = 'Copy';
+        btn.setAttribute('aria-label', 'Copy code');
+        var timer = null;
+        btn.addEventListener('click', function () {
+          var code = pre.querySelector('code');
+          var text = (code ? code.textContent : pre.textContent) || '';
+          var done = function () {
+            btn.textContent = 'Copied';
+            btn.classList.add('is-copied');
+            clearTimeout(timer);
+            timer = setTimeout(function () {
+              btn.textContent = 'Copy';
+              btn.classList.remove('is-copied');
+            }, 1500);
+          };
+          var fallbackCopy = function () {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try { if (document.execCommand('copy')) done(); } catch (e) {}
+            document.body.removeChild(ta);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(fallbackCopy);
+          } else {
+            fallbackCopy();
+          }
+        });
+        wrap.appendChild(btn);
+      });
+
+      // 2. Client-side modal search over Jekyll-generated search.json
+      var dialog = document.getElementById('doc-search-dialog');
+      var trigger = document.getElementById('doc-search-trigger');
+      var input = document.getElementById('doc-search-input');
+      var resultsEl = document.getElementById('doc-search-results');
+      var statusEl = document.getElementById('doc-search-status');
+      if (!dialog || !trigger || !input || !resultsEl) return;
+
+      var indexPromise = null;
+      var sections = [];
+      var activeIdx = -1;
+
+      function normalize(s) {
+        return (s || '').replace(/\s+/g, ' ').trim();
+      }
+
+      function buildIndex(pages) {
+        var parser = new DOMParser();
+        var out = [];
+        pages.forEach(function (page) {
+          var doc = parser.parseFromString(page.html || '', 'text/html');
+          var h1 = doc.querySelector('h1');
+          var pageTitle = normalize(h1 ? h1.textContent : page.title);
+          var current = {
+            url: page.url,
+            pageTitle: pageTitle,
+            heading: pageTitle,
+            parts: []
+          };
+          Array.prototype.forEach.call(doc.body.children, function (el) {
+            var tag = el.tagName;
+            if (tag === 'H1') return;
+            if (tag === 'H2' || tag === 'H3') {
+              if (current.parts.length || current.heading !== pageTitle) {
+                out.push({
+                  url: current.url,
+                  pageTitle: current.pageTitle,
+                  heading: current.heading,
+                  body: normalize(current.parts.join(' '))
+                });
+              }
+              current = {
+                url: el.id ? page.url + '#' + el.id : page.url,
+                pageTitle: pageTitle,
+                heading: normalize(el.textContent),
+                parts: []
+              };
+            } else {
+              current.parts.push(el.textContent || '');
+            }
+          });
+          out.push({
+            url: current.url,
+            pageTitle: current.pageTitle,
+            heading: current.heading,
+            body: normalize(current.parts.join(' '))
+          });
+        });
+        sections = out;
+      }
+
+      function ensureIndex() {
+        if (indexPromise) return indexPromise;
+        statusEl.textContent = 'Loading index...';
+        var url = dialog.getAttribute('data-search-url') || '/search.json';
+        indexPromise = fetch(url)
+          .then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          })
+          .then(function (pages) {
+            buildIndex(pages);
+            return true;
+          })
+          .catch(function () {
+            indexPromise = null;
+            resultsEl.innerHTML = '<div class="doc-search-empty">Search index unavailable.</div>';
+            statusEl.textContent = 'Search index unavailable';
+            return false;
+          });
+        return indexPromise;
+      }
+
+      function escapeHtml(s) {
+        return s.replace(/[&<>"']/g, function (c) {
+          return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+      }
+
+      function highlight(text, terms) {
+        if (!terms.length) return escapeHtml(text);
+        var sorted = terms.slice().sort(function (a, b) { return b.length - a.length; });
+        var pat = sorted
+          .map(function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); })
+          .join('|');
+        var re = new RegExp(pat, 'gi');
+        var out = '';
+        var last = 0;
+        var m;
+        while ((m = re.exec(text)) !== null) {
+          if (!m[0]) break;
+          out += escapeHtml(text.slice(last, m.index)) + '<mark>' + escapeHtml(m[0]) + '</mark>';
+          last = m.index + m[0].length;
+        }
+        return out + escapeHtml(text.slice(last));
+      }
+
+      function makeSnippet(body, terms) {
+        if (!body) return '';
+        var low = body.toLowerCase();
+        var pos = -1;
+        for (var i = 0; i < terms.length; i++) {
+          var p = low.indexOf(terms[i]);
+          if (p !== -1 && (pos === -1 || p < pos)) pos = p;
+        }
+        var start = pos > 50 ? pos - 40 : 0;
+        if (start > 0) {
+          var sp = body.indexOf(' ', start);
+          if (sp !== -1 && sp < start + 20) start = sp + 1;
+        }
+        var slice = body.slice(start, start + 180);
+        if (start > 0) slice = '...' + slice;
+        if (start + 180 < body.length) slice += '...';
+        return highlight(slice, terms);
+      }
+
+      function scoreSection(sec, query, terms) {
+        var h = sec.heading.toLowerCase();
+        var p = sec.pageTitle.toLowerCase();
+        var b = sec.body.toLowerCase();
+        var score = 0;
+        if (h.indexOf(query) !== -1) score += 40;
+        if (p.indexOf(query) !== -1) score += 20;
+        if (b.indexOf(query) !== -1) score += 10;
+        for (var i = 0; i < terms.length; i++) {
+          var t = terms[i];
+          var inH = h.indexOf(t) !== -1;
+          var inP = p.indexOf(t) !== -1;
+          var inB = b.indexOf(t) !== -1;
+          if (!inH && !inP && !inB) return 0;
+          if (inH) score += 12;
+          if (inP) score += 6;
+          if (inB) score += 3;
+        }
+        return score;
+      }
+
+      function setSelected(nextIdx) {
+        var items = resultsEl.querySelectorAll('.doc-search-item');
+        if (!items.length) { activeIdx = -1; return; }
+        activeIdx = Math.max(0, Math.min(nextIdx, items.length - 1));
+        items.forEach(function (el, i) {
+          var on = i === activeIdx;
+          el.classList.toggle('is-selected', on);
+          el.setAttribute('aria-selected', on ? 'true' : 'false');
+          if (on) el.scrollIntoView({ block: 'nearest' });
+        });
+      }
+
+      function renderResults() {
+        var raw = input.value.trim();
+        var query = raw.toLowerCase();
+        var terms = query.split(/\s+/).filter(Boolean);
+        if (!terms.length) {
+          resultsEl.innerHTML = '<div class="doc-search-empty">Search across guides, states, config options, and CLI commands.</div>';
+          statusEl.textContent = sections.length ? sections.length + ' sections indexed' : 'Type to search';
+          activeIdx = -1;
+          return;
+        }
+        var ranked = [];
+        for (var i = 0; i < sections.length; i++) {
+          var sc = scoreSection(sections[i], query, terms);
+          if (sc > 0) ranked.push({ sec: sections[i], score: sc });
+        }
+        ranked.sort(function (a, b) { return b.score - a.score; });
+        var top = ranked.slice(0, 14);
+        if (!top.length) {
+          resultsEl.innerHTML = '<div class="doc-search-empty">No matches for "' + escapeHtml(raw) + '".</div>';
+          statusEl.textContent = '0 matches';
+          activeIdx = -1;
+          return;
+        }
+        resultsEl.innerHTML = top.map(function (entry) {
+          var sec = entry.sec;
+          var path = sec.heading === sec.pageTitle ? sec.pageTitle : sec.pageTitle + ' / ' + sec.heading;
+          var snippet = makeSnippet(sec.body, terms);
+          return (
+            '<a class="doc-search-item" role="option" href="' + escapeHtml(sec.url) + '">' +
+              '<div class="doc-search-path">' + escapeHtml(path) + '</div>' +
+              '<div class="doc-search-title">' + highlight(sec.heading, terms) + '</div>' +
+              (snippet ? '<div class="doc-search-snippet">' + snippet + '</div>' : '') +
+            '</a>'
+          );
+        }).join('');
+        statusEl.textContent = ranked.length + (ranked.length === 1 ? ' match' : ' matches');
+        setSelected(0);
+      }
+
+      function openSearch() {
+        if (!dialog.open) dialog.showModal();
+        input.focus();
+        input.select();
+        ensureIndex().then(function (ok) {
+          if (ok) renderResults();
+        });
+      }
+
+      trigger.addEventListener('click', openSearch);
+      input.addEventListener('input', function () {
+        if (!indexPromise) {
+          ensureIndex().then(function (ok) {
+            if (ok) renderResults();
+          });
+          return;
+        }
+        renderResults();
+      });
+      resultsEl.addEventListener('focusin', function (e) {
+        var item = e.target && e.target.closest('.doc-search-item');
+        if (!item) return;
+        var items = Array.prototype.slice.call(resultsEl.querySelectorAll('.doc-search-item'));
+        var idx = items.indexOf(item);
+        if (idx >= 0) setSelected(idx);
+      });
+      resultsEl.addEventListener('click', function (e) {
+        if (e.target && e.target.closest('.doc-search-item')) dialog.close();
+      });
+      dialog.addEventListener('click', function (e) {
+        if (e.target === dialog) dialog.close();
+      });
+      dialog.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSelected(activeIdx + 1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSelected(activeIdx - 1);
+        } else if (e.key === 'Enter' && document.activeElement === input && activeIdx >= 0) {
+          var sel = resultsEl.querySelectorAll('.doc-search-item')[activeIdx];
+          if (sel) {
+            e.preventDefault();
+            window.location.href = sel.getAttribute('href');
+            dialog.close();
+          }
+        }
+      });
+
+      document.addEventListener('keydown', function (e) {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          openSearch();
+          return;
+        }
+        if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          var tag = (document.activeElement && document.activeElement.tagName) || '';
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (document.activeElement && document.activeElement.isContentEditable)) return;
+          e.preventDefault();
+          openSearch();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

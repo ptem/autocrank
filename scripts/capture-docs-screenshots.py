@@ -27,6 +27,7 @@ if _SCRIPTS_DIR not in sys.path:
 from qa import fixtures as seeder  # noqa: E402
 from qa.cdp import (  # noqa: E402
     SimpleCDPClient,
+    eval_js,
     find_chromium,
     launch_chromium,
     stop_proc,
@@ -47,6 +48,7 @@ def _capture_view(
     theme: str = "dark",
     after_js: str | None = None,
     ready_js: str | None = None,
+    post_ready_js: str | None = None,
     expect_navigation: bool = False,
     extra_wait_s: float = 0.0,
 ) -> list[str]:
@@ -70,6 +72,8 @@ def _capture_view(
         extra_wait_s=extra_wait_s,
         drain_wait_s=0.03,
     )
+    if post_ready_js:
+        eval_js(cdp, post_ready_js, return_by_value=False)
 
     shot = cdp.call("Page.captureScreenshot", {"format": "png"})
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,9 +175,9 @@ def main() -> int:
             },
             {
                 "name": "workbench-dark",
-                "path": "/t/spectral-gap/graph?card=quasirandom-multiplicity",
-                "after_js": "(function go(){ var b = document.querySelector('#card-modal [data-cm-tab=\"lean\"]'); if (b) b.click(); else setTimeout(go, 30); })()",
-                "ready_js": "document.querySelector('#card-modal[open] [data-cm-panel=\"lean\"]:not([hidden])') !== null && document.querySelectorAll('#card-modal .katex').length >= 1",
+                "path": "/t/spectral-gap/graph?card=cheeger-inequality",
+                "after_js": None,
+                "ready_js": "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/cheeger-inequality\"]') !== null && document.querySelectorAll('#card-modal .katex').length >= 1",
             },
             {
                 "name": "workbench-balmer-light",
@@ -317,6 +321,13 @@ def main() -> int:
         # 3. Team Sync changelog and conflict screenshots
         if want("sync-changelog") or want("sync-conflict"):
             cl_ws, cf_ws = seeder.seed_sync_fixtures(tmp_dir / "sync-fixtures", ac_bin)
+            mask_sync_remote_js = (
+                "document.querySelectorAll('.sync-bar code').forEach(el => {"
+                "  if (el.textContent && el.textContent.includes('sync-fixtures')) {"
+                "    el.textContent = 'github.com/team/spectral-expansion.git';"
+                "  }"
+                "});"
+            )
             if want("sync-changelog"):
                 server_proc, base_url = start_isolated_server(ac_bin, cl_ws, repo_root, tmp_dir / "srv-sync-cl")
                 failures.extend(
@@ -327,6 +338,7 @@ def main() -> int:
                         "/sync?t=spectral-gap",
                         after_js="document.querySelector('form[action=\"/sync/run\"] button[type=\"submit\"]').click();",
                         ready_js="document.body.textContent.includes('Incoming math changelog')",
+                        post_ready_js=mask_sync_remote_js,
                         expect_navigation=True,
                     )
                 )
@@ -347,6 +359,7 @@ def main() -> int:
                             "document.querySelectorAll('.sync-diff-code').length >= 2 && "
                             "document.querySelectorAll('.sync-diff-code .katex').length === 0"
                         ),
+                        post_ready_js=mask_sync_remote_js,
                         expect_navigation=True,
                     )
                 )

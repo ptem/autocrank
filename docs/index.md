@@ -1,40 +1,38 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Spools](./spools.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
-
 # autocrank
 
-`autocrank` is a local CLI and browser app for doing math with a mix of hand proofs, scripts, Lean 4, and coding agents without losing track of what is actually verified.
+`autocrank` is a local CLI and browser application for unpacking existing papers and developing new math, whether you prove things by hand, run scripts, formalize pieces in Lean 4, or work alongside a coding agent.
 
-Everything lives in plain Markdown, TOML, and code files inside a normal Git repo. There is no hosted backend, no database, and no Node runtime. The tool builds as one Rust binary and bundles KaTeX, fonts, and icons offline.
+A workspace is a plain git repository of Markdown, TOML, and code files. There is no hosted backend, database, or Node runtime; one Rust binary bundles KaTeX, fonts, and icons so everything renders offline.
 
-![autocrank Card modal in dark mode over the Board showing a spectral-gap card, Lean 4 and Python checks, statement lock, and Audit controls](./images/workbench-dark.png)
+![autocrank Card modal in dark mode showing the Discrete Cheeger inequality, a locked statement, passing Lean 4 and Python check scripts, prerequisites, and conventions](./images/workbench-dark.png)
 
-## The mental model in 60 seconds
+## How `autocrank` keeps work consistent
 
-Most math projects break down in the same way: you edit a definition in lemma 2, forget that lemma 5 (or a second thread) depended on the old sign convention, and three days later an agent builds a proof on top of a broken assumption.
+Editing a definition or sign convention in a long paper often breaks lemmas downstream without anyone noticing until much later. `autocrank` tracks those dependencies mechanically through a SHA-256 Merkle graph.
 
-`autocrank` fixes that with five rules:
+Every claim, definition, or example hashes its statement, proof (inline or in an external `.tex` or `.typ` file), linked conventions, cited excerpts, and prerequisite hashes across threads. When anything upstream changes, dependent cards are flagged `STALE` automatically. Exploratory work under `## Notes` or inside the Lab directory (`threads/<thread>/notes/`) stays outside the hash and is omitted from blind referee packets, so you can jot down hunches and run probe scripts without invalidating finished proofs.
 
-1. **Every card gets a workspace-wide Merkle hash.** Cards live under `threads/<thread>/cards/*.md` with `kind = "claim"` (default), `"definition"`, `"example"`, or `"dead_end"`. `autocrank` hashes `## Statement` (or `## Definition` / `## Example`), `## Proof`, optional external `proof_file` (whole `.tex`/`.typ` file or scoped `path#label` fragment with transitively referenced macros), referenced shared or thread conventions, cited excerpts, and prerequisite card hashes, including cross-thread dependencies (`other-thread/card`). Cross-reference cards and excerpts anywhere in prose using nLab-style `[[slug]]` wiki-links (leaving math spans like `$\mathbb{Z}_p[[T]]$` untouched).
-2. **Working notes and Lab trails stay unhashed.** Anything under `## Notes` or inside `threads/<thread>/notes/` (scratchpads, `explore-*.md` trails, offline figures, and probe scripts in **Lab**) stays outside the hash. You can jot down intuition, run exploratory scripts, or log open `?` questions without invalidating verdicts, then promote surviving ideas atomically via `autocrank crystallize`.
-3. **Status comes from CLI receipts, never hand-edited badges.** Check runs, blind referee verdicts (including independent **second-opinion** passes aggregated conservatively under `FAIL > GAP > ABSTAIN > PASS`), statement locks, and human sign-offs (with optional finding-bound `--waive-gap` waivers; `FAIL` is never waivable) live as JSON receipts under `.evidence/`, bound to the exact card hash they tested. Edit a prerequisite, and dependent cards automatically turn `Stale`.
-4. **Prerequisite issues propagate to dependents and excerpt verification stays human-only.** If a prerequisite claim has an open referee gap, a broken statement lock, a failed check, or an unverified excerpt or scanned PDF, dependent cards stay flagged (`DEPS` or `SRC?`) instead of turning green. Agents leave newly transcribed excerpts `draft`/`ocr_unverified` and cannot invoke `source verify-excerpt` (which requires a real human TTY or browser click). Definitions hash into dependent cards cleanly without requiring a proof of their own.
-5. **Audit the whole graph bottom-up and measure token usage locally.** `autocrank next` lists the unblocked leaves ready for work, and `autocrank stats` summarizes raw per-run token counts captured locally in gitignored `.ledger/runs/`. The **Board** and **Project Map** views (`/graph`, `/graph/map`, and `/t/{thread}/graph`) plot the workspace DAG left-to-right with red blocker edges, click-to-pin dependency chains (prerequisites and dependents), live referee runs, and the full **Card** modal for reading, editing, diffing, and auditing cards in place.
+Card status comes from CLI-written receipts in `.evidence/` rather than hand-edited badges. Bound script runs, Lean 4 checks, blind referee verdicts, statement locks, and human sign-offs are all tied to the exact card hash they inspected. Human approval stays separate from agent work: an agent can draft proofs, run checks, invoke blind referees, and flag suspicious papers, whereas verifying a transcribed PDF quote against its source page, clearing a suspect flag, unlocking a locked statement, and recording human sign-off require a human terminal or browser action.
 
-![Multi-thread Board showing character-sums, spectral-gap, and random-walks swimlanes, dashed cross-thread edges, pinned prerequisites and dependents, and the preview drawer with in-place Run referee controls](./images/crank-board-workspace.png)
+![Upstream change propagation diagram showing a definition edit marking a dependent claim stale and flagging downstream cards while Notes and Lab stay outside the hash](./images/diagram-propagation.svg)
 
-## One continuous research loop
+## Working from the dependency graph
 
-Most real math work mixes reading dense papers with pushing past them into new claims and writing them up. `autocrank` keeps that whole loop in one workspace.
+Both `autocrank next` and the browser Board read the dependency graph bottom-up. Unblocked leaves at the base of the graph surface first, and red blocker edges propagate downstream whenever a check fails, a referee finds a gap, or a cited source is flagged suspect.
 
-Pull in arXiv papers, DOIs, `.bib` files, Stacks/Kerodon/Mathlib references, local PDFs, or Markdown transcripts (with offline hygiene scanning on import), and map paper symbols into shared or thread-local `conventions.toml`. Explore open hunches with plots and probe scripts in **Lab**, extract setups into `definition` cards, and test edge cases with `example` cards and falsification scripts. Prove new `claim` cards across threads, lock fixed statements against drift, audit every proof and check script with a fresh blind referee, and assemble finished cards into compilable LaTeX or Typst papers in the **Manuscript** editor (or export a one-way Gerby / Stacks Project chapter tree).
+Because papers, scratch exploration, proofs, and drafts share one repository, you can move between them without switching tools. Cited PDFs, arXiv sources, and mounted offline reference packs (spools) attach to the graph alongside `conventions.toml` notation, Lab notes, Python/Sage/PARI/Lean checks, blind referees, and compilable LaTeX or Typst manuscripts.
 
-## Where to go next
+![Multi-thread Board showing character-sums, spectral-gap, and random-walks swimlanes, red blocker edges, pinned prerequisites and dependents, and rendered KaTeX in the preview drawer](./images/crank-board-workspace.png)
 
-- [Getting started](./getting-started.md): install `autocrank`, initialize a workspace, and wire up Python, Sage, or Lean 4.
-- [Cards & sources](./cards.md): direct guide to Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, visual cues, and automation vs human-only actions.
-- [Spools](./spools.md): build, import, and convert read-only reference packs (`autocrank spool pack`, `autocrank spool import`, and the Stacks Project reference converter).
-- [Workflows](./workflows.md): the 4-step daily loop, five ways to work (from zero AI to coding agents), reading papers, checks, and blind audits.
-- [Agents](./agents.md): point Claude Code, OpenAI Codex, or Antigravity at your math repo using the seven built-in skills and deterministic hooks.
-- [Web app](./workbench.md): tour of the Board and Project Map, Card modal, Lab, Conventions, Manuscript editor, Library verifier, and themes.
-- [Team workflow & sharing](./sharing.md): set up a shared math repo, onboard collaborators, sync via `autocrank sync` / `/sync` (with conflict resolution screenshots), add PR CI, export static HTML, or host `--read-only`.
-- [CLI reference](./cli-reference.md): exact syntax for every subcommand and flag.
+## Documentation map
+
+Guides walk through everyday use:
+
+- [Getting started](./getting-started.md) covers installation and a short worked example.
+- [Cards and sources](./cards.md) explains card layout, the four everyday states, PDF excerpts, and spools.
+- [Workflows](./workflows.md) outlines the daily loop, working with or without AI, bound checks, and blind audits.
+- [The web app](./workbench.md) tours the Board, Card modal, Library, Lab, Conventions, Manuscript editor, Sync, and Stats views.
+- [Agents](./agents.md) explains how to connect Claude Code, OpenAI Codex, or Antigravity, or paste context into a web chat.
+- [Sharing and sync](./sharing.md) covers setting up a shared repository, onboarding collaborators, and resolving conflicts through `/sync`.
+
+Reference pages list full details when you need them: [CLI reference](./cli-reference.md), [States and gates](./ref-states.md), [Config and permissions](./ref-config.md), [Hosting and CI](./ref-hosting.md), and [Spool format](./ref-spools.md).
