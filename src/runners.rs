@@ -3181,18 +3181,6 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
             "[autocrank] Lean source check failed: {reason}"
         )));
     }
-    let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
-        &ws_root_canon,
-        Some(&thread.slug),
-        bin,
-        &[
-            workdir_canon.as_path(),
-            thread_dir_canon.as_path(),
-            ws_root_canon.as_path(),
-        ],
-        &format!("failed to spawn Lean runner `{bin}`"),
-    )?;
-    let runner_extra_ro: Vec<PathBuf> = extra_runner_ro.into_iter().collect();
     let check_path_canon = check_path
         .canonicalize()
         .unwrap_or_else(|_| check_path.to_path_buf());
@@ -3231,6 +3219,19 @@ async fn run_lean_formal_check(ctx: LeanFormalCtx<'_>) -> Result<LeanCheckOutcom
             "[autocrank] Lean source check failed: {bypass_reason}"
         )));
     }
+
+    let (resolved_bin, extra_runner_ro) = resolve_runner_for_workspace(
+        &ws_root_canon,
+        Some(&thread.slug),
+        bin,
+        &[
+            workdir_canon.as_path(),
+            thread_dir_canon.as_path(),
+            ws_root_canon.as_path(),
+        ],
+        &format!("failed to spawn Lean runner `{bin}`"),
+    )?;
+    let runner_extra_ro: Vec<PathBuf> = extra_runner_ro.into_iter().collect();
 
     let lake_prefix =
         split_lake_command_prefix(&cmd_parts).map(|(_, pref)| (resolved_bin.as_str(), pref));

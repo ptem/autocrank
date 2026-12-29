@@ -280,9 +280,9 @@
   function bindDragHandle(target, opts) {
     if (!target || !opts) return;
     var activeHandle = null;
+    var activePointerId = null;
     var dragClass = opts.draggingClass || "is-dragging";
     var sel = opts.selector || null;
-    var moveTarget = sel || opts.useWindow ? window : target;
 
     function resolveHandle(ev) {
       if (!sel) return target;
@@ -295,28 +295,36 @@
       if (!handle) return;
       if (typeof opts.canStart === "function" && !opts.canStart(ev, handle)) return;
       activeHandle = handle;
+      activePointerId = ev.pointerId != null ? ev.pointerId : null;
       handle.classList.add(dragClass);
       try { if (handle.setPointerCapture) handle.setPointerCapture(ev.pointerId); } catch (_) {}
       ev.preventDefault();
       if (typeof opts.onStart === "function") opts.onStart(ev, handle);
     });
-    moveTarget.addEventListener("pointermove", function (ev) {
+    window.addEventListener("pointermove", function (ev) {
       if (!activeHandle) return;
+      if (activePointerId !== null && ev.pointerId != null && ev.pointerId !== activePointerId) return;
       if (ev.isTrusted && ev.pointerType === "mouse" && ev.buttons === 0) { finish(ev); return; }
       if (typeof opts.onMove === "function") opts.onMove(ev, activeHandle);
     });
     function finish(ev) {
       if (!activeHandle) return;
+      if (ev && activePointerId !== null && ev.pointerId != null && ev.pointerId !== activePointerId) return;
       var handle = activeHandle;
       activeHandle = null;
+      activePointerId = null;
       handle.classList.remove(dragClass);
       try { if (handle.releasePointerCapture && ev && ev.pointerId != null) handle.releasePointerCapture(ev.pointerId); } catch (_) {}
       if (typeof opts.onEnd === "function") opts.onEnd(ev, handle);
     }
-    moveTarget.addEventListener("pointerup", finish);
-    moveTarget.addEventListener("pointercancel", finish);
-    target.addEventListener("lostpointercapture", finish);
-    window.addEventListener("blur", finish);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    target.addEventListener("lostpointercapture", function (ev) {
+      if (!activeHandle || ev.target !== activeHandle) return;
+      if (ev.pointerType === "mouse" && (ev.buttons & 1)) return;
+      finish(ev);
+    });
+    window.addEventListener("blur", function () { finish(null); });
     if (typeof opts.onReset === "function") {
       target.addEventListener("dblclick", function (ev) {
         var handle = resolveHandle(ev);
