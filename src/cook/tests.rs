@@ -3084,7 +3084,11 @@ async fn cook_native_http_gate_runs_bound_python_check_from_thread_dir() {
             "data = json.loads(pathlib.Path('formal/data.json').read_text())\n",
             "card = pathlib.Path('cards/c1.md').read_text()\n",
             "assert data['bound'] == 4 and 'n^2' in card\n",
-            "assert not pathlib.Path('../../.evidence').exists() or not any(pathlib.Path('../../.evidence').iterdir())\n",
+            "try:\n",
+            "    ev = pathlib.Path('../../.evidence')\n",
+            "    assert not ev.exists() or not any(ev.iterdir())\n",
+            "except PermissionError:\n",
+            "    pass\n",
             "print('check ok')\n"
         ),
     )
@@ -3098,7 +3102,7 @@ async fn cook_native_http_gate_runs_bound_python_check_from_thread_dir() {
             "id = \"verify\"\n",
             "kind = \"sanity\"\n",
             "path = \"checks/verify.py\"\n",
-            "runner = \"python\"\n",
+            "runner = \"py\"\n",
             "+++\n\n",
             "## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n",
             "## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n"

@@ -237,10 +237,9 @@ fn verify_no_symlink_components(wt_dir: &Path, parts: &[String]) -> Result<()> {
 }
 
 fn is_forbidden_top_dir(first: &str) -> bool {
-    matches!(
-        first,
-        ".git" | ".evidence" | ".ledger" | ".autocrank" | "manuscripts"
-    )
+    [".git", ".evidence", ".ledger", ".autocrank", "manuscripts"]
+        .iter()
+        .any(|d| first.eq_ignore_ascii_case(d))
 }
 
 fn resolve_allowed_read_path(wt_dir: &Path, thread: &str, raw_rel: &str) -> Result<PathBuf> {
@@ -248,10 +247,16 @@ fn resolve_allowed_read_path(wt_dir: &Path, thread: &str, raw_rel: &str) -> Resu
     if is_forbidden_top_dir(&parts[0]) {
         bail!("read access denied to protected path `{raw_rel}`");
     }
-    if parts[0] == "threads" && parts.get(1).map(String::as_str) != Some(thread) {
+    if parts[0].eq_ignore_ascii_case("threads")
+        && !parts.get(1).is_some_and(|t| t.eq_ignore_ascii_case(thread))
+    {
         bail!("read access denied outside active thread `{thread}` (`{raw_rel}`)");
     }
-    if parts[0] == "threads" && parts.get(2).is_some_and(|sub| sub == "notes") {
+    if parts[0].eq_ignore_ascii_case("threads")
+        && parts
+            .get(2)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case("notes"))
+    {
         bail!("read access denied to thread notes `{raw_rel}`");
     }
     verify_no_symlink_components(wt_dir, &parts)?;
@@ -656,10 +661,13 @@ fn validate_pinned_proof_file_rel(thread: &str, raw_pf: &str) -> Option<String> 
         format!("threads/{thread}/{}", trimmed.trim_start_matches("./"))
     };
     let parts = normalize_rel_components(&candidate).ok()?;
-    if parts.len() < 3 || parts[0] != "threads" || parts[1] != thread {
+    if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("threads") || parts[1] != thread {
         return None;
     }
-    if matches!(parts[2].as_str(), "cards" | "notes" | "thread.toml") {
+    if ["cards", "notes", "thread.toml"]
+        .iter()
+        .any(|d| parts[2].eq_ignore_ascii_case(d))
+    {
         return None;
     }
     Some(parts.join("/"))
@@ -1183,7 +1191,10 @@ mod tests {
         assert!(resolve_allowed_read_path(wt, "main", "threads/main/cards/c1.md").is_ok());
         assert!(resolve_allowed_read_path(wt, "main", "threads").is_err());
         assert!(resolve_allowed_read_path(wt, "main", ".evidence/main/c1.json").is_err());
+        assert!(resolve_allowed_read_path(wt, "main", ".EVIDENCE/main/c1.json").is_err());
         assert!(resolve_allowed_read_path(wt, "main", "threads/other/cards/c2.md").is_err());
+        assert!(resolve_allowed_read_path(wt, "main", "Threads/other/cards/c2.md").is_err());
+        assert!(resolve_allowed_read_path(wt, "main", "threads/main/Notes/x.md").is_err());
         assert!(resolve_allowed_read_path(wt, "main", "../outside.txt").is_err());
         assert!(
             tool_search_local(
