@@ -116,10 +116,16 @@ On `autocrank init`, installed subscription CLIs (`claude-code`, `codex-cli`, `a
 Machine-local runner billing defaults to `quota_only` (`driver_billing = "quota_only"` in `~/.config/autocrank/settings.toml` or per-repo `local.toml`; never read from committed `project.toml`). Under `quota_only`, `autocrank`:
 
 - Strips ambient provider API-key environment variables when launching subscription CLIs so runs stay on subscription quotas rather than falling back to pay-per-token billing.
-- Blocks metered HTTP API drivers (`openai-api`, `gemini-api`, `anthropic-api`, and custom authenticated endpoints) while keeping local unauthenticated endpoints (`ollama-local`) allowed.
-- Blocks `agy-cli` when its local settings declare a BYOK `modelProvider`.
+- Blocks metered HTTP API drivers (`openai-api`, `gemini-api`, `anthropic-api`, and custom authenticated or non-loopback endpoints) while keeping local unauthenticated loopback endpoints (`ollama-local`) allowed. For self-hosted LAN or Tailscale GPU servers that use a bearer key or non-loopback URL, set `billing_exempt = true` on that driver entry in machine-local `drivers.toml` (cleared automatically if `base_url` changes in Settings).
+- Blocks `agy-cli` when its local settings or CLI `--settings` flag declare a BYOK `modelProvider`.
 
 To allow metered API keys or BYOK runs intentionally, switch **API billing guard** under **Settings -> Drivers & Sync** to **Allow API keys** (`driver_billing = "allow_api_key"`), pass `--allow-api-billing` on a single CLI invocation, or set `AUTOCRANK_ALLOW_API_BILLING=1` in an interactive human shell. Overriding `quota_only` is human-only and blocked inside agent hooks.
+
+Optional `openai_compat` driver knobs in machine-local `drivers.toml`: `billing_exempt` (bool), `stream` (bool, defaults to `true` for SSE streaming), `read_timeout_secs` (u64, defaults to `600`), `temperature` (f64), `seed` (u64), `reasoning_effort_mode` (`auto | openai | openrouter | none`), `max_tokens_param` (`auto | max_tokens | max_completion_tokens`), and `[drivers.<name>.extra_body]` for server-specific JSON fields.
+
+### Cook token and cost budgets (`local.toml`)
+
+Machine-local `settings.toml` or per-repo `local.toml` supports default `cook` spend caps (`max_cook_tokens`, `max_cook_cost_usd`) and per-model pricing tables (`[pricing."<model>"]` with required `input_per_mtok_usd` and `output_per_mtok_usd`, plus optional `cache_write_per_mtok_usd` and `cache_read_per_mtok_usd` in USD). `autocrank cook --max-tokens <n>` and `--max-cost <usd>` override those caps per run, fail closed when a participating driver cannot report structured token usage or lacks pricing, and exit with status code `3` when exhausted.
 
 Built-in driver defaults:
 
@@ -187,6 +193,7 @@ When you opt in for a workspace, `autocrank` injects the default non-interactive
 | `agy-cli` | `--dangerously-skip-permissions` | Isolated git worktree only; shell commands run as your local OS user. |
 | `codex-cli` | `--sandbox workspace-write` | OS-enforced workspace-write sandbox (Landlock/Seatbelt) plus isolated git worktree. |
 | `gemini-cli` | `--approval-mode yolo` | Isolated git worktree only (add `--sandbox` in `drivers.toml` if desired). |
+| `openai_compat` / `anthropic` | Native HTTP tool worker (scoped card/check tools, zero shell) | Isolated git worktree plus fail-closed `WorkerCheck` OS sandbox for bound checks. |
 
 ### Controlling unattended permissions
 
