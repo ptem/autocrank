@@ -1,6 +1,6 @@
 # Spool format and import reference
 
-Reference for packing settled threads into `.spool` files and importing external corpora via JSONL v1.2. For mounting and citing spools inside a workspace, see [Cards and sources](./cards.md#large-reference-packs-spools). For Stacks Project and nLab converter notes, see [scripts/README.md](https://github.com/ptem/autocrank/blob/main/scripts/README.md).
+Reference for packing settled threads into `.spool` files and importing external corpora via JSONL v1.2. For mounting and citing spools inside a workspace, see [Cards and sources](./cards.md#large-reference-packs-spools). External corpus converters (Stacks Project, nLab, DLMF, Kerodon, LMFDB, Symmetric Functions, and others) are maintained in [autocrank-spools](https://github.com/ptem/autocrank-spools); see [scripts/README.md](https://github.com/ptem/autocrank/blob/main/scripts/README.md) for local QA helpers.
 
 ## Two ways to build a spool
 
@@ -16,10 +16,10 @@ autocrank spool pack schemes morphisms -o algebra.spool --name algebra --version
 To import an external corpus via JSONL (running outside any workspace, along with `spool lint` and `spool inspect`):
 
 ```bash
-python3 scripts/convert-stacks-spool.py /path/to/stacks-project \
-  | autocrank spool import - -o stacks.spool
-autocrank spool lint stacks.spool --strict
-autocrank spool inspect stacks.spool --sample 10 --strategy stratified
+python3 convert-mycorpus-spool.py /path/to/source \
+  | autocrank spool import - -o mycorpus.spool
+autocrank spool lint mycorpus.spool --strict
+autocrank spool inspect mycorpus.spool --sample 10 --strategy stratified
 ```
 
 ## Responsibility split at the JSONL boundary
