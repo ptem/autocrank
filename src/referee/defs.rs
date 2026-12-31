@@ -284,8 +284,7 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(
                 if let Some(b) = cur_doc {
                     let preview = truncate_finding_text(b.statement_section.trim(), 220);
                     diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) added to card prerequisites: {preview}",
-                        b.frontmatter.title
+                        "linked Definition `{dt}/{dc}` added to card prerequisites: {preview}"
                     ));
                 }
             }
@@ -293,8 +292,7 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(
                 if let Some(a) = old_doc {
                     let preview = truncate_finding_text(a.statement_section.trim(), 220);
                     diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) removed from card prerequisites: {preview}",
-                        a.frontmatter.title
+                        "linked Definition `{dt}/{dc}` removed from card prerequisites: {preview}"
                     ));
                 }
             }
@@ -309,10 +307,7 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(
                             b.statement_section.trim(),
                             2_048,
                         );
-                        diffs.push(format!(
-                            "linked Definition `{dt}/{dc}` ({}) changed:\n{ud}",
-                            b.frontmatter.title
-                        ));
+                        diffs.push(format!("linked Definition `{dt}/{dc}` changed:\n{ud}"));
                     }
                 }
             }

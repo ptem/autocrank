@@ -9,8 +9,10 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-/// Canonicalize whitespace so minor line-wrap edits do not churn hashes,
-/// while preserving every mathematical token and line-level structure.
+/// Canonicalize text by normalizing CRLF and collapsing all whitespace runs (including
+/// newlines) to single spaces so minor re-wrapping does not churn hashes.
+/// Callers hashing line-comment-sensitive languages (e.g. external `.tex`/`.typ` `proof_file`
+/// fragments) must mask comments before calling this helper.
 pub(crate) fn canonicalize_text(s: &str) -> String {
     s.replace("\r\n", "\n")
         .split_whitespace()

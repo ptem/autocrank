@@ -97,7 +97,6 @@ pub enum FidelityTarget {
 pub struct FidelityBaseline {
     pub thread: String,
     pub card: String,
-    pub title: String,
     pub label: String,
     pub before_kind: CardKind,
     pub before_statement: String,
@@ -717,7 +716,6 @@ fn build_git_fidelity_baseline(
     FidelityBaseline {
         thread: inp.thread.to_string(),
         card: inp.card.to_string(),
-        title: inp.new_doc.frontmatter.title.clone(),
         label: inp.label,
         before_kind: inp.old_doc.frontmatter.kind,
         before_statement: before_stmt,
@@ -921,7 +919,6 @@ fn build_excerpt_baseline(
     Ok(FidelityBaseline {
         thread: thread.to_string(),
         card: card.to_string(),
-        title: cur_doc.frontmatter.title.clone(),
         label: format!("excerpt:{sid}#{ex_slug}"),
         before_kind: cur_doc.frontmatter.kind,
         before_statement: before_stmt,
@@ -1259,8 +1256,8 @@ pub fn compose_fidelity_prompt(
     let b = resolve_fidelity_baseline(ws, thread, card, target, max_git_depth)?;
     let mut out = String::new();
     out.push_str(&format!(
-        "# Statement Fidelity Audit — `{}/{}` ({})\n",
-        b.thread, b.card, b.title
+        "# Statement Fidelity Audit — `{}/{}`\n",
+        b.thread, b.card
     ));
     out.push_str(&format!("- Baseline: `{}`\n", b.label));
     if b.before_kind != b.after_kind {
@@ -1309,17 +1306,17 @@ pub fn compose_fidelity_prompt(
 
     if !b.linked_def_deps.is_empty() {
         out.push_str("## Linked Definition dependencies (statement only)\n");
-        for (qid, title, stmt) in &b.linked_def_deps {
+        for (qid, _title, stmt) in &b.linked_def_deps {
             let fenced = crate::model::fence_markdown_block("markdown", stmt);
-            out.push_str(&format!("### `{qid}` — {title}\n{fenced}\n\n"));
+            out.push_str(&format!("### `{qid}`\n{fenced}\n\n"));
         }
     }
 
     if !b.context_excerpts.is_empty() {
         out.push_str("## Prerequisite source context excerpts\n");
-        for (ex_ref, title, verbatim) in &b.context_excerpts {
+        for (ex_ref, _title, verbatim) in &b.context_excerpts {
             let fenced = crate::model::fence_markdown_block("markdown", verbatim);
-            out.push_str(&format!("### `{ex_ref}` — {title}\n{fenced}\n\n"));
+            out.push_str(&format!("### `{ex_ref}`\n{fenced}\n\n"));
         }
     }
 

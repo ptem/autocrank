@@ -732,16 +732,14 @@ fn render_target_card_body(
         );
     }
     if ctx.role == PromptRole::TriageS1 {
-        // Stage 1 falsification is strictly proof-free and blind to `## Proof`, `proof_file`, and `## Notes`.
+        // Stage 1 falsification is strictly proof-free and blind to unhashed `title`,
+        // `## Proof`, `proof_file`, and `## Notes`.
         let stmt_anchored = corpus.push_multiline("S", claim.statement_section.trim());
-        let card_body = format!(
-            "# {}\n\n## Statement\n\n{stmt_anchored}",
-            claim.frontmatter.title,
-        );
+        let card_body = format!("## Statement\n\n{stmt_anchored}");
         out.push_str(&crate::model::fence_markdown_block("markdown", &card_body));
         out.push_str("\n\n");
     } else if ctx.role == PromptRole::Referee {
-        // Keep the referee strictly blind to unhashed `## Notes` so verdicts
+        // Keep the referee strictly blind to unhashed `title` and `## Notes` so verdicts
         // grade only the Merkle-hashed mathematical statement and proof.
         let stmt_heading = match claim.frontmatter.kind {
             CardKind::Definition => "Definition",
@@ -751,10 +749,8 @@ fn render_target_card_body(
         };
         let stmt_anchored = corpus.push_multiline("S", claim.statement_section.trim());
         let proof_anchored = corpus.push_multiline("P", claim.proof_section.trim());
-        let card_body = format!(
-            "# {}\n\n## {stmt_heading}\n\n{stmt_anchored}\n## Proof\n\n{proof_anchored}",
-            claim.frontmatter.title,
-        );
+        let card_body =
+            format!("## {stmt_heading}\n\n{stmt_anchored}\n## Proof\n\n{proof_anchored}");
         out.push_str(&crate::model::fence_markdown_block("markdown", &card_body));
         out.push_str("\n\n");
     } else {
@@ -1589,20 +1585,28 @@ fn render_cited_sources_and_excerpts(
             cur_ex.body.trim()
         };
         let total_bytes = excerpt_text.len();
-        let loc_part = cur_ex
-            .frontmatter
-            .display_locator()
-            .map(|l| format!(", {l}"))
-            .unwrap_or_default();
-        let ex_hdr = format!(
-            "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
-            cur_ex.frontmatter.title
-        );
+        let ex_hdr = if ctx.role.is_blind_card_audit() {
+            format!("{role_tag} `{cur_sid}#{cur_slug}` (status={status_tag}{suspect_tag}):")
+        } else {
+            let loc_part = cur_ex
+                .frontmatter
+                .display_locator()
+                .map(|l| format!(", {l}"))
+                .unwrap_or_default();
+            format!(
+                "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
+                cur_ex.frontmatter.title
+            )
+        };
 
         if inlined_nodes >= MAX_EXCERPT_CLOSURE_NODES || remaining_bytes == 0 {
             budget.record("excerpt", format!("{cur_sid}#{cur_slug}"), 0, total_bytes);
             let omitted_hdr = if is_flagged {
                 format!("{ex_hdr} [body omitted due to packet budget; {total_bytes} bytes]")
+            } else if ctx.role.is_blind_card_audit() {
+                format!(
+                    "{role_tag} `{cur_sid}#{cur_slug}`: [omitted due to packet budget; {total_bytes} bytes]"
+                )
             } else {
                 format!(
                     "{role_tag} `{cur_sid}#{cur_slug}` ({}): [omitted due to packet budget; {total_bytes} bytes]",

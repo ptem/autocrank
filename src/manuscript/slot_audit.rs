@@ -1055,11 +1055,7 @@ fn format_placed_slot_heading(
             } else {
                 format!(" {}", s.display_number)
             };
-            if s.effective_title.is_empty() {
-                format!("{}{num}", s.env_label)
-            } else {
-                format!("{}{num} ({})", s.env_label, s.effective_title)
-            }
+            format!("{}{num}", s.env_label)
         })
         .unwrap_or_else(|| slot_id.to_string())
 }

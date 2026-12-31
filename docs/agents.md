@@ -42,7 +42,7 @@ In Claude Code invoke these as slash commands (`/autocrank-orient`, etc.). In Op
 
 Never ask an agent to grade a proof inside the same chat that drafted it. `autocrank referee run <thread> <card>` spawns a fresh CLI process (`claude-code`, `codex-cli`, `agy-cli`, or `gemini-cli`) with no prior chat history inside an empty directory, with file and tool access locked down and `## Notes` plus dead ends stripped from the prompt. On Codex or inside an agent chat without a secondary CLI driver, spawn a fresh read-only subagent with `autocrank prompt referee <thread> <card>`.
 
-Keep in mind what hooks and human-only checks actually enforce. A coding agent on your machine runs under your OS user account. Installed hooks and human-only CLI gates stop an eager agent from editing `.evidence/`, unlocking statements, downgrading claims, or marking PDF excerpts verified by accident, making them workflow guardrails rather than an OS security boundary. Glance at `.evidence/` and `library/excerpts/` in `git diff` or `/sync` before merging.
+Keep in mind what hooks and human-only checks actually enforce. A coding agent on your machine runs under your OS user account. Installed hooks and human-only CLI gates stop an eager agent from editing `.evidence/`, unlocking statements, downgrading claims, or marking PDF excerpts verified by accident, making them workflow guardrails rather than an OS security boundary. `autocrank serve` in local edit mode shares that same single-user loopback boundary (run `autocrank serve --read-only` when you want a live viewer open alongside autonomous runs). Glance at `.evidence/` and `library/excerpts/` in `git diff` or `/sync` before merging.
 
 ## Using plain web chatbots (no CLI or API key)
 

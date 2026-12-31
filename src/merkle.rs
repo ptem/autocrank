@@ -4102,8 +4102,11 @@ mod tests {
         )
         .unwrap();
         assert!(prompt.contains("polynomial $F_{3,b}(q)$ is unimodal"));
-        assert!(prompt.contains("Standing Notation 1.0"));
+        assert!(prompt.contains(&format!("zanello#{ctx_slug}")));
+        assert!(prompt.contains("Throughout Section 2, $a, b, c, d$ are positive integers"));
         assert!(prompt.contains("$F_{a,b}(q)$ in Zanello 2017"));
+        assert!(!prompt.contains("Standing Notation 1.0"));
+        assert!(!prompt.contains("Unimodality for a = 4"));
         assert!(!prompt.contains("Extra working note"));
 
         // 2. Flagging the SRC excerpt `suspect = true` pauses `our-a4` from Frontier WITHOUT churning Merkle hash!

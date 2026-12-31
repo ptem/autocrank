@@ -649,7 +649,8 @@ fn create_card_from_excerpt_context_conventions_cycles_and_lock() {
         .split("### Cited sources & excerpts")
         .nth(1)
         .expect("expected Cited sources & excerpts block");
-    assert!(sources_block.contains("Context Lemma B"));
+    assert!(sources_block.contains("paper#ex-b"));
+    assert!(!sources_block.contains("Context Lemma B"));
     assert!(
         !sources_block.contains("paper#ex-a") && !sources_block.contains("Main Theorem A"),
         "cyclic context must not inline audited_excerpt ex-a as a referee source excerpt:\n{sources_block}"

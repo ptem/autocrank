@@ -246,9 +246,9 @@ fn push_slot_conventions_and_defs(
     if !defs.is_empty() {
         out.push_str(defs_heading);
         out.push('\n');
-        for (qid, title, stmt) in defs {
+        for (qid, _title, stmt) in defs {
             let fenced = crate::model::fence_markdown_block("markdown", stmt);
-            out.push_str(&format!("### `{qid}` — {title}\n{fenced}\n\n"));
+            out.push_str(&format!("### `{qid}`\n{fenced}\n\n"));
         }
     }
 }
@@ -312,7 +312,7 @@ pub fn compose_slot_fidelity_prompt(
         "# Blind Manuscript Statement-Fidelity Audit\n\n\
          - **Manuscript:** `{}` (`{}`)\n\
          - **Slot:** `{slot_id}` (mode: `{}`, env: `{}`)\n\
-         - **Canonical card:** `{}/{}` — {} ({})\n\
+         - **Canonical card:** `{}/{}` ({})\n\
          - **Card Merkle hash:** `{}`\n\
          - **Preceding defs/setup hash:** `{}`\n\n",
         insp.slug,
@@ -321,7 +321,6 @@ pub fn compose_slot_fidelity_prompt(
         slot_insp.env_label,
         thread,
         card,
-        doc.frontmatter.title,
         doc.frontmatter.kind.short_badge().unwrap_or("CLAIM"),
         &fp.card_merkle_hash[..12.min(fp.card_merkle_hash.len())],
         fp.preceding_defs_sha12
@@ -430,7 +429,7 @@ pub fn compose_slot_proof_prompt_with_budget(
         "# Blind Manuscript Slot Proof Audit\n\n\
          - **Manuscript:** `{}` (`{}`)\n\
          - **Slot:** `{slot_id}` (mode: `{}`, env: `{}`)\n\
-         - **Canonical card:** `{}/{}` — {} ({})\n\
+         - **Canonical card:** `{}/{}` ({})\n\
          - **Card Merkle hash:** `{}`\n\
          - **Backing helpers attached:** {}\n\n",
         insp.slug,
@@ -439,7 +438,6 @@ pub fn compose_slot_proof_prompt_with_budget(
         slot_insp.env_label,
         thread,
         card,
-        doc.frontmatter.title,
         doc.frontmatter.kind.short_badge().unwrap_or("CLAIM"),
         &fp.card_merkle_hash[..12.min(fp.card_merkle_hash.len())],
         fp.backing_merkle_hashes.len()
@@ -492,8 +490,7 @@ pub fn compose_slot_proof_prompt_with_budget(
             let fenced_stmt =
                 crate::model::fence_markdown_block("markdown", bdoc.statement_section.trim());
             out.push_str(&format!(
-                "### `{b_ref}` — {} ({})\n#### Statement\n{fenced_stmt}\n",
-                bdoc.frontmatter.title,
+                "### `{b_ref}` ({})\n#### Statement\n{fenced_stmt}\n",
                 bdoc.frontmatter.kind.short_badge().unwrap_or("CLAIM"),
             ));
             if !bproof.trim().is_empty() {
@@ -1423,6 +1420,8 @@ mod tests {
         assert!(!fid_prompt.contains("SECRET_CARD_NOTE_DO_NOT_LEAK"));
         assert!(!fid_prompt.contains("SECRET_DEF_NOTE_DO_NOT_LEAK"));
         assert!(!fid_prompt.contains("SECRET_DEAD_END_DO_NOT_LEAK"));
+        assert!(!fid_prompt.contains("Base Group"));
+        assert!(fid_prompt.contains("- **Canonical card:** `t1/main-thm` (CLAIM)"));
         assert!(fid_prompt.contains("Throughout, $G$ is a finite simple group."));
         assert!(fid_prompt.contains("We have $\\lambda(G) \\ge 0$."));
 
@@ -1431,6 +1430,9 @@ mod tests {
         assert!(!prf_prompt.contains("SECRET_CARD_NOTE_DO_NOT_LEAK"));
         assert!(!prf_prompt.contains("SECRET_HELPER_NOTE"));
         assert!(!prf_prompt.contains("SECRET_DEAD_END_DO_NOT_LEAK"));
+        assert!(!prf_prompt.contains("Base Group"));
+        assert!(!prf_prompt.contains("Helper Bound"));
+        assert!(prf_prompt.contains("- **Canonical card:** `t1/main-thm` (CLAIM)"));
         assert!(prf_prompt.contains("BACKING_PROOF_STEP_XYZ."));
         assert!(prf_prompt.contains("We have $\\lambda(G) \\ge 0$."));
     }

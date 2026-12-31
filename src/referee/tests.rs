@@ -521,7 +521,10 @@ fn prepare_referee_pass_blocks_on_precheck_and_respects_skip_prechecks() {
         .block_on(prepare_referee_pass(&ws_after, "t1", "c1", true, None))
         .unwrap();
     match prep_skip {
-        RefereePrep::Ready(p) => assert!(p.prompt.contains("Stub Claim")),
+        RefereePrep::Ready(p) => {
+            assert!(p.prompt.contains("t1/c1"));
+            assert!(!p.prompt.contains("Stub Claim"));
+        }
         RefereePrep::BlockedByPrecheck { .. } => {
             panic!("skip_prechecks=true must not block")
         }
@@ -3412,4 +3415,134 @@ fn strict_verdict_parsers_reject_inner_fences_ansi_singular_na_and_unfenced_sibl
         )
         .is_err()
     );
+}
+
+#[test]
+fn blind_audit_packets_omit_unhashed_titles_and_are_invariant_to_title_edits() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "title-blind-ws", "t1", VerificationMode::Informal).unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("refsrc"),
+            kind: SourceKind::Paper,
+            citation: "Author (2025), Reference Paper",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_meta(
+        root,
+        "refsrc",
+        "SENTINEL_EXCERPT_TITLE",
+        crate::library::CreateExcerptOpts {
+            slug: Some("ex1"),
+            locator: Some("SENTINEL_EXCERPT_LOCATOR"),
+            body: Some("For every $x \\in X$, $f(x) \\ge 0$."),
+            initial_status: ExcerptStatus::Verified,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("threads/t1/cards/def1.md"),
+        "+++\ntitle = \"SENTINEL_DEF_TITLE\"\nkind = \"definition\"\n+++\n\n## Definition\nLet $X$ be a finite set.\n",
+    )
+    .unwrap();
+    let card_path = root.join("threads/t1/cards/c1.md");
+    fs::write(
+        &card_path,
+        "+++\ntitle = \"SENTINEL_CARD_TITLE\"\nkind = \"claim\"\ndeps = [\"def1\"]\nsources = [\"refsrc#ex1\"]\n+++\n\n## Statement\nFor every $x \\in X$, $f(x) + 1 > 0$.\n\n## Proof\nAdd $1$ to both sides of the excerpt inequality.\n",
+    )
+    .unwrap();
+
+    let ws1 = Workspace::load(root).unwrap();
+    let ev1 = crate::merkle::evaluate_workspace(&ws1);
+    let hash1 = ev1.card("t1", "c1").unwrap().merkle_hash.clone();
+    let ref1 = compose_prompt(&ws1, "t1", Some("c1"), PromptRole::Referee).unwrap();
+    let tri1 = compose_prompt(&ws1, "t1", Some("c1"), PromptRole::TriageS1).unwrap();
+    let ctx1 = compose_prompt(&ws1, "t1", Some("c1"), PromptRole::Context).unwrap();
+
+    // Context prompt keeps display titles and locators for drafting/discussion.
+    assert!(ctx1.contains("SENTINEL_CARD_TITLE"));
+    assert!(ctx1.contains("SENTINEL_EXCERPT_TITLE"));
+    assert!(ctx1.contains("SENTINEL_EXCERPT_LOCATOR"));
+
+    // Blind Referee and TriageS1 packets exclude all unhashed titles/locators.
+    for (label, pkt) in [("Referee", &ref1), ("TriageS1", &tri1)] {
+        for sentinel in [
+            "SENTINEL_CARD_TITLE",
+            "SENTINEL_DEF_TITLE",
+            "SENTINEL_EXCERPT_TITLE",
+            "SENTINEL_EXCERPT_LOCATOR",
+        ] {
+            assert!(
+                !pkt.contains(sentinel),
+                "{label} packet leaked unhashed `{sentinel}`:\n{pkt}"
+            );
+        }
+        assert!(pkt.contains("t1/c1"));
+        assert!(pkt.contains("refsrc#ex1"));
+    }
+
+    // Mutating unhashed titles leaves Merkle hash AND blind prompts byte-for-byte identical.
+    fs::write(
+        root.join("threads/t1/cards/def1.md"),
+        "+++\ntitle = \"CHANGED_DEF_TITLE\"\nkind = \"definition\"\n+++\n\n## Definition\nLet $X$ be a finite set.\n",
+    )
+    .unwrap();
+    fs::write(
+        &card_path,
+        "+++\ntitle = \"CHANGED_CARD_TITLE\"\nkind = \"claim\"\ndeps = [\"def1\"]\nsources = [\"refsrc#ex1\"]\n+++\n\n## Statement\nFor every $x \\in X$, $f(x) + 1 > 0$.\n\n## Proof\nAdd $1$ to both sides of the excerpt inequality.\n",
+    )
+    .unwrap();
+    let ex_path = root.join("library/excerpts/refsrc/ex1.md");
+    let ex_raw = fs::read_to_string(&ex_path).unwrap();
+    fs::write(
+        &ex_path,
+        ex_raw
+            .replace("SENTINEL_EXCERPT_TITLE", "CHANGED_EXCERPT_TITLE")
+            .replace("SENTINEL_EXCERPT_LOCATOR", "CHANGED_EXCERPT_LOCATOR"),
+    )
+    .unwrap();
+
+    let ws2 = Workspace::load(root).unwrap();
+    let ev2 = crate::merkle::evaluate_workspace(&ws2);
+    assert_eq!(ev2.card("t1", "c1").unwrap().merkle_hash, hash1);
+    assert_eq!(
+        compose_prompt(&ws2, "t1", Some("c1"), PromptRole::Referee).unwrap(),
+        ref1
+    );
+    assert_eq!(
+        compose_prompt(&ws2, "t1", Some("c1"), PromptRole::TriageS1).unwrap(),
+        tri1
+    );
+
+    // Blind statement-fidelity audit against an audited excerpt also omits unhashed titles.
+    fs::write(
+        root.join("threads/t1/cards/audit-ex1.md"),
+        "+++\ntitle = \"SENTINEL_AUDIT_TITLE\"\nkind = \"claim\"\ndeps = [\"def1\"]\naudited_excerpt = \"refsrc#ex1\"\n+++\n\n## Statement\nFor every $x \\in X$, $f(x) \\ge 0$.\n\n## Proof\nDirect.\n",
+    )
+    .unwrap();
+    let ws3 = Workspace::load(root).unwrap();
+    let (fid_prompt, _) =
+        compose_fidelity_prompt(&ws3, "t1", "audit-ex1", &FidelityTarget::Excerpt, 50).unwrap();
+    for sentinel in [
+        "SENTINEL_AUDIT_TITLE",
+        "CHANGED_DEF_TITLE",
+        "CHANGED_EXCERPT_TITLE",
+    ] {
+        assert!(
+            !fid_prompt.contains(sentinel),
+            "Fidelity packet leaked unhashed `{sentinel}`:\n{fid_prompt}"
+        );
+    }
 }
